@@ -86,11 +86,8 @@ jobs:
       - name: pip-audit
         run: |
           uv sync --frozen
-          uv run pip-audit
-        continue-on-error: true
+          uv run --no-sync --with pip-audit pip-audit --desc off
 
       - name: bandit (Python code security)
-        run: |
-          uv run pip install bandit
-          uv run bandit -r src/ -ll --skip B101
+        run: uv run --no-sync --with bandit bandit -r src/ -ll --skip B101
         continue-on-error: true

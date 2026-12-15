@@ -6,7 +6,7 @@ applyTo: 'src/**/*.py, tests/**/*.py'
 
 ## Python / FastAPI 規約
 
-### Agent Framework（GA 1.0.0 準拠）
+### Agent Framework（GA core 1.27.x / foundry 2.0.x 準拠）
 
 - クライアント: `FoundryChatClient(project_endpoint=..., model=..., credential=DefaultAzureCredential())`
 - エージェント作成: `client.as_agent(name=..., tools=..., middleware=...)`
@@ -42,7 +42,7 @@ applyTo: 'src/**/*.py, tests/**/*.py'
 ### パッケージ管理
 
 - `uv add <package>` で追加。pip install は使わない
-- Agent Framework 本体: `uv add agent-framework-core==1.0.0 agent-framework-foundry==1.0.0`
+- Agent Framework 本体: `uv add "agent-framework-core>=1.27.0,<2.0.0" "agent-framework-foundry>=2.0.0,<3.0.0"`
 - ベータ connector: `uv add <package> --prerelease=allow`
 - テスト実行: `uv run pytest`
 - リント: `uv run ruff check .`

@@ -4957,3 +4957,53 @@ class TestBuildAgentFailureOutcome:
         )
 
         assert outcome["text"] == "部分結果の説明"
+
+
+class TestRealAgentFrameworkResponseExtraction:
+    """実 agent-framework AgentResponse からの usage / tool / citation 抽出テスト"""
+
+    def test_extracts_usage_tools_and_citations_from_agent_response(self) -> None:
+        from agent_framework import AgentResponse, Content, Message, UsageDetails
+
+        response = AgentResponse(
+            messages=[
+                Message(
+                    role="assistant",
+                    contents=[
+                        Content.from_code_interpreter_tool_call(call_id="ci-1"),
+                        Content.from_function_call(call_id="fn-1", name="search_sales_history", arguments="{}"),
+                        Content.from_text(
+                            "沖縄の夏季需要が増加しています。",
+                            annotations=[
+                                {
+                                    "type": "citation",
+                                    "url": "https://example.com/okinawa-summer",
+                                    "title": "沖縄夏季トレンド",
+                                }
+                            ],
+                        ),
+                    ],
+                )
+            ],
+            usage_details=UsageDetails(
+                input_token_count=120,
+                output_token_count=45,
+                total_token_count=165,
+            ),
+            raw_representation=SimpleNamespace(
+                output=[{"type": "web_search_call", "status": "completed"}],
+            ),
+        )
+
+        usage = chat_module._extract_token_usage(response)
+        assert usage == {"prompt_tokens": 120, "completion_tokens": 45, "total_tokens": 165}
+
+        tool_names = chat_module._extract_tool_names(response, "marketing-plan-agent", "沖縄の夏季需要")
+        assert "code_interpreter" in tool_names
+        assert "search_sales_history" in tool_names
+        assert "web_search" in tool_names
+
+        evidence = chat_module._extract_web_search_evidence(response, "沖縄の夏季需要")
+        assert len(evidence) == 1
+        assert evidence[0]["url"] == "https://example.com/okinawa-summer"
+        assert evidence[0]["title"] == "沖縄夏季トレンド"

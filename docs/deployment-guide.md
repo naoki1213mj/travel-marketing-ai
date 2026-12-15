@@ -187,19 +187,19 @@ PR 3 は Agent1 (data-search) を Foundry Prompt Agent + `MicrosoftFabricPreview
 #### 手順
 
 1. **Foundry Portal で connection 作成**
-   - https://ai.azure.com を開く (subscription `579c2abd-eb77-48fe-a8a4-e7d29b0a8105` / tenant `e4ab0278-982f-4ccf-9750-baafdd16727f`)
-   - Project `aip-wmbvhdhcsuyb2` を選択
+   - https://ai.azure.com を開く (対象の `<subscription-id>` / `<tenant-id>`)
+   - 対象 Project を選択
    - 左ペイン **Management center** → **Connected resources** → **+ New connection**
    - Resource type: **Microsoft Fabric**
-   - Workspace ID: `096ff72a-6174-4aba-8f0c-140454fa6c3f` (`ws-3iq-demo`)
-   - Artifact ID: `b85b67a4-bac4-4852-95e1-443c02032844` (`Travel_Ontology_DA_v2`)
+   - Workspace ID: `<fabric-workspace-id>` (`ws-3iq-demo`)
+   - Artifact ID: `<fabric-data-agent-id>` (`Travel_Ontology_DA_v2`)
    - Connection name: `travel-fabric-da`
    - Authentication: **User identity (OBO)** — Fabric DA は service principal をサポートしていない
    - **Save**
 
 2. **Resource ID を確認** (one-off env vars でローカル `.env` を上書き)
    ```powershell
-   $env:AZURE_AI_PROJECT_ENDPOINT="https://aiswmbvhdhcsuyb2.services.ai.azure.com/api/projects/aip-wmbvhdhcsuyb2"
+   $env:AZURE_AI_PROJECT_ENDPOINT="<foundry-project-endpoint>"
    uv run python scripts/verify_foundry_fabric_connection.py --connection-name travel-fabric-da
    ```
    このスクリプトが標準出力に `FOUNDRY_FABRIC_CONNECTION_ID:` と次の `gh variable set` コマンドを表示します。
@@ -214,8 +214,8 @@ PR 3 は Agent1 (data-search) を Foundry Prompt Agent + `MicrosoftFabricPreview
    - `sync_data_search_agent` は `FOUNDRY_FABRIC_CONNECTION_ID` を **同期時に** 読んで Fabric tool を attach するため、connection を作っただけでは Prompt Agent 定義に反映されない
    - **deploy.yml は postprovision を実行しない** (`azd provision/up` だけが実行する) ため、deploy ワークフローを走らせても Fabric tool は attach されない。**narrow sync を必ず実行する**:
      ```powershell
-     $env:AZURE_AI_PROJECT_ENDPOINT="https://aiswmbvhdhcsuyb2.services.ai.azure.com/api/projects/aip-wmbvhdhcsuyb2"
-     $env:FOUNDRY_FABRIC_CONNECTION_ID="<step 2 の resource ID>"
+     $env:AZURE_AI_PROJECT_ENDPOINT="<foundry-project-endpoint>"
+     $env:FOUNDRY_FABRIC_CONNECTION_ID="<step 2 で得た resource ID>"
      uv run python -m scripts.sync_data_search_agent
      ```
 
