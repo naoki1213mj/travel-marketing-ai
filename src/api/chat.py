@@ -2731,7 +2731,6 @@ _TOOL_CALL_TYPE_MAP = {
     "code_interpreter_call": "code_interpreter",
     "code_interpreter_tool_call": "code_interpreter",
     "web_search_call": "web_search",
-    "search_tool_call": "web_search",
     "bing_grounding_call": "web_search",
 }
 _WORK_IQ_MCP_SERVER_LABEL = "WorkIQMCP"
@@ -2816,6 +2815,12 @@ def _extract_tool_names(result: object, agent_name: str, result_text: str) -> li
                 name = _read_mapping_or_attr(function_obj, "name") if function_obj is not None else None
             if isinstance(name, str) and name:
                 tool_names.append(normalize_tool_name(name))
+            continue
+
+        if output_type == "search_tool_call":
+            search_tool_name = _read_mapping_or_attr(output, "tool_name")
+            if search_tool_name == "web_search":
+                tool_names.append(normalize_tool_name("web_search"))
             continue
 
         mapped = _TOOL_CALL_TYPE_MAP.get(output_type)

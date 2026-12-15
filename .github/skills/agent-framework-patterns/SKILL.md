@@ -1,19 +1,19 @@
 ---
 name: agent-framework-patterns
 description: >-
-  Microsoft Agent Framework (Python) GA 1.0.0 のコードパターン集。
+  Microsoft Agent Framework (Python) GA (core 1.27.x / foundry 2.0.x) のコードパターン集。
   エージェント作成、ツール定義、Workflow 構築、middleware、Hosted Agent デプロイの正しい書き方を提供する。
   Triggers: "agent-framework", "Agent Framework", "エージェント作成", "ツール定義", "@tool",
   "Workflow", "SequentialBuilder", "middleware", "FoundryChatClient"
 ---
 
-# Microsoft Agent Framework パターン集（GA 1.0.0 準拠）
+# Microsoft Agent Framework パターン集（GA core 1.27.x / foundry 2.0.x 準拠）
 
 ## インストール
 
 ```bash
-# GA 版は通常インストール（--prerelease 不要）
-uv add agent-framework-core==1.0.0 agent-framework-foundry==1.0.0
+# GA 版は狭域パッケージで通常インストール（--prerelease 不要）
+uv add "agent-framework-core>=1.27.0,<2.0.0" "agent-framework-foundry>=2.0.0,<3.0.0"
 
 # beta connector（Fabric Data Agent プレビューツール等）だけ prerelease を許容
 uv add agent-framework-fabric-connector --prerelease=allow

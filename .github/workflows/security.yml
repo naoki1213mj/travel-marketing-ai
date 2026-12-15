@@ -86,8 +86,9 @@ jobs:
       - name: pip-audit
         run: |
           uv sync --frozen
-          uv run --no-sync --with pip-audit pip-audit --desc off
+          SITE_PACKAGES=$(uv run --no-sync python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
+          uvx pip-audit --path "${SITE_PACKAGES}" --desc off
 
       - name: bandit (Python code security)
-        run: uv run --no-sync --with bandit bandit -r src/ -ll --skip B101
+        run: uvx bandit -r src/ -ll --skip B101
         continue-on-error: true

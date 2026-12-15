@@ -5007,3 +5007,26 @@ class TestRealAgentFrameworkResponseExtraction:
         assert len(evidence) == 1
         assert evidence[0]["url"] == "https://example.com/okinawa-summer"
         assert evidence[0]["title"] == "沖縄夏季トレンド"
+
+    def test_distinguishes_web_search_from_file_search_tool_call(self) -> None:
+        from agent_framework import AgentResponse, Content, Message
+
+        web_response = AgentResponse(
+            messages=[
+                Message(
+                    role="assistant",
+                    contents=[Content.from_search_tool_call(call_id="ws-1", tool_name="web_search")],
+                )
+            ]
+        )
+        file_response = AgentResponse(
+            messages=[
+                Message(
+                    role="assistant",
+                    contents=[Content.from_search_tool_call(call_id="fs-1", tool_name="file_search")],
+                )
+            ]
+        )
+
+        assert chat_module._extract_tool_names(web_response, "marketing-plan-agent", "結果") == ["web_search"]
+        assert chat_module._extract_tool_names(file_response, "marketing-plan-agent", "結果") == []
