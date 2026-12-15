@@ -10,7 +10,7 @@
 - **フロントエンド**: React 19 / TypeScript / Vite / Tailwind CSS / i18n (日英中)
 - **推論モデル**: gpt-5.4-mini (GA、既定) / gpt-5.5 (GA、要 quota / opt-in)
 - **画像生成**: gpt-image-2 (GA、既定) / gpt-image-1.5 (GA) / MAI-Image-2 (別 endpoint, GA)
-- **エージェント**: Microsoft Agent Framework 1.0.0 (GA)
+- **エージェント**: Microsoft Agent Framework (core 1.27.x / foundry 2.0.x, GA)
 - **オーケストレーション**: FastAPI 直接オーケストレーション (Sequential Workflow on top of Agent Framework)
 - **データ**: Microsoft Fabric Lakehouse (Phase 9 v2 schema, Delta Parquet + SQL endpoint) + Fabric Data Agent v2 (Phase 10 tuned)
 - **ナレッジ**: Foundry IQ Knowledge Base (Azure AI Search backend)

@@ -38,12 +38,14 @@ COPY --from=frontend-build /app/frontend/dist ./frontend/dist
 
 # 非 root ユーザーで実行（セキュリティベストプラクティス）
 RUN adduser --disabled-password --no-create-home appuser \
+    && mkdir -p /app/.cache/copilot-cli \
     && chown -R appuser:appuser /app
 USER appuser
 
 # 環境変数
 ENV SERVE_STATIC=true
 ENV PORT=8000
+ENV COPILOT_CLI_EXTRACT_DIR=/app/.cache/copilot-cli
 
 EXPOSE 8000
 

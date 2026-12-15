@@ -2039,9 +2039,11 @@ def _extract_token_usage(result: object) -> TokenUsage:
         return {}
 
     direct_candidates = [
+        _safe_getattr(result, "usage_details"),
         _safe_getattr(result, "usage"),
         _safe_getattr(_safe_getattr(result, "response"), "usage"),
         _safe_getattr(_safe_getattr(result, "raw_response"), "usage"),
+        _safe_getattr(_safe_getattr(result, "raw_representation"), "usage"),
     ]
     for candidate in direct_candidates:
         usage = _extract_usage_from_candidate(candidate)
@@ -2727,6 +2729,7 @@ def _manager_continuation_status_from_events(events: list[dict]) -> str:
 
 _TOOL_CALL_TYPE_MAP = {
     "code_interpreter_call": "code_interpreter",
+    "code_interpreter_tool_call": "code_interpreter",
     "web_search_call": "web_search",
     "bing_grounding_call": "web_search",
 }
@@ -2752,14 +2755,18 @@ def _collect_result_outputs(result: object) -> list[object]:
 
     collected: list[object] = []
     queue: list[object] = []
+    seen_ids: set[int] = set()
 
-    contents = _read_mapping_or_attr(result, "contents")
-    if isinstance(contents, list):
-        queue.extend(contents)
+    def _enqueue(items: object) -> None:
+        if isinstance(items, list | tuple):
+            queue.extend(items)
+        elif items is not None:
+            queue.append(items)
 
-    result_output = _read_mapping_or_attr(result, "output")
-    if isinstance(result_output, list):
-        queue.extend(result_output)
+    _enqueue(_read_mapping_or_attr(result, "contents"))
+    _enqueue(_read_mapping_or_attr(result, "messages"))
+    _enqueue(_read_mapping_or_attr(result, "output"))
+    _enqueue(_read_mapping_or_attr(result, "raw_representation"))
 
     try:
         outputs = result.get_outputs() if hasattr(result, "get_outputs") else []
@@ -2771,15 +2778,23 @@ def _collect_result_outputs(result: object) -> list[object]:
 
     while queue:
         item = queue.pop(0)
-        if isinstance(item, list):
-            queue[:0] = item
+        if item is None:
             continue
+        if isinstance(item, list | tuple):
+            queue[:0] = list(item)
+            continue
+        item_id = id(item)
+        if item_id in seen_ids:
+            continue
+        seen_ids.add(item_id)
         collected.append(item)
 
-        for nested_key in ("contents", "content", "output"):
+        for nested_key in ("contents", "content", "messages", "output", "raw_representation"):
             nested_items = _read_mapping_or_attr(item, nested_key)
-            if isinstance(nested_items, list):
+            if isinstance(nested_items, list | tuple):
                 queue.extend(nested_items)
+            elif nested_items is not None and nested_key == "raw_representation":
+                queue.append(nested_items)
 
     return collected
 
@@ -2800,6 +2815,12 @@ def _extract_tool_names(result: object, agent_name: str, result_text: str) -> li
                 name = _read_mapping_or_attr(function_obj, "name") if function_obj is not None else None
             if isinstance(name, str) and name:
                 tool_names.append(normalize_tool_name(name))
+            continue
+
+        if output_type == "search_tool_call":
+            search_tool_name = _read_mapping_or_attr(output, "tool_name")
+            if search_tool_name == "web_search":
+                tool_names.append(normalize_tool_name("web_search"))
             continue
 
         mapped = _TOOL_CALL_TYPE_MAP.get(output_type)
@@ -2889,7 +2910,7 @@ def _extract_web_search_evidence(result: object, result_text: str) -> list[Mappi
             for annotation in _iter_annotations(candidate):
                 annotation_type = str(_read_mapping_or_attr(annotation, "type") or "")
                 raw_url = str(_read_mapping_or_attr(annotation, "url") or "")
-                if annotation_type and annotation_type != "url_citation":
+                if annotation_type and annotation_type not in {"url_citation", "citation"}:
                     continue
                 if not raw_url or raw_url in seen_urls:
                     continue

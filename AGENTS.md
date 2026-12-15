@@ -37,7 +37,7 @@
 | パッケージ管理 | uv | 最新 |
 | 推論モデル | gpt-5.4-mini（既定）/ gpt-5.5（deployment 作成後に選択可） | gpt-5.4-mini: GA (2026-03-17~) / gpt-5.5: GA (2026-04-24~) |
 | 画像生成 | GPT Image 2（既定）/ GPT Image 1.5 / MAI-Image-2 | GA（UI から選択可能） |
-| エージェント実装 | Microsoft Agent Framework | 1.0.0 (GA) |
+| エージェント実装 | Microsoft Agent Framework | core 1.27.x / foundry 2.0.x (GA) |
 | オーケストレーション | FastAPI 直接オーケストレーション | `src/api/chat.py` で実装 |
 | データ | Fabric Lakehouse | Delta Parquet + SQL EP |
 | ナレッジ | Foundry IQ Knowledge Base | Preview |
@@ -62,7 +62,7 @@
 | `AZURE_AI_PROJECT_ENDPOINT` | `AZURE_OPENAI_ENDPOINT` | Foundry Project EP を使う |
 | `await call_next()` | `call_next(context)` | middleware continuation に引数は渡さない |
 | `TypedDict + load_settings()` | Pydantic Settings | 軽量 settings パターンを使う |
-| `uv add agent-framework-core==1.0.0 agent-framework-foundry==1.0.0` | `uv add agent-framework --prerelease=allow` | GA 版は通常インストール。beta connector だけ `--prerelease=allow` |
+| `uv add "agent-framework-core>=1.27.0,<2.0.0" "agent-framework-foundry>=2.0.0,<3.0.0"` | `uv add agent-framework --prerelease=allow` | GA 版は狭域パッケージで通常インストール。beta connector だけ `--prerelease=allow` |
 | `Flex Consumption` プラン | `Consumption` プラン | 旧 Consumption はレガシー |
 | `Microsoft Foundry` | `Azure AI Foundry` | 2025-11 にリネーム済み |
 
