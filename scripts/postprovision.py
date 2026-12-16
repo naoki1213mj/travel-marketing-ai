@@ -608,10 +608,33 @@ def ensure_storage_account(resource_group: str, location: str, storage_account_n
             "TLS1_2",
             "--public-network-access",
             "Enabled",
+            "-o",
+            "json",
         ],
         capture_output=True,
     )
     if update_result.returncode == 0:
+        try:
+            updated_payload = json.loads(update_result.stdout or "{}")
+        except json.JSONDecodeError:
+            updated_payload = {}
+        effective_pna = str(updated_payload.get("publicNetworkAccess") or "").strip().lower()
+        pe_connections = updated_payload.get("privateEndpointConnections")
+        has_private_endpoint = isinstance(pe_connections, list) and len(pe_connections) > 0
+        if effective_pna == "disabled" and not has_private_endpoint:
+            logger.warning(
+                "MCP storage account %s の publicNetworkAccess が更新後も Disabled のままで、"
+                "Private Endpoint も未構成です（サブスクリプションの Azure Policy による制限の可能性があります）。"
+                "zip 配備は 403 になるため中断します（VNet 統合 + Private Endpoint を構成してください）。",
+                storage_account_name,
+            )
+            return False
+        if effective_pna == "disabled" and has_private_endpoint:
+            logger.info(
+                "MCP storage account %s は publicNetworkAccess=Disabled ですが Private Endpoint が構成済みのため続行します",
+                storage_account_name,
+            )
+            return True
         logger.info("MCP storage account のネットワーク/認証設定を更新しました: %s", storage_account_name)
         return True
 
