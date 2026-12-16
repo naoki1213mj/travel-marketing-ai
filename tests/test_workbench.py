@@ -2174,6 +2174,8 @@ class TestPhase35EnterpriseHardening:
         assert set(body) == {
             "environment",
             "storage_backend",
+            "binary_storage_backend",
+            "max_binary_bytes",
             "max_cosmos_binary_bytes",
             "foundry_configured",
             "search_configured",
@@ -2345,3 +2347,418 @@ class TestPhase35EnterpriseHardening:
         assert len(batch_calls) == 1
         assert batch_calls[0] == [("delete", ("wb-bin-case1",)), ("delete", ("wb-case1",))]
         assert fake_cosmos.items == {}
+
+    def test_phase4_pack_studio_and_poc_evaluation_center_api_e2e(self) -> None:
+        """Phase 4: Rule Pack Studio（CAS 409・スナップショット再検査含む）+ PoC 評価センター（B6/B7/B8 準拠）API E2E。"""
+        import openpyxl
+
+        client_a = TestClient(app)
+        client_b = TestClient(app)
+        client_b.cookies.set("tm_session_id", _OTHER_SESSION)
+
+        # 1. 規程テキストからカスタム Pack 下書きを生成
+        draft_resp = client_a.post(
+            "/api/workbench/pack-studio/draft",
+            json={
+                "policy_text": "「旧ブランドX」は「新ブランドY」に統一すること。\n「絶対安心」表現は禁止。\n「品質保証書」を明記すること。",
+                "pack_name": "顧客A社 専用審査パック",
+                "audience": "A社 法務・営業担当",
+            },
+        )
+        assert draft_resp.status_code == 200
+        draft = draft_resp.json()["draft"]
+        assert len(draft["rules"]) >= 2
+        assert len(draft["required_items"]) >= 1
+
+        # 2. 保存前ライブプレビュー
+        prev_resp = client_a.post(
+            "/api/workbench/pack-studio/preview",
+            json={"draft": draft, "sample_document": "旧ブランドXは絶対安心の商品です。"},
+        )
+        assert prev_resp.status_code == 200
+        preview = prev_resp.json()["preview"]
+        assert preview["finding_count"] >= 3
+
+        # 3. 所有者分離ストアへ新規保存（expected_version なし）→ 重複新規保存は 409 Conflict（B3）
+        save_resp = client_a.post("/api/workbench/pack-studio/packs", json={"draft": draft})
+        assert save_resp.status_code == 201
+        saved_pack = save_resp.json()["pack"]
+        saved_draft = save_resp.json()["draft"]
+        pack_id = saved_pack["id"]
+        assert saved_pack["is_custom"] is True
+        assert saved_pack["version"] == "1.0.0"
+
+        dup_resp = client_a.post("/api/workbench/pack-studio/packs", json={"draft": saved_draft})
+        assert dup_resp.status_code == 409
+        upd_resp = client_a.post(
+            "/api/workbench/pack-studio/packs",
+            json={"draft": saved_draft, "expected_version": "1.0.0"},
+        )
+        assert upd_resp.status_code == 201
+        assert upd_resp.json()["pack"]["version"] == "1.1.0"
+
+        a_ids = [d["id"] for d in client_a.get("/api/domains").json()["domains"]]
+        b_ids = [d["id"] for d in client_b.get("/api/domains").json()["domains"]]
+        assert pack_id in a_ids
+        assert pack_id not in b_ids
+
+        # 4. 公開したカスタム Pack で実審査案件を作成＆実行
+        case_resp = client_a.post(
+            "/api/workbench/cases",
+            json={"domain_id": pack_id, "title": "A社実資料", "document": "旧ブランドXは絶対安心です。", "auto_review": True},
+        )
+        assert case_resp.status_code == 201
+        case_data = case_resp.json()["case"]
+        assert len(case_data["findings"]) >= 3
+        assert case_data["pack_snapshot_recorded"] is True
+
+        # 5. DOMAIN_PACKS_PATH 互換 JSON 書き出し（B からは 404）
+        assert client_b.get(f"/api/workbench/pack-studio/packs/{pack_id}/export").status_code == 404
+        exp_json = client_a.get(f"/api/workbench/pack-studio/packs/{pack_id}/export")
+        assert exp_json.status_code == 200
+        assert json.loads(exp_json.content)["id"] == pack_id
+
+        # 6. PoC 評価センター: 未編集テンプレートは 400 で拒否（B7）→ 自社データを記入してインポート＆PASS → run_id で PPTX/DOCX 出力（B8）
+        tpl_resp = client_a.get(f"/api/workbench/benchmark/template?domain_id={pack_id}")
+        assert tpl_resp.status_code == 200 and tpl_resp.content[:2] == b"PK"
+
+        untouched_resp = client_a.post(
+            "/api/workbench/benchmark/import",
+            data={"domain_id": pack_id},
+            files={
+                "file": (
+                    "poc_cases.xlsx",
+                    tpl_resp.content,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+        )
+        assert untouched_resp.status_code == 400
+
+        wb = openpyxl.load_workbook(io.BytesIO(tpl_resp.content))
+        ws = wb["PoC_Cases"]
+        first_rule_id = saved_draft["rules"][0]["rule_id"]
+        for col, val in enumerate(
+            ["POC-01", "自社違反ケース1", "旧ブランドXの案内です。品質保証書付き。", "", first_rule_id, "FALSE", 15],
+            1,
+        ):
+            ws.cell(row=4, column=col, value=val)
+        for col, val in enumerate(
+            ["POC-02", "自社正常ケース1", "新ブランドYの案内です。品質保証書を添付します。", "", "", "TRUE", 10],
+            1,
+        ):
+            ws.cell(row=5, column=col, value=val)
+        filled_buf = io.BytesIO()
+        wb.save(filled_buf)
+
+        imp_resp = client_a.post(
+            "/api/workbench/benchmark/import",
+            data={"domain_id": pack_id},
+            files={
+                "file": (
+                    "poc_cases.xlsx",
+                    filled_buf.getvalue(),
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+        )
+        assert imp_resp.status_code == 200
+        imp_body = imp_resp.json()
+        assert imp_body["imported_count"] == 2
+        assert imp_body["report"]["evaluation_mode"] == "customer_poc"
+        assert imp_body["report"]["poc_gate_status"] == "pass"
+        run_id = imp_body["report"]["evaluation_run_id"]
+        assert run_id
+
+        # 別所有者は run_id にアクセスできない（404）
+        assert (
+            client_b.post(
+                "/api/workbench/benchmark/report",
+                json={"domain_id": "proposal_review", "evaluation_run_id": run_id, "format": "pptx"},
+            ).status_code
+            == 404
+        )
+
+        for fmt in ("pptx", "docx"):
+            rep_resp = client_a.post(
+                "/api/workbench/benchmark/report",
+                json={
+                    "domain_id": pack_id,
+                    "evaluation_run_id": run_id,
+                    "customer_name": "株式会社A社",
+                    "notes": "4週間PoC 結果報告",
+                    "format": fmt,
+                },
+            )
+            assert rep_resp.status_code == 200
+            assert rep_resp.content[:2] == b"PK"
+
+        # 7. カスタム Pack 削除（B からは 404、A は 200）→ 削除後も既存ケースは保存時スナップショットで再検査可能（B5）
+        assert client_b.delete(f"/api/workbench/pack-studio/packs/{pack_id}").status_code == 404
+        assert client_a.delete(f"/api/workbench/pack-studio/packs/{pack_id}").status_code == 200
+        assert pack_id not in [d["id"] for d in client_a.get("/api/domains").json()["domains"]]
+
+        f0 = case_data["findings"][0]
+        patched_case = client_a.patch(
+            f"/api/workbench/cases/{case_data['case_id']}/findings/{f0['finding_id']}",
+            json={"decision": "accepted", "expected_revision": case_data["revision"]},
+        ).json()["case"]
+        applied_case = client_a.post(
+            f"/api/workbench/cases/{case_data['case_id']}/apply",
+            json={"expected_revision": patched_case["revision"]},
+        ).json()["case"]
+        recheck_after_delete = client_a.post(
+            f"/api/workbench/cases/{case_data['case_id']}/review",
+            json={"expected_revision": applied_case["revision"], "target_source": "revised"},
+        )
+        assert recheck_after_delete.status_code == 200
+        assert recheck_after_delete.json()["case"]["recheck_summary"]["pack_version"] == "1.1.0"
+
+    def test_phase4_over_10mb_docx_roundtrip_via_api_with_blob_backend(self, monkeypatch) -> None:
+        """B1 回帰テスト: Blob バックエンド有効時に 10 MiB 超（約 11 MiB）の有効な .docx が API 全経路で往復できる。"""
+        import src.workbench_binary_store as binary_store
+
+        in_memory_blobs: dict[str, tuple[bytes, dict[str, str]]] = {}
+
+        class _FakeBlobClient:
+            def __init__(self, name: str) -> None:
+                self._name = name
+
+            def download_blob(self, **_kw):
+                if self._name not in in_memory_blobs:
+                    raise RuntimeError("BlobNotFound")
+                data, meta = in_memory_blobs[self._name]
+
+                class _Props:
+                    metadata = meta
+
+                class _Downloader:
+                    size = len(data)
+                    properties = _Props()
+
+                    def readall(self_inner) -> bytes:
+                        return data
+
+                return _Downloader()
+
+            def get_blob_properties(self):
+                if self._name not in in_memory_blobs:
+                    raise RuntimeError("BlobNotFound")
+                _, meta = in_memory_blobs[self._name]
+
+                class _Props:
+                    metadata = meta
+
+                return _Props()
+
+        class _FakeContainerClient:
+            def upload_blob(
+                self,
+                *,
+                name: str,
+                data: bytes,
+                overwrite: bool = False,
+                metadata: dict[str, str] | None = None,
+                **_kw,
+            ) -> None:
+                if not overwrite and name in in_memory_blobs:
+                    raise RuntimeError("BlobAlreadyExists")
+                in_memory_blobs[name] = (bytes(data), dict(metadata or {}))
+
+            def delete_blob(self, name: str, **_kw) -> None:
+                in_memory_blobs.pop(name, None)
+
+            def get_blob_client(self, name: str) -> _FakeBlobClient:
+                return _FakeBlobClient(name)
+
+            def list_blobs(self, name_starts_with: str = ""):
+                class _Item:
+                    def __init__(self, name: str) -> None:
+                        self.name = name
+
+                return [_Item(k) for k in list(in_memory_blobs) if k.startswith(name_starts_with)]
+
+        monkeypatch.setenv("WORKBENCH_BLOB_STORAGE_ACCOUNT_URL", "https://stfakewb.blob.core.windows.net")
+        monkeypatch.setattr(binary_store, "_get_blob_container_client", lambda: _FakeContainerClient())
+
+        doc = DocxDocument()
+        doc.add_paragraph("Azure AI Foundry の導入提案書です。")
+        base_buf = io.BytesIO()
+        doc.save(base_buf)
+
+        # 非圧縮の無害な埋め込み画像ダミー（約 11 MiB）を ZIP に追加し、10 MiB 超の有効な .docx を構築
+        large_buf = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(base_buf.getvalue()), "r") as zin, zipfile.ZipFile(
+            large_buf, "w", compression=zipfile.ZIP_STORED
+        ) as zout:
+            for item in zin.infolist():
+                zout.writestr(item, zin.read(item.filename))
+            zout.writestr("word/media/large_diagram.bin", b"\x89PNG\r\n" + (b"\x00" * (11 * 1024 * 1024)))
+        large_docx = large_buf.getvalue()
+        assert len(large_docx) > 10 * 1024 * 1024
+
+        client = TestClient(app)
+        up_resp = _upload(client, "large_proposal.docx", large_docx, _DOCX_MIME)
+        assert up_resp.status_code == 201
+        case_data = up_resp.json()["case"]
+        assert case_data["has_preserved_source_binary"] is True
+        assert case_data["source_binary_storage_backend"] == "blob"
+
+        prop1 = next(f for f in case_data["findings"] if f["rule_id"] == "PROP-001")
+        patched_case = client.patch(
+            f"/api/workbench/cases/{case_data['case_id']}/findings/{prop1['finding_id']}",
+            json={"decision": "accepted", "expected_revision": case_data["revision"]},
+        ).json()["case"]
+        applied_case = client.post(
+            f"/api/workbench/cases/{case_data['case_id']}/apply",
+            json={"expected_revision": patched_case["revision"]},
+        ).json()["case"]
+        exp_resp = client.get(
+            f"/api/workbench/cases/{case_data['case_id']}/export?format=original&expected_revision={applied_case['revision']}"
+        )
+        assert exp_resp.status_code == 200
+        assert exp_resp.headers["X-Workbench-Patched-Count"] == "1"
+        assert "Microsoft Foundry" in "\n".join(p.text for p in DocxDocument(io.BytesIO(exp_resp.content)).paragraphs)
+
+        # Round 2 (#4 B1/N1): WORKBENCH_DISABLE_BLOB=true でロールバックしても既存の 11 MiB 原本から original / docx_redline を出力可能
+        monkeypatch.setenv("WORKBENCH_DISABLE_BLOB", "true")
+        exp_after_rollback = client.get(
+            f"/api/workbench/cases/{case_data['case_id']}/export?format=original&expected_revision={applied_case['revision']}"
+        )
+        assert exp_after_rollback.status_code == 200
+        redline_after_rollback = client.get(
+            f"/api/workbench/cases/{case_data['case_id']}/export?format=docx_redline&expected_revision={applied_case['revision']}"
+        )
+        assert redline_after_rollback.status_code == 200
+
+    def test_phase4_round2_rubber_duck_regressions(self, tmp_path) -> None:
+        """Round 2 rubber-duck 全指摘（#1 B2 / #2 B3-B5 / #3 B4 / #6 B8 / #7 N11 / #8 N3-N4）の回帰検証。"""
+        import asyncio
+
+        from src.pack_studio import draft_to_domain_pack, generate_pack_draft
+        from src.workbench import evaluate_document_deterministic
+        from src.workbench_benchmark import BenchmarkInputCase, run_benchmark_for_domain
+        from src.workbench_binary_store import _committed_case_matches
+        from src.workbench_poc_report import export_poc_report_pptx
+        from src.workbench_store import load_case_sync
+
+        client = TestClient(app)
+
+        # #3 B4: 製造パックの「型番【要記入】」行や BYOD 指示文では必須項目を充足したことにならない
+        mfg_pack = get_domain_pack("manufacturing")
+        assert mfg_pack is not None
+        doc_with_placeholder = "EdgeCore-X500 の提案書です。\n■ 参照仕様書: 型番【要記入】（承認済み仕様書 Rev.【要記入】準拠）"
+        mfg_findings, _ = evaluate_document_deterministic(mfg_pack, doc_with_placeholder, "「電話番号」を記載すること。")
+        assert any(f.rule_id == "MFG-REQ-001" for f in mfg_findings)
+        assert any(f.rule_id == "BYOD-REQUIRED-TERM" for f in mfg_findings)
+        # BYOD 指示文だけを追記しても解消されない
+        byod_f = next(f for f in mfg_findings if f.rule_id == "BYOD-REQUIRED-TERM")
+        mfg_findings_after, _ = evaluate_document_deterministic(
+            mfg_pack,
+            doc_with_placeholder + "\n" + byod_f.suggested_guidance,
+            "「電話番号」を記載すること。",
+        )
+        assert any(f.rule_id == "BYOD-REQUIRED-TERM" for f in mfg_findings_after)
+
+        # #8 N3/N4: 「義務としない」は必須ルール化せず、共有条項で片方を無効化しても要約に漏れない
+        neg_draft = asyncio.run(generate_pack_draft("「電話番号」の記載を義務としない。", pack_name="否定検証"))
+        assert len(neg_draft.required_items) == 0
+
+        shared_draft = asyncio.run(
+            generate_pack_draft("「電話番号」と「法人名」を必ず記載すること。", pack_name="共有条項検証")
+        )
+        assert len(shared_draft.required_items) >= 2
+        for item in shared_draft.required_items:
+            if "法人名" in item.any_keywords:
+                item.enabled = False
+        published_pack = draft_to_domain_pack(shared_draft)
+        assert "法人名" not in published_pack.regulations_summary
+        assert "電話番号" in published_pack.regulations_summary
+
+        # #7 N11: clean_only の insufficient_evidence PPTX は「見逃し・誤指摘 0 件」と矛盾主張しない
+        clean_report = run_benchmark_for_domain(
+            "proposal_review",
+            [BenchmarkInputCase(case_id="C1", title="正常1", document="Microsoft Foundry の構成です。料金は公開価格と確認日 2026-05-01 を明記。", expected_rule_ids=[], expected_clean=True)],
+        )
+        assert clean_report.poc_gate_status == "insufficient_evidence"
+        pptx_bytes = export_poc_report_pptx(clean_report, customer_name="検証顧客")
+        with zipfile.ZipFile(io.BytesIO(pptx_bytes)) as zf:
+            all_xml = "\n".join(zf.read(n).decode("utf-8", errors="ignore") for n in zf.namelist() if n.endswith(".xml"))
+        assert "見逃し・誤指摘 0 件" not in all_xml
+        assert "正常原稿・違反原稿とも" not in all_xml
+
+        # #2 B3/B5 & #6 B8: カスタム Pack 削除後も evaluation_run_id 出力可能、同 ID 再作成後の移行で承認が失効する
+        d1 = client.post(
+            "/api/workbench/pack-studio/draft",
+            json={"policy_text": "「旧称A」は「新称B」に統一すること。", "pack_name": "再作成テスト", "pack_id": "custom_recreate_r2"},
+        ).json()["draft"]
+        assert client.post("/api/workbench/pack-studio/packs", json={"draft": d1}).status_code == 201
+        bench_resp = client.post(
+            "/api/workbench/benchmark",
+            json={
+                "domain_id": "custom_recreate_r2",
+                "custom_cases": [
+                    {"case_id": "B1", "title": "違反", "document": "旧称Aの資料", "expected_rule_ids": [d1["rules"][0]["rule_id"]], "expected_clean": False},
+                    {"case_id": "B2", "title": "正常", "document": "新称Bの資料", "expected_rule_ids": [], "expected_clean": True},
+                ],
+            },
+        )
+        assert bench_resp.status_code == 200
+        run_id = bench_resp.json()["report"]["evaluation_run_id"]
+
+        case = client.post(
+            "/api/workbench/cases",
+            json={"domain_id": "custom_recreate_r2", "title": "承認ケース", "document": "新称Bと禁止語Xを含む本文", "auto_review": True},
+        ).json()["case"]
+        case = client.post(
+            f"/api/workbench/cases/{case['case_id']}/apply",
+            json={"expected_revision": case["revision"]},
+        ).json()["case"]
+        case = client.post(
+            f"/api/workbench/cases/{case['case_id']}/approve",
+            json={"approver_name": "承認者", "approval_comment": "承認", "acknowledge_open_high": True, "expected_revision": case["revision"]},
+        ).json()["case"]
+        assert case["status"] == "approved"
+
+        # Pack を削除しても、既存の evaluation_run_id からは PPTX レポートを出力できる (#6 B8)
+        assert client.delete("/api/workbench/pack-studio/packs/custom_recreate_r2").status_code == 200
+        rep_after_delete = client.post(
+            "/api/workbench/benchmark/report",
+            json={"domain_id": "custom_recreate_r2", "evaluation_run_id": run_id, "format": "pptx"},
+        )
+        assert rep_after_delete.status_code == 200 and rep_after_delete.content[:2] == b"PK"
+
+        # 同 ID・同 version 1.0.0 で別ルール（禁止語X = high）を再作成し、明示移行すると承認が失効する (#2 B3/B5)
+        d2 = client.post(
+            "/api/workbench/pack-studio/draft",
+            json={"policy_text": "「禁止語X」は禁止。", "pack_name": "再作成テスト改", "pack_id": "custom_recreate_r2"},
+        ).json()["draft"]
+        assert client.post("/api/workbench/pack-studio/packs", json={"draft": d2}).status_code == 201
+        migrated = client.post(
+            f"/api/workbench/cases/{case['case_id']}/review",
+            json={"expected_revision": case["revision"], "target_source": "revised", "migrate_to_latest_pack": True},
+        ).json()["case"]
+        assert migrated["status"] != "approved"
+        assert all(not rec["valid"] for rec in migrated["approval_history"])
+
+        # #3 B4 (NFKC): 旅行パックの「＜確認済み登録番号＞」プレースホルダーも NFKC 正規化後に必須要件を偽装解消しない
+        travel_pack = get_domain_pack("travel")
+        assert travel_pack is not None
+        travel_findings, _ = evaluate_document_deterministic(
+            travel_pack,
+            "沖縄ツアーのご案内。\n観光庁長官登録旅行業第＜確認済み登録番号＞号",
+            "",
+        )
+        assert any(f.rule_id == "TRV-REQ-001" for f in travel_findings)
+
+        # #1 B2: 並行審査で revision が進んだ後でも _committed_case_matches は不変アイデンティティで True を返す
+        from src.workbench import ReviewCase
+
+        with sqlite3.connect(tmp_path / "workbench_test.db") as conn:
+            row = conn.execute("SELECT owner_id FROM workbench_cases WHERE case_id = ?", (case["case_id"],)).fetchone()
+            assert row is not None
+            owner_in_db = row[0]
+        live_case = load_case_sync(case["case_id"], owner_in_db, ReviewCase)
+        assert live_case is not None
+        older_snapshot = live_case.model_copy(update={"revision": 1, "status": "draft", "findings": []})
+        assert _committed_case_matches(older_snapshot) is True

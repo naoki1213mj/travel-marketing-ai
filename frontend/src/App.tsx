@@ -81,10 +81,13 @@ function App() {
     const searchParams = new URLSearchParams(window.location.search)
     return searchParams.get('domain')?.trim().toLowerCase() || undefined
   })
+  const [focusMode] = useState(
+    () => new URLSearchParams(window.location.search).get('focus')?.trim() === '1',
+  )
   const [appMode, setAppMode] = useState<'pipeline' | 'workbench'>(() => {
     const searchParams = new URLSearchParams(window.location.search)
     const modeParam = searchParams.get('mode')?.trim().toLowerCase()
-    if (modeParam === 'workbench' || searchParams.has('domain')) {
+    if (searchParams.get('focus')?.trim() === '1' || modeParam === 'workbench' || searchParams.has('domain')) {
       return 'workbench'
     }
     return 'pipeline'
@@ -479,35 +482,37 @@ function App() {
             <h1 className="text-lg font-semibold tracking-tight">
               {appMode === 'workbench' ? t('app.workbench_title') : t('app.title')}
             </h1>
-            <nav
-              aria-label={t('mode.nav_label')}
-              className="inline-flex items-center rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] p-0.5 text-xs"
-            >
-              <button
-                type="button"
-                onClick={() => switchAppMode('pipeline')}
-                aria-current={appMode === 'pipeline' ? 'page' : undefined}
-                className={`rounded-full px-3 py-1 font-semibold transition ${
-                  appMode === 'pipeline'
-                    ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
+            {!focusMode && (
+              <nav
+                aria-label={t('mode.nav_label')}
+                className="inline-flex items-center rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] p-0.5 text-xs"
               >
-                {t('mode.pipeline')}
-              </button>
-              <button
-                type="button"
-                onClick={() => switchAppMode('workbench')}
-                aria-current={appMode === 'workbench' ? 'page' : undefined}
-                className={`rounded-full px-3 py-1 font-semibold transition ${
-                  appMode === 'workbench'
-                    ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {t('mode.workbench')}
-              </button>
-            </nav>
+                <button
+                  type="button"
+                  onClick={() => switchAppMode('pipeline')}
+                  aria-current={appMode === 'pipeline' ? 'page' : undefined}
+                  className={`rounded-full px-3 py-1 font-semibold transition ${
+                    appMode === 'pipeline'
+                      ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {t('mode.pipeline')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchAppMode('workbench')}
+                  aria-current={appMode === 'workbench' ? 'page' : undefined}
+                  className={`rounded-full px-3 py-1 font-semibold transition ${
+                    appMode === 'workbench'
+                      ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {t('mode.workbench')}
+                </button>
+              </nav>
+            )}
             {appMode === 'pipeline' && (
               <span className="rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[10px] font-medium text-[var(--accent-strong)]">
                 {statusLabel}

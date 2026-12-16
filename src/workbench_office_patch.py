@@ -32,8 +32,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-MAX_PATCH_INPUT_BYTES = 10 * 1024 * 1024  # 10 MB（アップロード上限と同一）
-MAX_UNCOMPRESSED_ZIP_BYTES = 50 * 1024 * 1024  # 50 MB (ZIP bomb 対策)
+MAX_PATCH_INPUT_BYTES = 10 * 1024 * 1024  # 10 MB（Blob 非構成時のアップロード上限と同一）
+MAX_UNCOMPRESSED_ZIP_BYTES = 50 * 1024 * 1024  # 50 MB (ZIP bomb 対策・10MB 入力時の展開上限)
+MAX_UNCOMPRESSED_TO_INPUT_RATIO = 3  # 入力上限を拡張（Blob 50MB）した場合の展開上限 = 入力上限 × 3
+MAX_OOXML_ZIP_ENTRIES = 10_000  # ZIP bomb 対策（エントリ数上限）
+MAX_ZIP_COMPRESSION_RATIO = 100  # 展開後が既定上限を超える場合に許容する全体圧縮率の上限（ZIP bomb 対策）
 MAX_EXCEL_ROWS_PER_SHEET = 2_000
 MAX_EXCEL_SCAN_ROWS = 10_000
 MAX_EXCEL_COLS = 100
@@ -82,15 +85,48 @@ class OfficePatchResult:
 # ---------------------------------------------------------------------------
 
 
-def _check_ooxml_zip_safety(raw: bytes) -> None:
-    """OOXML (.docx/.pptx/.xlsx) の展開後サイズを検査し ZIP bomb を拒否する。"""
+def max_office_patch_input_bytes(storage_backend: str | None = None) -> int:
+    """書式保持パッチで受け付ける Office 原本の最大サイズを返す。
+
+    原本が Blob Storage に保管済みと記録されている場合は、後から `WORKBENCH_DISABLE_BLOB` で
+    アップロード設定をロールバックしても既存の大容量原本（最大 50MB）を引き続き出力できるようにする。
+    """
+    from src.workbench_binary_store import (
+        MAX_BLOB_BINARY_BYTES,
+        STORAGE_BACKEND_BLOB,
+        get_max_office_upload_bytes,
+    )
+
+    if storage_backend == STORAGE_BACKEND_BLOB:
+        return max(MAX_PATCH_INPUT_BYTES, MAX_BLOB_BINARY_BYTES)
+    return max(MAX_PATCH_INPUT_BYTES, get_max_office_upload_bytes())
+
+
+def _max_uncompressed_bytes(max_input_bytes: int) -> int:
+    """入力上限に応じた展開後サイズ上限（既定 10MB 入力では従来どおり 50MB、拡張時は入力上限 × 3）。"""
+    if max_input_bytes <= MAX_PATCH_INPUT_BYTES:
+        return MAX_UNCOMPRESSED_ZIP_BYTES
+    return max(MAX_UNCOMPRESSED_ZIP_BYTES, max_input_bytes * MAX_UNCOMPRESSED_TO_INPUT_RATIO)
+
+
+def _check_ooxml_zip_safety(raw: bytes, *, max_uncompressed: int | None = None) -> None:
+    """OOXML (.docx/.pptx/.xlsx) のエントリ数・展開後サイズ・圧縮率を検査し ZIP bomb を拒否する。"""
+    limit = MAX_UNCOMPRESSED_ZIP_BYTES if max_uncompressed is None else max_uncompressed
     try:
         with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-            total_uncompressed = sum(info.file_size for info in zf.infolist())
+            entries = zf.infolist()
     except zipfile.BadZipFile as exc:
         raise ValueError("破損した Office ファイルです（有効な ZIP 構造ではありません）。") from exc
-    if total_uncompressed > MAX_UNCOMPRESSED_ZIP_BYTES:
-        raise ValueError("ファイルの展開後サイズが安全上限（50MB）を超えています。")
+    if len(entries) > MAX_OOXML_ZIP_ENTRIES:
+        raise ValueError(f"Office ファイルの内部エントリ数が安全上限（{MAX_OOXML_ZIP_ENTRIES:,}）を超えています。")
+    total_uncompressed = sum(max(info.file_size, 0) for info in entries)
+    if total_uncompressed > limit:
+        raise ValueError(f"ファイルの展開後サイズが安全上限（{limit // (1024 * 1024)}MB）を超えています。")
+    # 既定上限（50MB）を超える展開を許可するのは、画像等で実データが大きい原本だけに限定する
+    if total_uncompressed > MAX_UNCOMPRESSED_ZIP_BYTES and total_uncompressed > len(raw) * MAX_ZIP_COMPRESSION_RATIO:
+        raise ValueError(
+            f"ファイルの圧縮率が安全上限（{MAX_ZIP_COMPRESSION_RATIO} 倍）を超えています（ZIP bomb の可能性があるため展開後サイズを制限しました）。"
+        )
 
 
 def _normalize_breaks(text: str) -> str:
@@ -1641,7 +1677,12 @@ def _session_matches(session: _OfficeSession, original_document: str) -> bool:
     return ["".join(ch for ch, _ in line) for line in session.lines] == original_document.splitlines()
 
 
-def _validate_office_input(raw_bytes: bytes, ext: str) -> tuple[str, str]:
+def _validate_office_input(
+    raw_bytes: bytes,
+    ext: str,
+    *,
+    storage_backend: str | None = None,
+) -> tuple[str, str]:
     """書式保持パッチ対象の Office 原本を検証し、(正規化済み拡張子, MIME タイプ) を返す。"""
     normalized_ext = (ext or "").strip().lower()
     if normalized_ext and not normalized_ext.startswith("."):
@@ -1652,9 +1693,10 @@ def _validate_office_input(raw_bytes: bytes, ext: str) -> tuple[str, str]:
         raise ValueError(f"書式保持パッチの対象外形式です（{normalized_ext or '拡張子なし'}）。対応形式: {allowed}")
     if not raw_bytes:
         raise ValueError("Office 原本が空です。")
-    if len(raw_bytes) > MAX_PATCH_INPUT_BYTES:
-        raise ValueError(f"Office 原本が上限（{MAX_PATCH_INPUT_BYTES // (1024 * 1024)}MB）を超えています。")
-    _check_ooxml_zip_safety(raw_bytes)
+    max_input_bytes = max_office_patch_input_bytes(storage_backend=storage_backend)
+    if len(raw_bytes) > max_input_bytes:
+        raise ValueError(f"Office 原本が上限（{max_input_bytes // (1024 * 1024)}MB）を超えています。")
+    _check_ooxml_zip_safety(raw_bytes, max_uncompressed=_max_uncompressed_bytes(max_input_bytes))
     return normalized_ext, media_type
 
 
@@ -1673,12 +1715,14 @@ def patch_office_binary(
     ext: str,
     original_document: str,
     findings: list[ReviewFinding],
+    *,
+    storage_backend: str | None = None,
 ) -> OfficePatchResult:
     """採用済み指摘だけを Office 原本へ書式保持のまま局所適用し、修正版バイナリを返す。
 
     ブロッキング処理のため、非同期コンテキストからは asyncio.to_thread で呼び出すこと。
     """
-    normalized_ext, media_type = _validate_office_input(raw_bytes, ext)
+    normalized_ext, media_type = _validate_office_input(raw_bytes, ext, storage_backend=storage_backend)
 
     try:
         if normalized_ext == ".docx":
@@ -2138,13 +2182,14 @@ def patch_docx_redline(
     *,
     author: str = DEFAULT_REDLINE_AUTHOR,
     timestamp_iso: str = "",
+    storage_backend: str | None = None,
 ) -> OfficePatchResult:
     """採用済み指摘を Word 原本へ変更履歴（w:del / w:ins）と根拠コメント付きで書き込んだ .docx を返す。
 
     `patch_office_binary` と同じ対応付け・別名参照・衝突判定を使い、段落スタイル・非対象 run・既存コメントを保持する。
     ブロッキング処理のため、非同期コンテキストからは asyncio.to_thread で呼び出すこと。
     """
-    _validate_office_input(raw_bytes, ".docx")
+    _validate_office_input(raw_bytes, ".docx", storage_backend=storage_backend)
     try:
         session = _open_aligned_docx_session(raw_bytes, original_document)
         return _redline_session(session, original_document, findings, author=author, timestamp_iso=timestamp_iso)

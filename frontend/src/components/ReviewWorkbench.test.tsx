@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { getDelegatedApiAuth } from '../lib/api-auth'
 import { ReviewWorkbench } from './ReviewWorkbench'
 
 const mockFetch = vi.fn()
@@ -1193,7 +1194,7 @@ describe('ReviewWorkbench Phase 3.5 practitioner upgrades', () => {
       fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
       fireEvent.click(screen.getByText('workbench.action.run_review'))
       await screen.findByText('REV-001')
-      expect(onActiveCaseChange).toHaveBeenLastCalledWith(expect.objectContaining({ case_id: 'case-123' }))
+      await waitFor(() => expect(onActiveCaseChange).toHaveBeenLastCalledWith(expect.objectContaining({ case_id: 'case-123' })))
 
       // 根拠ソース欄から構成図（今回の判定経路）を開ける
       fireEvent.click(screen.getByRole('button', { name: 'workbench.evidence.open_architecture' }))
@@ -1223,6 +1224,149 @@ describe('ReviewWorkbench Phase 3.5 practitioner upgrades', () => {
       ).toBe(true)
     } finally {
       confirmSpy.mockRestore()
+    }
+  })
+})
+
+const PACK_STUDIO_TITLE = 'Rule Pack Studio — 規程から5分で専用ルールパックを生成'
+const SIGNED_IN_AUTH = { headers: { Authorization: 'Bearer test-token' }, status: 'ok' as const }
+
+describe('ReviewWorkbench Phase 4 UI', () => {
+  beforeEach(() => {
+    mockFetch.mockReset()
+  })
+
+  it('mounts Pack Studio only while it is open from the toolbar (no hidden dialog, file input or pack fetch when closed)', async () => {
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url) =>
+          url.endsWith('/api/workbench/pack-studio/packs')
+            ? new Response(JSON.stringify({ packs: [] }), { status: 200 })
+            : undefined,
+    )
+    const packListCalls = () =>
+          mockFetch.mock.calls.filter((c) => String(c[0]).endsWith('/api/workbench/pack-studio/packs'))
+
+    render(<ReviewWorkbench t={t} />)
+    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+    expect(document.querySelector('dialog')).toBeNull()
+    expect(document.querySelector('input[type="file"][hidden]')).toBeNull()
+    expect(packListCalls()).toHaveLength(0)
+
+    const opener = screen.getByRole('button', { name: 'workbench.action.pack_studio' })
+    fireEvent.click(opener)
+    const studio = screen.getByRole('dialog', { name: PACK_STUDIO_TITLE })
+    expect(studio).toHaveAttribute('open')
+    expect(await within(studio).findByText(/まだ保存済みのカスタム Pack はありません/)).toBeInTheDocument()
+    expect(packListCalls()).toHaveLength(1)
+
+    fireEvent.click(within(studio).getByRole('button', { name: 'Rule Pack Studio を閉じる' }))
+    expect(document.querySelector('dialog')).toBeNull()
+    expect(opener).toHaveFocus()
+  })
+
+  it('switches to the ビジュアル赤入れ tab and quick-accepts with exactly the drafted replacement', async () => {
+    const labels: Record<string, string> = { 'workbench.tab.visual': 'ビジュアル赤入れ' }
+    const templatedT = (key: string) => labels[key] ?? key
+    const drafted = 'Microsoft Foundry（正式名称）'
+    const acceptedCase = {
+          ...SAMPLE_CASE,
+          revision: 3,
+          findings: [{ ...SAMPLE_CASE.findings[0], decision: 'accepted', custom_replacement: drafted }],
+    }
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
+          if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+            return new Response(JSON.stringify({ case: SAMPLE_CASE }), { status: 201 })
+          }
+          if (url.includes('/findings/REV-001')) {
+            return new Response(JSON.stringify({ case: acceptedCase }), { status: 200 })
+          }
+          return undefined
+    })
+
+    render(<ReviewWorkbench t={templatedT} />)
+    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+    fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+    fireEvent.click(screen.getByText('workbench.action.run_review'))
+    await screen.findByText('REV-001')
+
+    const visualTab = screen.getByRole('button', { name: 'ビジュアル赤入れ' })
+    fireEvent.click(visualTab)
+    expect(visualTab).toHaveAttribute('aria-pressed', 'true')
+    const visual = screen.getByTestId('wb-visual-document')
+
+    fireEvent.change(screen.getByLabelText('REV-001 replacement'), { target: { value: drafted } })
+    fireEvent.click(within(visual).getByRole('button', { name: /Azure AI Foundry\s*REV-001/ }))
+    const strip = within(visual).getByRole('group', { name: /REV-001/ })
+    expect(strip).toHaveTextContent(`→ ${drafted}`)
+    fireEvent.click(within(strip).getByRole('button', { name: '採用' }))
+
+    await waitFor(() => expect(within(visual).getByText(drafted, { selector: 'ins' })).toBeInTheDocument())
+    const patchCall = mockFetch.mock.calls.find((c) => String(c[0]).includes('/findings/REV-001'))
+    expect(JSON.parse(String((patchCall?.[1] as RequestInit).body))).toMatchObject({
+          decision: 'accepted',
+          custom_replacement: drafted,
+          delete_match: false,
+          expected_revision: 2,
+    })
+    expect(within(visual).getByText('Azure AI Foundry', { selector: 'del' })).toBeInTheDocument()
+  })
+
+  it('marks a resumed case whose custom Pack was deleted as read-only instead of showing another Pack as active', async () => {
+    const orphanCase = { ...SAMPLE_CASE, case_id: 'case-orphan', domain_id: 'custom-deleted-pack' }
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
+          if (url.endsWith('/api/workbench/cases') && !init?.method) {
+            return new Response(
+              JSON.stringify({
+                cases: [{ ...CASE_LIST_ITEM, case_id: 'case-orphan', domain_id: 'custom-deleted-pack', title: '削除済み Pack の案件' }],
+              }),
+              { status: 200 },
+            )
+          }
+          if (url.endsWith('/api/workbench/cases/case-orphan')) {
+            return new Response(JSON.stringify({ case: orphanCase }), { status: 200 })
+          }
+          return undefined
+    })
+
+    render(<ReviewWorkbench t={t} />)
+    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toHaveAttribute('aria-selected', 'true'))
+    expect(screen.getByText('SE・営業 · v1.0.0')).toBeInTheDocument()
+
+    fireEvent.change(await screen.findByLabelText('workbench.recent.label'), { target: { value: 'case-orphan' } })
+
+    expect(await screen.findByText('カスタム Pack（削除済み・参照のみ）')).toBeInTheDocument()
+    expect(screen.getByText('custom-deleted-pack')).toBeInTheDocument()
+    expect(screen.queryAllByRole('tab', { selected: true })).toHaveLength(0)
+    expect(screen.queryByText('SE・営業 · v1.0.0')).not.toBeInTheDocument()
+    expect(screen.getByText('REV-001')).toBeInTheDocument()
+  })
+
+  it('reloads Domain Packs (including owner custom packs) when the user signs in', async () => {
+    let signedIn = false
+    const customPack = { ...makePack('custom-ad', '自社広告 Pack', '広告審査'), is_custom: true }
+    vi.mocked(getDelegatedApiAuth).mockImplementation(async (options) => {
+          if (options?.interactive) signedIn = true
+          return signedIn ? SIGNED_IN_AUTH : { headers: {}, status: 'auth_required' }
+    })
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url) =>
+          url.endsWith('/api/domains') && signedIn
+            ? new Response(JSON.stringify({ ...SAMPLE_DOMAINS, domains: [...SAMPLE_DOMAINS.domains, customPack] }), {
+                status: 200,
+              })
+            : undefined,
+    )
+
+    try {
+          render(<ReviewWorkbench t={t} />)
+          const signIn = await screen.findByRole('button', { name: 'workbench.auth.sign_in' })
+          expect(screen.queryByRole('tab', { name: /自社広告 Pack/ })).not.toBeInTheDocument()
+
+          fireEvent.click(signIn)
+          expect(await screen.findByRole('tab', { name: /自社広告 Pack/ })).toBeInTheDocument()
+          expect(screen.queryByRole('button', { name: 'workbench.auth.sign_in' })).not.toBeInTheDocument()
+          // 既存の選択は維持し、サインインで別の Pack へ勝手に切り替えない
+          expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toHaveAttribute('aria-selected', 'true')
+    } finally {
+          vi.mocked(getDelegatedApiAuth).mockImplementation(async () => SIGNED_IN_AUTH)
     }
   })
 })

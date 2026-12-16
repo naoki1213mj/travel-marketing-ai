@@ -1068,3 +1068,41 @@ Azure Speech STT 用の短命 authorization token を Managed Identity で発行
 4. token は失効前に自動更新（`recognizer.authorizationToken` を差し替え）
 5. Azure Speech が利用不可・接続失敗の場合はブラウザの Web Speech API にフォールバック
 
+## Grounded Review Workbench API（Rule Pack Studio / PoC 評価センター）
+
+既存の企画書・提案書・社内文書（`.docx` / `.pptx` / `.xlsx` / `.pdf` / `.md` / `.txt`）を規程・法令に基づいて審査し、局所差分パッチ・Word 変更履歴（Track Changes）・原本書式維持 Office 出力・本人確認付き承認チェーンを提供するワークベンチ API です（実装: `src/api/workbench.py`）。
+
+### 主要エンドポイント
+
+| メソッド & パス | 用途 |
+| --- | --- |
+| `GET /api/domains` | 内蔵 6 業界 Pack + 呼び出し元所有者専用カスタム Pack 一覧 |
+| `GET /api/architecture/summary` | 非機密ランタイム構成（`storage_backend` / `binary_storage_backend` / `max_binary_bytes` 等） |
+| `POST /api/workbench/cases` / `POST /api/workbench/cases/upload` | テキストまたは Office / PDF 取り込みによる案件作成（`WORKBENCH_BLOB_STORAGE_ACCOUNT_URL` 構成時は Office 原本最大 50MB、非構成時は 10MB） |
+| `POST /api/workbench/cases/{case_id}/review` | 審査実行および修正版非破壊再検査（`target_source="revised"`）。案件作成時の `pack_snapshot` 版で固定検査し、`migrate_to_latest_pack=true` 時のみ最新版へ明示移行 |
+| `PATCH /api/workbench/cases/{case_id}/findings/{finding_id}` | 指摘単位の採否更新（`expected_revision` 楽観ロック必須） |
+| `POST /api/workbench/cases/{case_id}/apply` / `/approve` | 採用指摘の局所適用およびハッシュ連鎖承認 |
+| `GET /api/workbench/cases/{case_id}/export` | `format=xlsx \| docx \| pptx \| md \| original \| docx_redline`（`expected_revision` 検証付き） |
+| `DELETE /api/workbench/cases/{case_id}` | 案件本体と保管済み原本バイナリの所有者チェック付き削除 |
+
+### Rule Pack Studio（所有者分離カスタム Pack）
+
+| メソッド & パス | 用途 |
+| --- | --- |
+| `POST /api/workbench/pack-studio/draft` / `draft-upload` | 規程テキストまたは PDF/Office から編集可能な Pack 下書きを生成（選言「または」・否定「必須としない」・ReDoS 静的検査対応） |
+| `POST /api/workbench/pack-studio/preview` | 保存前下書きのサンプル原稿ライブテスト |
+| `GET /api/workbench/pack-studio/packs` | 所有者のカスタム Pack 一覧（編集用ドラフト付き） |
+| `POST /api/workbench/pack-studio/packs` | 原子的 CAS 保存。新規作成は `expected_version: null`（衝突時 `409 Conflict`）、更新は取得済み版を `expected_version` に指定（不一致時 `409 Conflict`） |
+| `GET /api/workbench/pack-studio/packs/{pack_id}/export` | `DOMAIN_PACKS_PATH` overlay 互換 JSON 書き出し |
+| `DELETE /api/workbench/pack-studio/packs/{pack_id}` | 所有するカスタム Pack の削除（既存案件の `pack_snapshot` には影響しない） |
+
+### PoC 評価センター（過去案件一括評価 & 稟議レポート）
+
+| メソッド & パス | 用途 |
+| --- | --- |
+| `POST /api/workbench/benchmark` | ゴールデン回帰または顧客過去案件の再現率・適合率・誤指摘率・処理時間を計測し、`evaluation_run_id` と `poc_gate_status`（`pass \| fail \| insufficient_evidence \| not_applicable`）を返却 |
+| `GET /api/workbench/benchmark/template?domain_id=...` | 顧客入力用 Excel テンプレート（`PoC_Cases` 空欄入力シート + 非取込の `記入例_Reference` + 計算ルール含む `Rule_Reference`） |
+| `POST /api/workbench/benchmark/import` | 記入済み Excel からの一括取り込み＆評価（未記入テンプレート・矛盾ラベルは `400` 拒否） |
+| `POST /api/workbench/benchmark/report` | サーバー権威 `evaluation_run_id`（または `custom_cases` 再計算）に基づく 16:9 経営報告 `.pptx` / 稟議書 `.docx` 生成 |
+
+

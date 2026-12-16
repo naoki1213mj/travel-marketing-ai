@@ -27,7 +27,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from src.domain_packs import DomainPack, evaluate_domain_calculators, get_domain_pack
 from src.workbench_binary_store import (
@@ -36,6 +36,7 @@ from src.workbench_binary_store import (
     apply_binary_result_to_case,
     clear_sqlite_binaries_sync,
     delete_case_and_binary_sync,
+    get_max_office_upload_bytes,
     load_source_binary_sync,
     prepare_source_binary,
     safe_source_filename,
@@ -233,6 +234,8 @@ class RecheckSummary(BaseModel):
     """修正版（第 2 稿）を決定的ルールで再検査した結果と、前回指摘との突合（解消・残存・新規）。
 
     AI 文脈審査（llm_contextual）の指摘は決定的再検査で再現しないため突合対象から除外し、件数だけを記録する。
+    `pack_version` は再検査に実際に使った Pack の版、`pack_warning` は案件記録の版と異なる Pack で
+    評価せざるを得なかった場合（Pack スナップショット未記録の旧案件など）の警告。
     """
 
     target_source: Literal["original", "revised"]
@@ -244,16 +247,23 @@ class RecheckSummary(BaseModel):
     remaining_finding_ids: list[str] = Field(default_factory=list)
     new_finding_ids: list[str] = Field(default_factory=list)
     excluded_llm_finding_count: int = 0
+    pack_version: str = ""
+    pack_warning: str = ""
     checked_at: str
 
 
 class ReviewCase(BaseModel):
-    """案件中心の審査・修正ケース。"""
+    """案件中心の審査・修正ケース。
+
+    カスタム Pack の案件は作成時の Pack 全体を `pack_snapshot` に固定記録し、後から Pack が編集・削除されても
+    記録した `pack_version` のルールで再審査・再検査する（最新版への移行は明示操作のみ）。
+    """
 
     case_id: str
     owner_id: str
     domain_id: str
     pack_version: str
+    pack_snapshot: dict[str, Any] | None = None
     revision: int = 1
     title: str
     source_filename: str = ""
@@ -261,6 +271,7 @@ class ReviewCase(BaseModel):
     source_binary_ext: str = ""
     source_binary_sha256: str = ""
     source_binary_note: str = ""
+    source_binary_storage_backend: Literal["blob", "cosmos_inline", "sqlite"] | None = None
     original_document: str
     revised_document: str = ""
     custom_regulations: str = ""
@@ -279,9 +290,10 @@ class ReviewCase(BaseModel):
     updated_at: str
 
     def public_dict(self) -> dict[str, object]:
-        """owner_id を除いた API レスポンス用辞書を返す。"""
+        """owner_id と Pack スナップショット本体を除いた API レスポンス用辞書を返す。"""
         data = self.model_dump()
         data.pop("owner_id", None)
+        data["pack_snapshot_recorded"] = data.pop("pack_snapshot", None) is not None
         chain_ok, chain_msg = verify_approval_chain(self)
         data["approval_chain_valid"] = chain_ok
         data["approval_chain_message"] = chain_msg
@@ -305,8 +317,9 @@ def _check_ooxml_zip_safety(raw: bytes) -> None:
             total_uncompressed = sum(info.file_size for info in zf.infolist())
     except zipfile.BadZipFile as exc:
         raise ValueError("破損した Office ファイルです（有効な ZIP 構造ではありません）。") from exc
-    if total_uncompressed > MAX_UNCOMPRESSED_ZIP_BYTES:
-        raise ValueError("ファイルの展開後サイズが安全上限（50MB）を超えています。")
+    max_uncompressed = max(MAX_UNCOMPRESSED_ZIP_BYTES, get_max_office_upload_bytes() * 3)
+    if total_uncompressed > max_uncompressed:
+        raise ValueError(f"ファイルの展開後サイズが安全上限（{max_uncompressed // (1024 * 1024)}MB）を超えています。")
 
 
 def _extract_docx_text(raw: bytes) -> tuple[str, int, int]:
@@ -552,13 +565,18 @@ def extract_text_and_coverage_from_bytes(
     max_chars: int = MAX_DOCUMENT_CHARS,
 ) -> tuple[str, ReviewCoverageSummary]:
     """アップロードファイルからプレーンテキストと審査カバレッジを安全に抽出する（切り捨てず超過は拒否）。"""
-    if len(raw) > MAX_UPLOAD_BYTES:
-        raise ValueError(f"ファイルサイズが上限（{MAX_UPLOAD_BYTES // (1024 * 1024)}MB）を超えています。")
-
     ext = Path(filename or "").suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
         allowed = ", ".join(sorted(SUPPORTED_EXTENSIONS))
         raise ValueError(f"未対応のファイル形式です（{ext or '拡張子なし'}）。対応形式: {allowed}")
+
+    max_upload = (
+        get_max_office_upload_bytes()
+        if ext in PRESERVABLE_OFFICE_EXTENSIONS
+        else MAX_UPLOAD_BYTES
+    )
+    if len(raw) > max_upload:
+        raise ValueError(f"ファイルサイズが上限（{max_upload // (1024 * 1024)}MB）を超えています。")
 
     units: tuple[int, int] | None = None
     try:
@@ -723,7 +741,23 @@ _DOC_TAX_EXCL_RE = re.compile(
     r"(?:税抜(?:き)?|税別|\+税)[）)]?"
 )
 _CLAUSE_SPLIT_RE = re.compile(r"(?:[。；;・]+|、\s*かつ\s*)")
-_UNFILLED_PLACEHOLDER_RE = re.compile(r"【要記入|【要根拠確認|＜確認済み")
+_UNFILLED_PLACEHOLDER_RE = re.compile(r"【要記入|【要根拠確認|[＜<]確認済み|［要記入|\[要記入")
+# 必須記載の有無判定から除外する未記入プレースホルダー行・記入指示文。
+# 例: 「■ 参照仕様書: 型番【要記入】」「持ち込み規程（…）の記載要否を確認し追記してください。」
+# これらの行全体は未記入テンプレートまたは指示文のため、行内に含まれるラベル語句で必須要件を満たしたとみなさない。
+# NFKC 正規化で全角「＜」→半角「<」・全角「［」→半角「[」へ変換されるため両方を明示的に一致させる。
+_MANDATORY_UNFILLED_LINE_RE = re.compile(
+    r"【要記入|【要根拠確認|[＜<]確認済み|［要記入|\[要記入"
+    r"|[「『][^「」『』\n]{1,60}[」』]\s*を\s*(?:必ず)?(?:明記|記載|表示|追記|記入|併記)してください"
+    r"|の記載要否を確認し追記してください"
+)
+
+
+def _strip_unfilled_mandatory_markers(text: str) -> str:
+    """必須記載チェック用に、未記入プレースホルダー行と記入指示行を取り除いた本文を返す。"""
+    return "\n".join(
+        line for line in text.splitlines() if not _MANDATORY_UNFILLED_LINE_RE.search(line)
+    )
 
 
 def _extract_expected_price_from_clause(clause: str) -> str | None:
@@ -1050,12 +1084,14 @@ def _evaluate_custom_regulations(
                 unmatched_prohibitions.append(topic)
 
         # 5. 明示必須キーワード（他パターンと同一行にあっても独立して必ず検査する）
+        #    未記入プレースホルダー行・記入指示行に含まれる語句は記載済みとみなさない
+        mandatory_norm_doc = _strip_unfilled_mandatory_markers(norm_document)
         for m_req in _REQUIRED_TERM_RE.finditer(norm_clause):
             term = (m_req.group(1) or "").strip()
             if len(term) < 2 or term in {"こと", "もの", "場合", "以下", "上記", "全て", "すべて"}:
                 continue
             evaluated = True
-            if term not in norm_document:
+            if term not in mandatory_norm_doc:
                 _add(
                     clause,
                     rule_id="BYOD-REQUIRED-TERM",
@@ -1068,7 +1104,7 @@ def _evaluate_custom_regulations(
                     issue=f"持ち込み規程で求められている「{term}」の記載が原稿内に見当たりません。",
                     requires_evidence=True,
                     suggested_replacement=None,
-                    suggested_guidance=f"持ち込み規程（{clause[:100]}）の記載要否を確認し追記してください。",
+                    suggested_guidance=f"【要記入: {term}】持ち込み規程（{clause[:100]}）に基づき実データを追記してください。",
                 )
 
         # 禁止トピックが文字どおり一致しなかった条項（言い換えの可能性）と自動判定対象外の条項は切り捨てず全件記録する (B5)
@@ -1261,16 +1297,21 @@ def evaluate_document_deterministic_detailed(
     seq += len(byod.findings)
 
     # 3. 必須確認チェックリスト（原文・NFKC 正規化文のどちらかで記載を確認できれば記載ありとする）
+    #    未記入プレースホルダー（【要記入: 電話番号】等）・記入指示文に含まれる語句は記載とみなさない
+    mandatory_document = _strip_unfilled_mandatory_markers(document)
+    mandatory_norm_document = _strip_unfilled_mandatory_markers(norm_document)
     for req in pack.required_items:
         missing_groups: list[str] = []
         if req.required_groups or req.required_group_patterns:
-            missing_groups = req.missing_group_labels(document)
-            if missing_groups and norm_document != document:
-                missing_in_normalized = set(req.missing_group_labels(norm_document))
+            missing_groups = req.missing_group_labels(mandatory_document)
+            if missing_groups and mandatory_norm_document != mandatory_document:
+                missing_in_normalized = set(req.missing_group_labels(mandatory_norm_document))
                 missing_groups = [label for label in missing_groups if label in missing_in_normalized]
             is_missing = bool(missing_groups)
         else:
-            is_missing = not any(kw in document or kw in norm_document for kw in req.any_keywords)
+            is_missing = not any(
+                kw in mandatory_document or kw in mandatory_norm_document for kw in req.any_keywords
+            )
 
         if is_missing:
             _ensure_finding_capacity(findings, 1)
@@ -2015,9 +2056,85 @@ async def _run_foundry_llm_contextual_review(
 
 
 def clear_workbench_store() -> None:
-    """テスト用: SQLite 永続ストア内の全案件および原本バイナリを削除する。"""
+    """テスト用: SQLite 永続ストア内の全案件・原本バイナリ・カスタム Pack・ベンチマーク履歴を削除する。"""
+    from src.pack_studio_store import clear_sqlite_custom_packs_sync
+    from src.workbench_benchmark import clear_benchmark_runs
+
     clear_sqlite_store_sync()
     clear_sqlite_binaries_sync()
+    clear_sqlite_custom_packs_sync()
+    clear_benchmark_runs()
+
+
+def resolve_pack_for_owner_sync(domain_id: str, owner_id: str) -> DomainPack | None:
+    """内蔵 Domain Pack → 所有者専用カスタム Pack の順で安全に Pack を解決する。"""
+    builtin = get_domain_pack(domain_id)
+    if builtin is not None:
+        return builtin
+    if not owner_id:
+        return None
+    from src.pack_studio_store import get_custom_pack_sync
+
+    return get_custom_pack_sync(owner_id, domain_id)
+
+
+def serialize_domain_pack_snapshot(pack: DomainPack) -> dict[str, Any]:
+    """案件へ固定記録する Pack スナップショット（JSON 互換 dict）を返す。"""
+    return pack.model_dump(mode="json")
+
+
+def deserialize_domain_pack_snapshot(data: dict[str, Any]) -> DomainPack:
+    """案件に記録した Pack スナップショットを検証済み DomainPack へ復元する（不正な場合は ValidationError）。"""
+    return DomainPack.model_validate(data)
+
+
+def _case_pack_snapshot(pack: DomainPack) -> dict[str, Any] | None:
+    """カスタム Pack（内蔵・サーバー管理 overlay 以外）だけスナップショットを返す（内蔵 Pack は版固定のため不要）。"""
+    return None if get_domain_pack(pack.id) is not None else serialize_domain_pack_snapshot(pack)
+
+
+def resolve_case_pack_sync(
+    case: ReviewCase,
+    owner_id: str,
+    *,
+    migrate_to_latest_pack: bool = False,
+) -> tuple[DomainPack | None, str]:
+    """案件の審査に使う Pack と警告文を返す。
+
+    - 既定: 案件に記録した `pack_snapshot`（作成時の `pack_version`）を使う。Pack が後から編集・削除されても変わらない
+    - スナップショット未記録（内蔵 Pack・旧案件）: 現行 Pack を解決し、記録版と異なれば警告文を返す
+    - `migrate_to_latest_pack=True`: スナップショットを無視して最新の Pack を解決する（呼び出し側で案件の版を更新する）
+    """
+    if case.pack_snapshot is not None and not migrate_to_latest_pack:
+        try:
+            return deserialize_domain_pack_snapshot(case.pack_snapshot), ""
+        except ValidationError as exc:
+            logger.error("案件 %s の Pack スナップショットが不正です: %s", case.case_id, exc)
+            raise ValueError(
+                "案件に記録された Pack スナップショットを読み込めません。最新の Pack へ移行して再審査してください。"
+            ) from exc
+    pack = resolve_pack_for_owner_sync(case.domain_id, owner_id)
+    if pack is None or migrate_to_latest_pack or pack.version == case.pack_version:
+        return pack, ""
+    warning = (
+        f"案件作成時の Pack v{case.pack_version} のスナップショットが記録されていないため、"
+        f"現行の Pack v{pack.version} で評価しました。結果は作成時の規程と異なる可能性があります。"
+    )
+    logger.warning("案件 %s: %s", case.case_id, warning)
+    return pack, warning
+
+
+def _apply_pack_to_case(case: ReviewCase, pack: DomainPack) -> bool:
+    """案件の Pack 版・スナップショットを指定 Pack へ更新し、版またはルール内容が変わったかを返す。
+
+    カスタム Pack を削除して同 ID で再作成した場合も version が 1.0.0 に戻るため、
+    版番号の一致だけでなくスナップショット内容の一致も比較する。
+    """
+    new_snapshot = _case_pack_snapshot(pack)
+    changed = (case.pack_version != pack.version) or (case.pack_snapshot != new_snapshot)
+    case.pack_version = pack.version
+    case.pack_snapshot = new_snapshot
+    return changed
 
 
 def _save_case_atomic(
@@ -2105,7 +2222,7 @@ async def create_review_case(
     `coverage` はファイル取り込み時の抽出カバレッジ（`extract_upload_with_coverage`）。未指定のテキスト入力は
     1 行 = 1 単位のカバレッジを作成する。
     """
-    pack = get_domain_pack(domain_id)
+    pack = await asyncio.to_thread(resolve_pack_for_owner_sync, domain_id, owner_id)
     if pack is None:
         raise ValueError(f"未登録の Domain Pack です: {domain_id}")
 
@@ -2139,6 +2256,7 @@ async def create_review_case(
         owner_id=owner_id,
         domain_id=pack.id,
         pack_version=pack.version,
+        pack_snapshot=_case_pack_snapshot(pack),
         revision=1,
         title=cleaned_title,
         source_filename=cleaned_filename,
@@ -2171,6 +2289,7 @@ async def _patch_case_original_office(case: ReviewCase, owner_id: str) -> Office
         case.case_id,
         owner_id,
         expected_sha256=case.source_binary_sha256,
+        storage_backend=case.source_binary_storage_backend,
     )
     if stored is None:
         raise ValueError("原本 Office バイナリが見つかりません（保管期間切れまたは別所有者の案件です）。")
@@ -2181,6 +2300,7 @@ async def _patch_case_original_office(case: ReviewCase, owner_id: str) -> Office
         stored.ext,
         case.original_document,
         case.findings,
+        storage_backend=stored.storage_backend or case.source_binary_storage_backend,
     )
 
 
@@ -2275,6 +2395,7 @@ async def export_case_docx_redline(case: ReviewCase, owner_id: str) -> OfficePat
         case.case_id,
         owner_id,
         expected_sha256=case.source_binary_sha256,
+        storage_backend=case.source_binary_storage_backend,
     )
     if stored is None:
         raise ValueError("原本 Word ファイルが見つかりません（保管期間切れまたは別所有者の案件です）。")
@@ -2285,6 +2406,7 @@ async def export_case_docx_redline(case: ReviewCase, owner_id: str) -> OfficePat
         case.findings,
         author=author,
         timestamp_iso=timestamp,
+        storage_backend=stored.storage_backend or case.source_binary_storage_backend,
     )
 
 
@@ -2359,11 +2481,14 @@ async def _recheck_revised_document(
     owner_id: str,
     *,
     expected_revision: int | None,
+    migrate_to_latest_pack: bool = False,
 ) -> ReviewCase:
     """局所反映済みの修正版（第 2 稿）を決定的ルールで非破壊に再検査する。
 
     原文・修正版・差分・指摘の採否・原本 Office 反映検証・承認履歴は一切変更せず、結果を
     `recheck_summary` と `revised_recheck_findings` にだけ保存するため、有効な承認ハッシュチェーンは維持される。
+    再検査は案件に記録した Pack スナップショット（作成時の版）で行い、`migrate_to_latest_pack=True` の場合だけ
+    最新の Pack へ移行する（Pack 版が変わる場合は承認の前提が変わるため既存承認を失効させる）。
     """
     case, etag = await asyncio.to_thread(load_case_with_etag_sync, case_id, owner_id, ReviewCase)
     if case is None:
@@ -2374,7 +2499,9 @@ async def _recheck_revised_document(
     if case.apply_audit is None and case.status not in ("applied", "approved"):
         raise ValueError("修正版がまだ生成されていません。先に「採用分のみ局所反映」を実行してください。")
 
-    pack = get_domain_pack(case.domain_id)
+    pack, pack_warning = await asyncio.to_thread(
+        resolve_case_pack_sync, case, owner_id, migrate_to_latest_pack=migrate_to_latest_pack
+    )
     if pack is None:
         raise ValueError(f"Domain Pack が見つかりません: {case.domain_id}")
 
@@ -2388,7 +2515,13 @@ async def _recheck_revised_document(
     for i, item in enumerate(rechecked, 1):
         item.finding_id = f"RCK-{i:03d}"
     summary = _summarize_recheck(case.findings, rechecked)
+    summary.pack_version = pack.version
+    summary.pack_warning = pack_warning
 
+    if migrate_to_latest_pack and _apply_pack_to_case(case, pack):
+        _invalidate_active_approvals(case, f"Pack を v{pack.version} へ移行したため過去の承認が失効しました")
+        if case.status == "approved":
+            case.status = "applied"
     case.recheck_summary = summary
     case.revised_recheck_findings = rechecked
     case.revision += 1
@@ -2402,6 +2535,22 @@ async def _recheck_revised_document(
     return case
 
 
+async def recheck_review_case(
+    case_id: str,
+    owner_id: str,
+    *,
+    expected_revision: int | None = None,
+    migrate_to_latest_pack: bool = False,
+) -> ReviewCase:
+    """局所反映済みの修正版を、案件に記録した Pack 版（既定）または最新の Pack（明示移行時）で非破壊に再検査する。"""
+    return await _recheck_revised_document(
+        case_id,
+        owner_id,
+        expected_revision=expected_revision,
+        migrate_to_latest_pack=migrate_to_latest_pack,
+    )
+
+
 async def run_review_for_case(
     case_id: str,
     owner_id: str,
@@ -2411,11 +2560,14 @@ async def run_review_for_case(
     enable_web_iq: bool = False,
     review_model: str | None = None,
     target_source: Literal["original", "revised"] = "original",
+    migrate_to_latest_pack: bool = False,
 ) -> ReviewCase:
     """案件に対して判定前グラウンディング + 審査（スレッドオフロード + 原子的 CAS 保存）を実行する。
 
     `target_source="revised"` は局所反映済みの修正版を決定的ルールで非破壊に再検査し、前回指摘との
     突合（解消・残存・新規）だけを記録する（AI 文脈審査・Web IQ は再検査では実行しない）。
+    審査・再検査とも案件に記録した Pack スナップショット（作成時の版）を使い、`migrate_to_latest_pack=True`
+    の場合だけ最新の Pack へ移行して案件の `pack_version` / `pack_snapshot` を更新する。
     """
     from src.model_deployments import resolve_model_deployment
 
@@ -2424,7 +2576,12 @@ async def run_review_for_case(
         validated_model = resolve_model_deployment(review_model.strip())
 
     if target_source == "revised":
-        return await _recheck_revised_document(case_id, owner_id, expected_revision=expected_revision)
+        return await _recheck_revised_document(
+            case_id,
+            owner_id,
+            expected_revision=expected_revision,
+            migrate_to_latest_pack=migrate_to_latest_pack,
+        )
 
     case, etag = await asyncio.to_thread(load_case_with_etag_sync, case_id, owner_id, ReviewCase)
     if case is None:
@@ -2433,17 +2590,20 @@ async def run_review_for_case(
     if case.revision != base_revision:
         raise RevisionConflictError("他の操作により案件が更新されました。最新状態を読み込んで再実行してください。")
 
-    pack = get_domain_pack(case.domain_id)
+    pack, pack_warning = await asyncio.to_thread(
+        resolve_case_pack_sync, case, owner_id, migrate_to_latest_pack=migrate_to_latest_pack
+    )
     if pack is None:
         raise ValueError(f"Domain Pack が見つかりません: {case.domain_id}")
 
     iq_record = await _prefetch_foundry_iq_for_pack(pack, case.original_document)
+    pack_excerpt = f"{pack_warning} {pack.regulations_summary}" if pack_warning else pack.regulations_summary
     evidence_sources: list[EvidenceSourceRecord] = [
         EvidenceSourceRecord(
             source="pack_rule",
             state="deterministic",
             title=f"{pack.name} ルールセット v{pack.version}（{len(pack.rules)} ルール / {len(pack.required_items)} 必須確認）",
-            excerpt=pack.regulations_summary[:280],
+            excerpt=pack_excerpt[:280],
             used_in_verdict=True,
         )
     ]
@@ -2518,7 +2678,7 @@ async def run_review_for_case(
     if latest.revision != base_revision:
         raise RevisionConflictError("審査実行中に案件が別操作で更新されたため反映を中止しました。")
     _invalidate_active_approvals(latest, "再審査を実行したため過去の承認が失効しました")
-    latest.pack_version = pack.version
+    _apply_pack_to_case(latest, pack)
     latest.evidence_sources = evidence_sources
     latest.findings = findings
     latest.unverified_custom_rules = unverified_rules
@@ -2871,6 +3031,7 @@ __all__ = [
     "count_custom_regulation_clauses",
     "create_review_case",
     "delete_review_case",
+    "deserialize_domain_pack_snapshot",
     "evaluate_document_deterministic",
     "evaluate_document_deterministic_detailed",
     "export_case_docx",
@@ -2886,9 +3047,12 @@ __all__ = [
     "list_review_case_summaries",
     "map_normalized_span",
     "normalize_for_match_with_map",
+    "recheck_review_case",
     "redline_mode_for_case",
+    "resolve_case_pack_sync",
     "run_review_for_case",
     "sanitize_xml_text",
+    "serialize_domain_pack_snapshot",
     "update_finding_decision",
     "verify_approval_chain",
 ]

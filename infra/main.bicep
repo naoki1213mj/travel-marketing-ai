@@ -110,6 +110,13 @@ param frontendClientId string = ''
 @description('APIM が validate する JWT の audience (frontend MSAL が取得するスコープ毎の audience)。')
 param expectedJwtAudience string = 'https://ai.azure.com'
 
+// ----- 審査ワークベンチ 原本保管（Azure Blob Storage・最大 50MB） -----
+@description('審査ワークベンチの原本 Office（最大 50MB）を Azure Blob Storage に保管する（opt-in）。false の場合は従来どおり Cosmos DB（1.2MB まで）/ SQLite に保管する。')
+param enableWorkbenchBlobStorage bool = false
+
+@description('原本保管コンテナに時間ベース不変（WORM）保持ポリシーを設定するか（保持期間中は案件削除時の原本削除も失敗する）')
+param enableWorkbenchBlobImmutability bool = false
+
 var abbrs = loadJsonContent('abbreviations.json')
 var resourceToken = toLower(uniqueString(subscription().id, environmentName, location))
 var tags = {
@@ -127,6 +134,10 @@ var containerAppsVnetIntegrationApproved = enableContainerAppsVnetIntegration &&
 var privateNetworkSuffix = containerAppsVnetIntegrationApproved ? '-pn' : ''
 var containerAppsEnvName = '${abbrs.containerAppsEnv}${resourceToken}${privateNetworkSuffix}'
 var containerAppName = '${abbrs.containerApp}${resourceToken}${privateNetworkSuffix}'
+// Blob URL は Container App ⇔ Storage（RBAC に Container App の principalId が必要）の循環参照を避けるため名前から導出する
+var workbenchStorageAccountName = 'stwb${resourceToken}'
+var workbenchBlobContainerName = 'workbench-originals'
+var workbenchBlobStorageAccountUrl = enableWorkbenchBlobStorage ? 'https://${workbenchStorageAccountName}.blob.${environment().suffixes.storage}' : ''
 
 // リソースグループ
 resource rg 'Microsoft.Resources/resourceGroups@2024-07-01' = {
@@ -278,6 +289,26 @@ module containerApp 'modules/container-app.bicep' = {
     trustedAuthHeaderValue: trustedAuthHeaderSecret
     trustAuthHeaderClaims: trustAuthHeaderClaims
     publicAppBaseUrl: publicAppBaseUrl
+    workbenchBlobStorageAccountUrl: workbenchBlobStorageAccountUrl
+    workbenchBlobContainer: workbenchBlobContainerName
+  }
+}
+
+// 審査ワークベンチ 原本保管 Storage（opt-in）
+// VNet 統合 CAE の承認時は Private Endpoint + 公開アクセス無効、未承認時は Entra ID 認証のみの公開エンドポイント
+module workbenchStorage 'modules/workbench-storage.bicep' = if (enableWorkbenchBlobStorage) {
+  name: 'workbench-storage'
+  scope: rg
+  params: {
+    name: workbenchStorageAccountName
+    location: location
+    tags: tags
+    containerName: workbenchBlobContainerName
+    containerAppPrincipalId: containerApp.outputs.principalId
+    enableImmutabilityPolicy: enableWorkbenchBlobImmutability
+    enablePrivateEndpoint: containerAppsVnetIntegrationApproved
+    privateEndpointsSubnetId: vnet.outputs.privateEndpointsSubnetId
+    vnetId: vnet.outputs.id
   }
 }
 
@@ -393,4 +424,6 @@ output IMPROVEMENT_MCP_ENDPOINT string = improvementMcpEndpoint
 output AZURE_LOGIC_APP_NAME string = logicApp.outputs.name
 output AZURE_RESOURCE_GROUP string = rg.name
 output COSMOS_DB_ENDPOINT string = cosmosDb.outputs.endpoint
+output WORKBENCH_BLOB_STORAGE_ACCOUNT_URL string = workbenchBlobStorageAccountUrl
+output WORKBENCH_BLOB_CONTAINER string = enableWorkbenchBlobStorage ? workbenchBlobContainerName : ''
 output SERVICE_WEB_ENDPOINTS array = [containerApp.outputs.uri]
