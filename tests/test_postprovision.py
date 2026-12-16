@@ -608,6 +608,67 @@ def test_ensure_storage_account_updates_existing_storage_network_settings(monkey
     )
 
 
+def test_ensure_storage_account_fails_fast_when_policy_enforces_disabled_public_access(monkeypatch) -> None:
+    """Azure Policy 等で publicNetworkAccess が Disabled に書き戻された場合は即座に失敗させる"""
+
+    def fake_run_cli(command: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        if command[:4] == ["az", "storage", "account", "show"]:
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps({"name": "stfnabc123"}), stderr="")
+        if command[:4] == ["az", "storage", "account", "update"]:
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                stdout=json.dumps({"name": "stfnabc123", "publicNetworkAccess": "Disabled"}),
+                stderr="",
+            )
+        raise AssertionError(f"unexpected command: {command}")
+
+    monkeypatch.setattr(postprovision_module, "_run_cli", fake_run_cli)
+
+    result = postprovision_module.ensure_storage_account(
+        resource_group="rg-dev",
+        location="eastus2",
+        storage_account_name="stfnabc123",
+    )
+
+    assert result is False
+
+
+def test_ensure_storage_account_allows_disabled_public_access_when_private_endpoint_exists(monkeypatch) -> None:
+    """Private Endpoint が構成済みなら publicNetworkAccess=Disabled でも配備を継続する"""
+
+    def fake_run_cli(command: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        if command[:4] == ["az", "storage", "account", "show"]:
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps({"name": "stfnabc123"}), stderr="")
+        if command[:4] == ["az", "storage", "account", "update"]:
+            assert "-o" in command and "json" in command
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                stdout=json.dumps(
+                    {
+                        "name": "stfnabc123",
+                        "publicNetworkAccess": "Disabled",
+                        "privateEndpointConnections": [{"id": "/subscriptions/sub/privateEndpointConnections/pe1"}],
+                    }
+                ),
+                stderr="",
+            )
+        raise AssertionError(f"unexpected command: {command}")
+
+    monkeypatch.setattr(postprovision_module, "_run_cli", fake_run_cli)
+
+    result = postprovision_module.ensure_storage_account(
+        resource_group="rg-dev",
+        location="eastus2",
+        storage_account_name="stfnabc123",
+    )
+
+    assert result is True
+
+
 def test_ensure_improvement_mcp_managed_identity_storage_switches_to_system_identity(monkeypatch) -> None:
     """Function App の storage 認証を system assigned managed identity へ切り替える"""
     commands: list[list[str]] = []
