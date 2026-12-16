@@ -33,6 +33,7 @@ from src.workbench_export import (
     export_case_xlsx,
 )
 from src.workbench_store import (
+    ItemTooLargeError,
     StorageUnavailableError,
     StoreConflictError,
     clear_sqlite_store_sync,
@@ -50,6 +51,9 @@ MAX_UNCOMPRESSED_ZIP_BYTES = 50 * 1024 * 1024  # 50 MB (ZIP bomb 対策)
 MAX_DOCUMENT_CHARS = 100_000
 MAX_CUSTOM_REGULATION_CHARS = 30_000
 MAX_EXCEL_ROWS_PER_SHEET = 2_000
+MAX_EXCEL_SCAN_ROWS = 10_000
+MAX_EXCEL_COLS = 100
+MAX_EXCEL_TOTAL_CELLS = 200_000
 MAX_FINDINGS = 500
 MAX_HITS_PER_RULE = 50
 SUPPORTED_EXTENSIONS = {".txt", ".md", ".markdown", ".docx", ".pptx", ".xlsx", ".pdf"}
@@ -79,6 +83,7 @@ class ApprovalRecord(BaseModel):
 
     approval_id: str
     approved_revision: int
+    hash_version: int = 1
     pack_version: str = ""
     approver_id: str
     approver_name: str
@@ -127,6 +132,7 @@ class ReviewFinding(BaseModel):
     suggested_guidance: str
     decision: FindingDecision = "pending"
     custom_replacement: str | None = None
+    delete_match: bool = False
     reviewer_comment: str = ""
     decided_at: str | None = None
 
@@ -219,13 +225,16 @@ def _extract_docx_text(raw: bytes) -> str:
             if text:
                 lines.append(text)
         elif tag == "tbl":
-            table_count += 1
             table = Table(child, doc)
-            lines.append(f"[表 {table_count}]")
+            table_rows: list[str] = []
             for row in table.rows:
                 cells = [cell.text.strip().replace("\n", " ") for cell in row.cells]
                 if any(cells):
-                    lines.append(" | ".join(cells))
+                    table_rows.append(" | ".join(cells))
+            if table_rows:
+                table_count += 1
+                lines.append(f"[表 {table_count}]")
+                lines.extend(table_rows)
     return "\n".join(lines)
 
 
@@ -254,10 +263,13 @@ def _extract_pptx_text(raw: bytes) -> str:
     prs = Presentation(io.BytesIO(raw))
     lines: list[str] = []
     for s_idx, slide in enumerate(prs.slides, 1):
-        lines.append(f"## [スライド {s_idx}]")
+        slide_lines: list[str] = []
         for shape in slide.shapes:
-            _extract_pptx_shape(shape, lines)
-        lines.append("")
+            _extract_pptx_shape(shape, slide_lines)
+        if slide_lines:
+            lines.append(f"## [スライド {s_idx}]")
+            lines.extend(slide_lines)
+            lines.append("")
     return "\n".join(lines).strip()
 
 
@@ -267,22 +279,53 @@ def _extract_xlsx_text(raw: bytes) -> str:
     _check_ooxml_zip_safety(raw)
     wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
     lines: list[str] = []
+    total_visited_cells = 0
     try:
         for sheet_name in wb.sheetnames:
             ws = wb[sheet_name]
-            lines.append(f"## [シート: {sheet_name}]")
-            row_count = 0
+            decl_rows = ws.max_row or 0
+            decl_cols = ws.max_column or 0
+            if decl_rows > MAX_EXCEL_SCAN_ROWS or decl_cols > MAX_EXCEL_COLS:
+                raise ValueError(
+                    f"シート「{sheet_name}」の宣言範囲（{decl_rows}行×{decl_cols}列）が安全上限"
+                    f"（{MAX_EXCEL_SCAN_ROWS}行×{MAX_EXCEL_COLS}列）を超えています。不要な空白行列を削除してアップロードしてください。"
+                )
+            if decl_rows * decl_cols > MAX_EXCEL_TOTAL_CELLS:
+                raise ValueError(
+                    f"シート「{sheet_name}」のセル総数が安全上限（{MAX_EXCEL_TOTAL_CELLS:,}セル）を超えています。"
+                )
+
+            sheet_lines: list[str] = []
+            nonempty_rows = 0
+            scanned_rows = 0
             for row in ws.iter_rows(values_only=True):
+                scanned_rows += 1
+                if scanned_rows > MAX_EXCEL_SCAN_ROWS:
+                    raise ValueError(
+                        f"シート「{sheet_name}」の走査行数が安全上限（{MAX_EXCEL_SCAN_ROWS}行）を超えています。"
+                    )
+                if len(row) > MAX_EXCEL_COLS:
+                    raise ValueError(
+                        f"シート「{sheet_name}」の列数が安全上限（{MAX_EXCEL_COLS}列）を超えています。"
+                    )
+                total_visited_cells += len(row)
+                if total_visited_cells > MAX_EXCEL_TOTAL_CELLS:
+                    raise ValueError(
+                        f"ワークブックの総セル走査数が安全上限（{MAX_EXCEL_TOTAL_CELLS:,}セル）を超えています。"
+                    )
                 cells = [str(v).strip() for v in row if v is not None and str(v).strip()]
                 if cells:
-                    row_count += 1
-                    if row_count > MAX_EXCEL_ROWS_PER_SHEET:
+                    nonempty_rows += 1
+                    if nonempty_rows > MAX_EXCEL_ROWS_PER_SHEET:
                         raise ValueError(
                             f"シート「{sheet_name}」の有効行数が上限（{MAX_EXCEL_ROWS_PER_SHEET}行）を超えています。"
                             "一部を見落とす審査を防ぐため、シートを分割してアップロードしてください。"
                         )
-                    lines.append(" | ".join(cells))
-            lines.append("")
+                    sheet_lines.append(" | ".join(cells))
+            if sheet_lines:
+                lines.append(f"## [シート: {sheet_name}]")
+                lines.extend(sheet_lines)
+                lines.append("")
     finally:
         wb.close()
     return "\n".join(lines).strip()
@@ -350,8 +393,8 @@ async def extract_text_from_upload(filename: str, raw: bytes, *, max_chars: int 
 # 顧客独自規程（5分 BYOD）の決定的チェック
 # ---------------------------------------------------------------------------
 
-_DISCOUNT_LIMIT_RE = re.compile(r"割引(?:は|上限)?\s*(\d{1,2})\s*%\s*(?:まで|以内|上限)")
-_DOC_DISCOUNT_RE = re.compile(r"(\d{1,2})\s*%\s*(?:OFF|オフ|割引|引き)", re.IGNORECASE)
+_DISCOUNT_LIMIT_RE = re.compile(r"割引(?:は|上限)?\s*(?<!\d)(\d{1,3})\s*%\s*(?:まで|以内|上限)")
+_DOC_DISCOUNT_RE = re.compile(r"(?<!\d)(\d{1,3})\s*%\s*(?:OFF|オフ|割引|引き)", re.IGNORECASE)
 _PRICE_ARROW_RE = re.compile(
     r"(?:→|⇒|->|から)\s*(?:改定後|新価格|新)?[^\n。]{0,12}?"
     r"(?:[¥￥]\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,9})(?![年月日件名版])"
@@ -373,8 +416,11 @@ _PROHIBITED_TOPIC_RE = re.compile(
 _PROHIBITED_SUFFIX_RE = re.compile(r"(?:訴求|表現|送信|利用)+$")
 _REQUIRED_TERM_RE = re.compile(r"「([^」]{2,20})」(?:を|で)?(?:必須|記載すること|明記すること|表示すること)")
 _TAX_INCL_RULE_RE = re.compile(r"税込(?:み)?(?:価格)?(?:で|を)?(?:表示|記載|明記|必須)")
-_DOC_TAX_EXCL_RE = re.compile(r"税抜(?:き)?|税別|\+税")
-_CLAUSE_SPLIT_RE = re.compile(r"[。；;]+")
+_DOC_TAX_EXCL_RE = re.compile(
+    r"(?:(?:[¥￥]\s*(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})|(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})\s*円)\s*[（(]?)?"
+    r"(?:税抜(?:き)?|税別|\+税)[）)]?"
+)
+_CLAUSE_SPLIT_RE = re.compile(r"(?:[。；;・]+|、\s*かつ\s*)")
 _UNFILLED_PLACEHOLDER_RE = re.compile(r"【要記入|【要根拠確認|＜確認済み")
 
 
@@ -606,6 +652,7 @@ def _evaluate_custom_regulations(
                     if len(t) >= 2 and t not in {"こと", "もの", "場合", "表現", "記載"}:
                         prohibited_topics.append(t)
 
+            unmatched_prohibitions: list[str] = []
             for topic in prohibited_topics:
                 compact_topic = re.sub(r"\s+", "", topic)
                 topic_hits = 0
@@ -645,6 +692,8 @@ def _evaluate_custom_regulations(
                             topic_hits,
                         )
                         seq += 1
+                if topic_hits == 0:
+                    unmatched_prohibitions.append(topic)
 
             # 5. 明示必須キーワード（他パターンと同一行にあっても独立して必ず検査する）
             for m_req in _REQUIRED_TERM_RE.finditer(clause):
@@ -673,6 +722,32 @@ def _evaluate_custom_regulations(
                             1,
                         )
                         seq += 1
+
+            # 禁止トピックが文字どおり一致しなかった場合（言い換えの可能性）は他条件の成否に関係なく手動確認へ残す
+            if unmatched_prohibitions and evaluated:
+                topics_str = "・".join(unmatched_prohibitions)
+                unverified_rules.append(f"禁止項目（言い換え確認）: {topics_str} / {clause[:160]}")
+                _append_finding(
+                    ReviewFinding(
+                        finding_id=f"REV-{seq:03d}",
+                        rule_id="BYOD-MANUAL-CHECK",
+                        category="顧客独自規程（禁止表現の手動確認）",
+                        severity="low",
+                        title=f"禁止項目「{topics_str}」の言い換え有無を手動確認",
+                        location="文書全体（持ち込み規程・手動確認）",
+                        line_number=None,
+                        original_excerpt="",
+                        issue=f"持ち込み規程の禁止項目「{topics_str}」は文字どおりの一致がありませんでしたが、言い換え表現が含まれていないか確認してください: {clause[:140]}",
+                        evidence_source="custom_regulation",
+                        evidence_citation=f"持ち込み規程: {clause[:120]}",
+                        evidence_state="custom_regulation",
+                        requires_evidence=True,
+                        suggested_replacement=None,
+                        suggested_guidance="原稿全体に言い換え・類似表現がないことを確認のうえ却下（確認済みコメント記入）または修正してください。",
+                    ),
+                    1,
+                )
+                seq += 1
 
             # 自動判定対象外または禁止トピックが言い換え等で見つからなかった規程は黙殺せず手動確認へ明示する
             if not evaluated:
@@ -708,9 +783,10 @@ def _evaluate_custom_regulations(
 
 
 async def _prefetch_foundry_iq_for_pack(pack: DomainPack, document: str) -> EvidenceSourceRecord:
-    """判定前に Foundry IQ ナレッジベースを照会し、実接続かフォールバックかを厳密に判定・記録する。"""
-    from src.agents.regulation_check import _KB_NAME, _get_search_credentials, search_knowledge_base
+    """判定前に Pack 指定の Foundry IQ ナレッジベースを照会し、実接続かフォールバックかを厳密に記録する。"""
+    from src.agents.regulation_check import _get_search_credentials, search_knowledge_base_for_kb
 
+    target_kb = pack.knowledge_base_name
     endpoint, _ = _get_search_credentials()
     if not endpoint:
         return EvidenceSourceRecord(
@@ -718,21 +794,21 @@ async def _prefetch_foundry_iq_for_pack(pack: DomainPack, document: str) -> Evid
             state="fallback",
             title=f"Domain Pack ローカル規程（{pack.name} v{pack.version}・Foundry IQ 未接続）",
             excerpt=pack.regulations_summary[:280],
-            used_in_verdict=True,
+            used_in_verdict=False,
         )
 
     query = f"{pack.name} {document[:160]}".strip()
     try:
-        raw = await search_knowledge_base(query)
+        raw = await search_knowledge_base_for_kb(query, knowledge_base_name=target_kb)
         raw_str = str(raw or "")
         is_live_kb = False
-        kb_used = _KB_NAME
+        kb_used = target_kb
         excerpt = raw_str[:400]
         try:
             parsed = json.loads(raw_str)
             if isinstance(parsed, dict):
                 source_name = str(parsed.get("source", ""))
-                kb_used = str(parsed.get("knowledge_base") or _KB_NAME)
+                kb_used = str(parsed.get("knowledge_base") or target_kb)
                 is_live_kb = source_name == "Foundry IQ Agentic Retrieval" and bool(parsed.get("results"))
                 if parsed.get("results") and isinstance(parsed["results"], list):
                     first_content = str(parsed["results"][0].get("content", ""))
@@ -745,9 +821,9 @@ async def _prefetch_foundry_iq_for_pack(pack: DomainPack, document: str) -> Evid
             return EvidenceSourceRecord(
                 source="foundry_iq",
                 state="grounded",
-                title=f"Foundry IQ KB ({kb_used})",
+                title=f"Foundry IQ KB ({kb_used}・事前参照コンテキスト)",
                 excerpt=excerpt,
-                used_in_verdict=True,
+                used_in_verdict=False,
             )
         return EvidenceSourceRecord(
             source="foundry_iq",
@@ -761,7 +837,7 @@ async def _prefetch_foundry_iq_for_pack(pack: DomainPack, document: str) -> Evid
         return EvidenceSourceRecord(
             source="foundry_iq",
             state="fallback",
-            title="ローカル規程フォールバック（Foundry IQ 照会失敗）",
+            title=f"ローカル規程フォールバック（Foundry IQ KB '{target_kb}' 照会失敗）",
             excerpt=pack.regulations_summary[:280],
             used_in_verdict=False,
         )
@@ -775,10 +851,10 @@ def evaluate_document_deterministic(
     foundry_iq_record: EvidenceSourceRecord | None = None,
 ) -> tuple[list[ReviewFinding], list[str]]:
     """Pack ルール・必須確認項目・顧客独自規程に対して決定的な構造化指摘を生成する。"""
+    del foundry_iq_record  # 決定的正規表現指摘を部分一致だけで Foundry IQ 根拠済みに偽装しない
     findings: list[ReviewFinding] = []
     doc_lines = document.splitlines()
     seq = 1
-    kb_grounded = bool(foundry_iq_record and foundry_iq_record.state == "grounded" and foundry_iq_record.excerpt)
 
     # 1. 行単位のルール検査（正確な文字オフセット match_start / match_end を記録）
     for rule in pack.rules:
@@ -789,12 +865,6 @@ def evaluate_document_deterministic(
                 rule_hits += 1
                 _ensure_finding_capacity(findings, rule_hits)
                 matched_text = match.group(0)
-                citation = rule.citation
-                ev_state: EvidenceState = "deterministic"
-                if kb_grounded and foundry_iq_record is not None:
-                    if any(tok in foundry_iq_record.excerpt for tok in (rule.category[:4], matched_text)):
-                        citation = f"{rule.citation} / {foundry_iq_record.title}"
-                        ev_state = "grounded"
                 findings.append(
                     ReviewFinding(
                         finding_id=f"REV-{seq:03d}",
@@ -808,9 +878,9 @@ def evaluate_document_deterministic(
                         match_end=match.end(),
                         original_excerpt=matched_text,
                         issue=rule.issue_template.format(match=matched_text),
-                        evidence_source="foundry_iq" if ev_state == "grounded" else "pack_rule",
-                        evidence_citation=citation,
-                        evidence_state=ev_state,
+                        evidence_source="pack_rule",
+                        evidence_citation=rule.citation,
+                        evidence_state="deterministic",
                         requires_evidence=rule.requires_evidence,
                         suggested_replacement=rule.suggested_replacement,
                         suggested_guidance=rule.suggested_guidance,
@@ -828,10 +898,22 @@ def evaluate_document_deterministic(
     findings.extend(byod_findings)
     seq += len(byod_findings)
 
-    # 3. 必須確認チェックリスト
+    # 3. 必須確認チェックリスト（複数グループ条件がある場合は欠落項目を個別に明示）
     for req in pack.required_items:
-        if not any(kw in document for kw in req.any_keywords):
+        missing_groups: list[str] = []
+        if req.required_groups:
+            for group_label, kws in req.required_groups.items():
+                if not any(kw in document for kw in kws):
+                    missing_groups.append(group_label)
+            is_missing = bool(missing_groups)
+        else:
+            is_missing = not any(kw in document for kw in req.any_keywords)
+
+        if is_missing:
             _ensure_finding_capacity(findings, 1)
+            issue_text = (
+                f"{req.issue}（未確認項目: {' / '.join(missing_groups)}）" if missing_groups else req.issue
+            )
             findings.append(
                 ReviewFinding(
                     finding_id=f"REV-{seq:03d}",
@@ -842,7 +924,7 @@ def evaluate_document_deterministic(
                     location="文書全体（必須確認項目）",
                     line_number=None,
                     original_excerpt="",
-                    issue=req.issue,
+                    issue=issue_text,
                     evidence_source="pack_rule",
                     evidence_citation=req.citation,
                     evidence_state="deterministic",
@@ -936,16 +1018,19 @@ def apply_accepted_findings_to_document(
                 conflicted_ids.append(f.finding_id)
                 continue
 
-            replacement = (
-                f.custom_replacement.strip()
-                if f.custom_replacement is not None and f.custom_replacement.strip()
-                else (f.suggested_replacement or "").strip()
-            )
-            if replacement:
-                new_piece = replacement
+            if f.delete_match:
+                new_piece = ""
             else:
-                marker = f"【要根拠確認 {f.finding_id}: {f.reviewer_comment or '審査確認待ち'}】"
-                new_piece = f"{orig_line[start:end]}{marker}"
+                replacement = (
+                    f.custom_replacement.strip()
+                    if f.custom_replacement is not None and f.custom_replacement.strip()
+                    else (f.suggested_replacement or "").strip()
+                )
+                if replacement:
+                    new_piece = replacement
+                else:
+                    marker = f"【要根拠確認 {f.finding_id}: {f.reviewer_comment or '審査確認待ち'}】"
+                    new_piece = f"{orig_line[start:end]}{marker}"
 
             updated_line = updated_line[:start] + new_piece + updated_line[end:]
             last_applied_start = start
@@ -1007,8 +1092,15 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _compute_findings_sha256(findings: list[ReviewFinding]) -> str:
-    """指摘の全監査フィールド（重大度・根拠・修正案・採否・コメント）を正規化 JSON 化してハッシュ化する。"""
+def _effective_document(case: ReviewCase) -> str:
+    """修正版テキストを返す（全削除後の空文字を有効値として扱い、未適用時のみ原文へフォールバック）。"""
+    if case.apply_audit is not None or case.status in ("applied", "approved"):
+        return case.revised_document
+    return case.revised_document if case.revised_document else case.original_document
+
+
+def _compute_findings_sha256_v1(findings: list[ReviewFinding]) -> str:
+    """旧バージョン（hash_version=1）互換の指摘ハッシュ計算。"""
     canonical = json.dumps(
         [
             {
@@ -1030,6 +1122,19 @@ def _compute_findings_sha256(findings: list[ReviewFinding]) -> str:
             }
             for f in findings
         ],
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return _sha256_text(canonical)
+
+
+def _compute_findings_sha256(findings: list[ReviewFinding], *, hash_version: int = 2) -> str:
+    """指摘の全永続フィールドを正規化 JSON 化してハッシュ化する（旧 hash_version=1 との後方互換を維持）。"""
+    if hash_version == 1:
+        return _compute_findings_sha256_v1(findings)
+    canonical = json.dumps(
+        [f.model_dump(mode="json") for f in findings],
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -1079,6 +1184,8 @@ def _compute_approval_chain_hash(
 def verify_approval_chain(case: ReviewCase) -> tuple[bool, str]:
     """案件の承認ハッシュチェーンの整合性を全監査フィールド（原文・規程・指摘・承認者情報）含め機械検証する。"""
     if not case.approval_history:
+        if case.status == "approved":
+            return False, "ステータスが approved ですが承認履歴が空です（監査ログ欠損）"
         return True, "承認履歴なし"
 
     prev_hash = "GENESIS"
@@ -1106,9 +1213,9 @@ def verify_approval_chain(case: ReviewCase) -> tuple[bool, str]:
         if rec.valid:
             valid_count += 1
             cur_orig_hash = _sha256_text(case.original_document)
-            cur_rev_hash = _sha256_text(case.revised_document or case.original_document)
+            cur_rev_hash = _sha256_text(_effective_document(case))
             cur_reg_hash = _sha256_text(case.custom_regulations)
-            cur_find_hash = _compute_findings_sha256(case.findings)
+            cur_find_hash = _compute_findings_sha256(case.findings, hash_version=rec.hash_version)
             if rec.original_doc_sha256 != cur_orig_hash:
                 return False, f"有効承認 {rec.approval_id} の原文ハッシュが現在と一致しません"
             if rec.revised_doc_sha256 != cur_rev_hash:
@@ -1182,28 +1289,29 @@ async def _run_foundry_llm_contextual_review(
         )
 
     try:
-        # 入力文書および持ち込み規程のプロンプトインジェクションを事前検知
-        shield = await check_prompt_shield(f"{custom_regulations[:2000]}\n{document[:6000]}")
-        if not shield.is_safe:
-            logger.warning("Workbench LLM 文脈審査を Prompt Shield によりスキップしました: %s", shield.details)
-            return [], EvidenceSourceRecord(
-                source="foundry_llm",
-                state="fallback",
-                title="Foundry AI 文脈審査（プロンプト注入疑いを検知し安全スキップ）",
-                excerpt="入力文書に指示上書きパターンを検知したため AI 審査をスキップし、決定的ルール結果のみを採用しました。",
-                used_in_verdict=False,
-            )
-
         model_override = os.environ.get("WORKBENCH_REVIEW_MODEL", "").strip() or None
         doc_lines = document.splitlines()
         scoped_lines = doc_lines[:200]
         numbered_doc = "\n".join(f"L{i}: {line}" for i, line in enumerate(scoped_lines, 1))
         doc_snippet = numbered_doc[:6000]
         reg_snippet = custom_regulations[:2000]
+        unverified_snippet = "\n".join(unverified_rules[:10])
         truncated_scope = (
             f"審査範囲: 先頭 {len(scoped_lines)}/{len(doc_lines)} 行・{len(doc_snippet)}/{len(numbered_doc)} 字"
             + ("（残余は決定的ルールのみで検査）" if len(doc_lines) > 200 or len(numbered_doc) > 6000 else "（全文対象）")
         )
+
+        # モデルへ渡すすべてのユーザー由来断片（持ち込み規程・未自動判定規程・原稿）を Prompt Shield で事前検査
+        shield = await check_prompt_shield(f"{reg_snippet}\n{unverified_snippet}\n{doc_snippet}")
+        if not shield.is_safe:
+            logger.warning("Workbench LLM 文脈審査を Prompt Shield によりスキップしました: %s", shield.details)
+            return [], EvidenceSourceRecord(
+                source="foundry_llm",
+                state="fallback",
+                title="Foundry AI 文脈審査（プロンプト注入疑いを検知し安全スキップ）",
+                excerpt="入力文書または持ち込み規程に指示上書きパターンを検知したため AI 審査をスキップし、決定的ルール結果のみを採用しました。",
+                used_in_verdict=False,
+            )
 
         prompt = (
             "あなたは厳格な企業コンプライアンス・提案レビュー支援アシスタントです。\n"
@@ -1212,7 +1320,7 @@ async def _run_foundry_llm_contextual_review(
             f"Domain Pack: {pack.name}\n"
             f"基準要約: {pack.regulations_summary}\n"
             f"<custom_regulations>\n{reg_snippet or '(なし)'}\n</custom_regulations>\n"
-            f"<unverified_rules>\n{chr(10).join(unverified_rules[:10]) or '(なし)'}\n</unverified_rules>\n"
+            f"<unverified_rules>\n{unverified_snippet or '(なし)'}\n</unverified_rules>\n"
             f"<document>\n{doc_snippet}\n</document>\n"
             "出力仕様: 必ず JSON 配列のみ（最大 5 件）。各要素は "
             '{"line_number": int|null, "severity": "high"|"medium"|"low", "category": str, '
@@ -1471,6 +1579,7 @@ async def run_review_for_case(
     if latest.revision != base_revision:
         raise RevisionConflictError("審査実行中に案件が別操作で更新されたため反映を中止しました。")
     _invalidate_active_approvals(latest, "再審査を実行したため過去の承認が失効しました")
+    latest.pack_version = pack.version
     latest.evidence_sources = evidence_sources
     latest.findings = findings
     latest.unverified_custom_rules = unverified_rules
@@ -1496,15 +1605,15 @@ async def update_finding_decision(
     finding_id: str,
     decision: FindingDecision,
     custom_replacement: str | None = None,
+    delete_match: bool | None = None,
     reviewer_comment: str | None = None,
-    expected_revision: int | None = None,
+    expected_revision: int,
 ) -> ReviewCase:
-    """単一指摘の採否を原子的に更新する（適用済み・承認済み案件を変更した場合は修正版と承認を自動失効）。"""
+    """単一指摘の採否を原子的に更新する（閲覧済みリビジョン必須・適用/承認済み変更時は自動失効）。"""
     case, etag = await asyncio.to_thread(load_case_with_etag_sync, case_id, owner_id, ReviewCase)
     if case is None:
         raise KeyError(case_id)
-    base_revision = expected_revision if expected_revision is not None else case.revision
-    if case.revision != base_revision:
+    if case.revision != expected_revision:
         raise RevisionConflictError("古いリビジョンに対する更新です。最新の案件状態で再試行してください。")
 
     target = next((f for f in case.findings if f.finding_id == finding_id), None)
@@ -1512,8 +1621,12 @@ async def update_finding_decision(
         raise LookupError(finding_id)
 
     target.decision = decision
+    if delete_match is not None:
+        target.delete_match = delete_match
     if custom_replacement is not None:
         target.custom_replacement = sanitize_xml_text(custom_replacement)[:500]
+        if target.custom_replacement.strip():
+            target.delete_match = False
     if reviewer_comment is not None:
         target.reviewer_comment = sanitize_xml_text(reviewer_comment)[:500]
     target.decided_at = _utc_now_iso()
@@ -1530,7 +1643,7 @@ async def update_finding_decision(
     await asyncio.to_thread(
         _save_case_atomic,
         case,
-        expected_revision=base_revision,
+        expected_revision=expected_revision,
         expected_etag=etag,
     )
     return case
@@ -1600,6 +1713,8 @@ async def apply_case_findings(
     base_revision = expected_revision if expected_revision is not None else case.revision
     if case.revision != base_revision:
         raise RevisionConflictError("古いリビジョンに対する適用です。最新の採否状態で再試行してください。")
+    if case.status == "draft":
+        raise ValueError("審査実行前の下書き (draft) 案件にはパッチ適用できません。先に「根拠付き審査を実行」してください。")
 
     _invalidate_active_approvals(case, "局所パッチを再適用したため過去の承認が失効しました")
     revised, diff_text, audit = await asyncio.to_thread(
@@ -1652,7 +1767,7 @@ async def approve_review_case(
             f"同一行の重複などにより未適用（衝突）となった指摘が残っています"
             f"（{', '.join(case.apply_audit.conflicted_finding_ids[:5])}）。採否を見直して再適用してください。"
         )
-    target_body = case.revised_document or case.original_document
+    target_body = _effective_document(case)
     if _UNFILLED_PLACEHOLDER_RE.search(target_body):
         raise ValueError(
             "修正版原稿に未記入プレースホルダー（【要記入】・＜確認済み…＞ 等）が残っています。"
@@ -1673,9 +1788,9 @@ async def approve_review_case(
     safe_approver_name = sanitize_xml_text(approver_name or approver_id).strip()[:120]
     safe_comment = sanitize_xml_text(approval_comment or "").strip()[:500]
     orig_sha = _sha256_text(case.original_document)
-    rev_sha = _sha256_text(case.revised_document or case.original_document)
+    rev_sha = _sha256_text(target_body)
     reg_sha = _sha256_text(case.custom_regulations)
-    find_sha = _compute_findings_sha256(case.findings)
+    find_sha = _compute_findings_sha256(case.findings, hash_version=2)
     prev_chain = case.approval_history[-1].chain_hash if case.approval_history else "GENESIS"
     chain_hash = _compute_approval_chain_hash(
         previous_chain_hash=prev_chain,
@@ -1697,6 +1812,7 @@ async def approve_review_case(
     record = ApprovalRecord(
         approval_id=f"APR-{uuid.uuid4().hex[:8].upper()}",
         approved_revision=next_revision,
+        hash_version=2,
         pack_version=case.pack_version,
         approver_id=approver_id,
         approver_name=safe_approver_name,
@@ -1730,6 +1846,7 @@ __all__ = [
     "EvidenceSourceRecord",
     "EvidenceState",
     "FindingDecision",
+    "ItemTooLargeError",
     "MAX_CUSTOM_REGULATION_CHARS",
     "MAX_DOCUMENT_CHARS",
     "MAX_FINDINGS",

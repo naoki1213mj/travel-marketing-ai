@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import string
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -31,6 +32,22 @@ class DomainRule(BaseModel):
             raise ValueError(f"不正な正規表現パターンです: {exc}") from exc
         return value
 
+    @field_validator("issue_template")
+    @classmethod
+    def _validate_issue_template(cls, value: str) -> str:
+        try:
+            fields = [fname for _, fname, _, _ in string.Formatter().parse(value) if fname is not None]
+        except ValueError as exc:
+            raise ValueError(f"issue_template の書式が不正です: {exc}") from exc
+        unknown = [f for f in fields if f != "match"]
+        if unknown:
+            raise ValueError(f"issue_template で使用できるプレースホルダーは {{match}} のみです: {unknown}")
+        try:
+            value.format(match="sample")
+        except (KeyError, ValueError, IndexError) as exc:
+            raise ValueError(f"issue_template の展開に失敗しました: {exc}") from exc
+        return value
+
 
 class RequiredItemRule(BaseModel):
     """人が確認すべき必須記載・前提条件チェックルール。"""
@@ -40,6 +57,7 @@ class RequiredItemRule(BaseModel):
     severity: Literal["high", "medium", "low"]
     title: str = Field(..., min_length=1, max_length=120)
     any_keywords: list[str] = Field(..., min_length=1)
+    required_groups: dict[str, list[str]] = Field(default_factory=dict)
     issue: str = Field(..., min_length=1, max_length=500)
     citation: str = Field(..., min_length=1, max_length=200)
     suggested_addition: str = Field(..., min_length=1, max_length=400)

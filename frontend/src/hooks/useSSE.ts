@@ -2030,7 +2030,19 @@ export function useSSE() {
           return
         }
         Object.assign(headers, delegatedAuth.headers)
+      } else {
+        // Work IQ OFF でも作成時と同一の委任ユーザー ID で復元するためサイレント取得を試行する
+        try {
+          const silentAuth = await getDelegatedApiAuth({ interactive: false, foundryOnly: true })
+          if (silentAuth.status === 'ok') {
+            Object.assign(headers, silentAuth.headers)
+          }
+        } catch {
+          // 匿名利用や未構成時はセッション Cookie のみで継続
+        }
       }
+      if (restoreRequestId !== activeRestoreRequestIdRef.current) return
+      if (passive && activeRequestIdRef.current !== foregroundRequestId) return
       const knownEtag = isCurrentConversation ? conversationEtagsRef.current[conversationId] : undefined
       if (knownEtag) {
         headers['If-None-Match'] = knownEtag

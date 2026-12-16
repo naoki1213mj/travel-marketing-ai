@@ -28,6 +28,7 @@ from src.workbench import (
     MAX_CUSTOM_REGULATION_CHARS,
     MAX_UPLOAD_BYTES,
     FindingDecision,
+    ItemTooLargeError,
     RevisionConflictError,
     StorageUnavailableError,
     apply_case_findings,
@@ -74,13 +75,14 @@ class CreateCaseRequest(BaseModel):
 
 
 class UpdateFindingRequest(BaseModel):
-    """単一指摘の採否更新リクエスト。"""
+    """単一指摘の採否更新リクエスト（閲覧済みリビジョンの明示が必須）。"""
 
     decision: FindingDecision
     custom_replacement: str | None = Field(default=None, max_length=500)
+    delete_match: bool | None = Field(default=None)
     reviewer_comment: str | None = Field(default=None, max_length=500)
     domain_id: str | None = Field(default=None, max_length=40)
-    expected_revision: int | None = Field(default=None, ge=1)
+    expected_revision: int = Field(..., ge=1)
 
 
 class BulkDecisionRequest(BaseModel):
@@ -177,6 +179,10 @@ async def create_case(payload: CreateCaseRequest, request: Request) -> dict[str,
                 owner_id,
                 enable_llm_review=payload.enable_llm_review,
             )
+    except RevisionConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except ItemTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     except StorageUnavailableError as exc:
@@ -232,6 +238,10 @@ async def upload_case(
                 owner_id,
                 enable_llm_review=enable_llm_review,
             )
+    except RevisionConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except ItemTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     except StorageUnavailableError as exc:
@@ -273,6 +283,8 @@ async def run_case_review_endpoint(
         raise HTTPException(status_code=404, detail="指定された審査案件が見つかりません。") from None
     except RevisionConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
+    except ItemTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     except StorageUnavailableError as exc:
@@ -288,7 +300,7 @@ async def patch_finding_decision(
     payload: UpdateFindingRequest,
     request: Request,
 ) -> dict[str, object]:
-    """指摘 1 件の採用 / 却下 / コメント / 修正テキストを更新する（domain_id 変更・競合リビジョンは 409）。"""
+    """指摘 1 件の採用 / 却下 / 削除 / コメント / 修正テキストを更新する（domain_id 変更・競合リビジョンは 409）。"""
     owner_id = _resolve_owner(request)
     try:
         existing = await get_review_case(case_id, owner_id)
@@ -309,6 +321,7 @@ async def patch_finding_decision(
             finding_id=finding_id,
             decision=payload.decision,
             custom_replacement=payload.custom_replacement,
+            delete_match=payload.delete_match,
             reviewer_comment=payload.reviewer_comment,
             expected_revision=payload.expected_revision,
         )
@@ -318,6 +331,8 @@ async def patch_finding_decision(
         raise HTTPException(status_code=404, detail="指定された指摘IDが見つかりません。") from None
     except RevisionConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
+    except ItemTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from None
     except StorageUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
     return {"case": case.public_dict()}
@@ -345,6 +360,8 @@ async def bulk_decision_endpoint(
         raise HTTPException(status_code=404, detail="指定された審査案件が見つかりません。") from None
     except RevisionConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
+    except ItemTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from None
     except StorageUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
     return {"case": case.public_dict()}
@@ -369,6 +386,10 @@ async def apply_case_endpoint(
         raise HTTPException(status_code=404, detail="指定された審査案件が見つかりません。") from None
     except RevisionConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
+    except ItemTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
     except StorageUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
     return {"case": case.public_dict()}
@@ -407,6 +428,8 @@ async def approve_case_endpoint(
         raise HTTPException(status_code=404, detail="指定された審査案件が見つかりません。") from None
     except RevisionConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
+    except ItemTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     except StorageUnavailableError as exc:

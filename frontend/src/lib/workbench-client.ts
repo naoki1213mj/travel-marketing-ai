@@ -96,6 +96,7 @@ export interface ReviewFinding {
   suggested_guidance: string
   decision: FindingDecision
   custom_replacement: string | null
+  delete_match?: boolean
   reviewer_comment: string
   decided_at: string | null
 }
@@ -147,17 +148,44 @@ export interface ReviewCaseListItem {
   updated_at: string
 }
 
-async function buildAuthHeaders(extra?: Record<string, string>): Promise<Record<string, string>> {
+interface AuthHeadersResult {
+  headers: Record<string, string>
+  needsSignIn: boolean
+}
+
+let lastWorkbenchNeedsSignIn = false
+
+export function getLastWorkbenchAuthNeedsSignIn(): boolean {
+  return lastWorkbenchNeedsSignIn
+}
+
+async function buildAuthHeadersWithStatus(extra?: Record<string, string>): Promise<AuthHeadersResult> {
   const headers: Record<string, string> = { ...(extra ?? {}) }
+  let needsSignIn = false
   try {
     const auth = await getDelegatedApiAuth({ interactive: false, foundryOnly: true })
     if (auth.status === 'ok' && auth.headers.Authorization) {
       headers.Authorization = auth.headers.Authorization
+      lastWorkbenchNeedsSignIn = false
+    } else if (auth.status === 'auth_required' || auth.status === 'consent_required') {
+      needsSignIn = true
+      lastWorkbenchNeedsSignIn = true
+    } else {
+      lastWorkbenchNeedsSignIn = false
     }
   } catch {
     // 匿名利用や MSAL 未構成環境ではヘッダーなしで継続
   }
-  return headers
+  return { headers, needsSignIn }
+}
+
+export async function signInForWorkbench(): Promise<boolean> {
+  const auth = await getDelegatedApiAuth({ interactive: true, foundryOnly: true })
+  const ok = auth.status === 'ok' && Boolean(auth.headers.Authorization)
+  if (ok) {
+    lastWorkbenchNeedsSignIn = false
+  }
+  return ok
 }
 
 function formatErrorDetail(rawDetail: unknown, fallback: string): string {
@@ -184,13 +212,15 @@ function formatErrorDetail(rawDetail: unknown, fallback: string): string {
 
 export class WorkbenchApiError extends Error {
   status: number
-  constructor(message: string, status: number) {
+  requiresSignIn: boolean
+  constructor(message: string, status: number, requiresSignIn = false) {
     super(message)
     this.status = status
+    this.requiresSignIn = requiresSignIn
   }
 }
 
-async function parseJsonOrThrow<T>(response: Response): Promise<T> {
+async function parseJsonOrThrow<T>(response: Response, needsSignIn = false): Promise<T> {
   if (!response.ok) {
     let detail = `HTTP ${response.status}`
     try {
@@ -199,31 +229,31 @@ async function parseJsonOrThrow<T>(response: Response): Promise<T> {
     } catch {
       // ignore non-JSON error body
     }
-    throw new WorkbenchApiError(detail, response.status)
+    throw new WorkbenchApiError(detail, response.status, response.status === 401 || needsSignIn)
   }
   return (await response.json()) as T
 }
 
 export async function fetchDomainPacks(): Promise<{ domains: DomainPackSummary[]; default_domain_id: string }> {
-  const headers = await buildAuthHeaders()
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus()
   const response = await fetch(apiUrl('/api/domains'), { credentials: 'same-origin', headers })
-  return parseJsonOrThrow(response)
+  return parseJsonOrThrow(response, needsSignIn)
 }
 
 export async function listWorkbenchCases(): Promise<ReviewCaseListItem[]> {
-  const headers = await buildAuthHeaders()
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus()
   const response = await fetch(apiUrl('/api/workbench/cases'), { credentials: 'same-origin', headers })
-  const data = await parseJsonOrThrow<{ cases: ReviewCaseListItem[] }>(response)
+  const data = await parseJsonOrThrow<{ cases: ReviewCaseListItem[] }>(response, needsSignIn)
   return data.cases
 }
 
 export async function getWorkbenchCase(caseId: string): Promise<ReviewCase> {
-  const headers = await buildAuthHeaders()
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus()
   const response = await fetch(apiUrl(`/api/workbench/cases/${encodeURIComponent(caseId)}`), {
     credentials: 'same-origin',
     headers,
   })
-  const data = await parseJsonOrThrow<{ case: ReviewCase }>(response)
+  const data = await parseJsonOrThrow<{ case: ReviewCase }>(response, needsSignIn)
   return data.case
 }
 
@@ -236,7 +266,7 @@ export async function createWorkbenchCase(input: {
   auto_review?: boolean
   enable_llm_review?: boolean
 }): Promise<ReviewCase> {
-  const headers = await buildAuthHeaders({ 'Content-Type': 'application/json' })
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
   const response = await fetch(apiUrl('/api/workbench/cases'), {
     method: 'POST',
     credentials: 'same-origin',
@@ -247,7 +277,7 @@ export async function createWorkbenchCase(input: {
       enable_llm_review: input.enable_llm_review ?? false,
     }),
   })
-  const data = await parseJsonOrThrow<{ case: ReviewCase }>(response)
+  const data = await parseJsonOrThrow<{ case: ReviewCase }>(response, needsSignIn)
   return data.case
 }
 
@@ -270,14 +300,14 @@ export async function uploadWorkbenchCase(input: {
     form.append('regulation_file', input.regulationFile)
   }
 
-  const headers = await buildAuthHeaders()
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus()
   const response = await fetch(apiUrl('/api/workbench/cases/upload'), {
     method: 'POST',
     credentials: 'same-origin',
     headers,
     body: form,
   })
-  const data = await parseJsonOrThrow<{ case: ReviewCase }>(response)
+  const data = await parseJsonOrThrow<{ case: ReviewCase }>(response, needsSignIn)
   return data.case
 }
 
@@ -287,11 +317,12 @@ export async function updateWorkbenchFinding(
   payload: {
     decision: FindingDecision
     custom_replacement?: string | null
+    delete_match?: boolean
     reviewer_comment?: string | null
-    expected_revision?: number
+    expected_revision: number
   },
 ): Promise<ReviewCase> {
-  const headers = await buildAuthHeaders({ 'Content-Type': 'application/json' })
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
   const response = await fetch(
     apiUrl(`/api/workbench/cases/${encodeURIComponent(caseId)}/findings/${encodeURIComponent(findingId)}`),
     {
@@ -301,7 +332,7 @@ export async function updateWorkbenchFinding(
       body: JSON.stringify(payload),
     },
   )
-  const data = await parseJsonOrThrow<{ case: ReviewCase }>(response)
+  const data = await parseJsonOrThrow<{ case: ReviewCase }>(response, needsSignIn)
   return data.case
 }
 
@@ -314,7 +345,7 @@ export async function bulkUpdateWorkbenchFindings(
     expected_revision: number
   },
 ): Promise<ReviewCase> {
-  const headers = await buildAuthHeaders({ 'Content-Type': 'application/json' })
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
   const response = await fetch(
     apiUrl(`/api/workbench/cases/${encodeURIComponent(caseId)}/findings/bulk-decision`),
     {
@@ -324,7 +355,7 @@ export async function bulkUpdateWorkbenchFindings(
       body: JSON.stringify(payload),
     },
   )
-  const data = await parseJsonOrThrow<{ case: ReviewCase }>(response)
+  const data = await parseJsonOrThrow<{ case: ReviewCase }>(response, needsSignIn)
   return data.case
 }
 
@@ -332,14 +363,14 @@ export async function applyWorkbenchFindings(
   caseId: string,
   expectedRevision?: number,
 ): Promise<ReviewCase> {
-  const headers = await buildAuthHeaders({ 'Content-Type': 'application/json' })
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
   const response = await fetch(apiUrl(`/api/workbench/cases/${encodeURIComponent(caseId)}/apply`), {
     method: 'POST',
     credentials: 'same-origin',
     headers,
     body: JSON.stringify(expectedRevision ? { expected_revision: expectedRevision } : {}),
   })
-  const data = await parseJsonOrThrow<{ case: ReviewCase }>(response)
+  const data = await parseJsonOrThrow<{ case: ReviewCase }>(response, needsSignIn)
   return data.case
 }
 
@@ -352,26 +383,26 @@ export async function approveWorkbenchCase(
     expected_revision: number
   },
 ): Promise<ReviewCase> {
-  const headers = await buildAuthHeaders({ 'Content-Type': 'application/json' })
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
   const response = await fetch(apiUrl(`/api/workbench/cases/${encodeURIComponent(caseId)}/approve`), {
     method: 'POST',
     credentials: 'same-origin',
     headers,
     body: JSON.stringify(payload),
   })
-  const data = await parseJsonOrThrow<{ case: ReviewCase }>(response)
+  const data = await parseJsonOrThrow<{ case: ReviewCase }>(response, needsSignIn)
   return data.case
 }
 
 export async function runWorkbenchBenchmark(domainId: string): Promise<BenchmarkReport> {
-  const headers = await buildAuthHeaders({ 'Content-Type': 'application/json' })
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
   const response = await fetch(apiUrl('/api/workbench/benchmark'), {
     method: 'POST',
     credentials: 'same-origin',
     headers,
     body: JSON.stringify({ domain_id: domainId }),
   })
-  const data = await parseJsonOrThrow<{ report: BenchmarkReport }>(response)
+  const data = await parseJsonOrThrow<{ report: BenchmarkReport }>(response, needsSignIn)
   return data.report
 }
 
@@ -380,7 +411,7 @@ export function buildWorkbenchExportUrl(caseId: string, format: ExportFormat): s
 }
 
 export async function downloadWorkbenchExport(caseId: string, format: ExportFormat): Promise<void> {
-  const headers = await buildAuthHeaders()
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus()
   const response = await fetch(buildWorkbenchExportUrl(caseId, format), {
     credentials: 'same-origin',
     headers,
@@ -393,7 +424,7 @@ export async function downloadWorkbenchExport(caseId: string, format: ExportForm
     } catch {
       // ignore non-JSON body
     }
-    throw new WorkbenchApiError(detail, response.status)
+    throw new WorkbenchApiError(detail, response.status, response.status === 401 || needsSignIn)
   }
   const blob = await response.blob()
   const objectUrl = URL.createObjectURL(blob)

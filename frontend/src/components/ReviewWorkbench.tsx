@@ -23,8 +23,10 @@ import {
   createWorkbenchCase,
   downloadWorkbenchExport,
   fetchDomainPacks,
+  getLastWorkbenchAuthNeedsSignIn,
   getWorkbenchCase,
   listWorkbenchCases,
+  signInForWorkbench,
   type DomainPackSummary,
   type EvidenceState,
   type ExportFormat,
@@ -65,6 +67,7 @@ export function ReviewWorkbench({ initialDomainId, t }: ReviewWorkbenchProps) {
   const [title, setTitle] = useState('')
   const [documentText, setDocumentText] = useState('')
   const [customRegulations, setCustomRegulations] = useState('')
+  const [regulationFile, setRegulationFile] = useState<File | null>(null)
   const [activeDrawer, setActiveDrawer] = useState<'none' | 'custom_reg' | 'benchmark' | 'roi'>('none')
   const [enableLlmReview, setEnableLlmReview] = useState(false)
   const [activeCase, setActiveCase] = useState<ReviewCase | null>(null)
@@ -83,19 +86,62 @@ export function ReviewWorkbench({ initialDomainId, t }: ReviewWorkbenchProps) {
   const [approving, setApproving] = useState(false)
   const [exportingFormat, setExportingFormat] = useState<ExportFormat | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
+  const [authRequired, setAuthRequired] = useState(false)
   const [selectedFindingId, setSelectedFindingId] = useState<string | null>(null)
 
   const fileInputRef = useRef<HTMLInputElement>(null)
   const regFileInputRef = useRef<HTMLInputElement>(null)
+  const requestGenRef = useRef(0)
+  const activeCaseIdRef = useRef<string | null>(null)
+  activeCaseIdRef.current = activeCase?.case_id ?? null
   const tRef = useRef(t)
   tRef.current = t
 
+  const resetApprovalDraft = () => {
+    setShowApprovalForm(false)
+    setApprovalComment('')
+    setAckOpenHigh(false)
+  }
+
+  const cancelPendingOperations = () => {
+    requestGenRef.current += 1
+    setLoading(false)
+    setMutating(false)
+    setApplying(false)
+    setApproving(false)
+  }
+
+  const handleApiError = (err: unknown, fallbackKey: string) => {
+    if (err instanceof WorkbenchApiError && err.requiresSignIn) {
+      setAuthRequired(true)
+    }
+    setErrorMessage(err instanceof Error ? err.message : tRef.current(fallbackKey))
+  }
+
   const refreshRecentCases = () => {
     void listWorkbenchCases()
-      .then((items) => setRecentCases(items))
-      .catch(() => {
-        // 初回や未認証時の履歴取得失敗は静かに無視
+      .then((items) => {
+        setRecentCases(items)
+        setAuthRequired(getLastWorkbenchAuthNeedsSignIn())
       })
+      .catch((err: unknown) => {
+        if (err instanceof WorkbenchApiError && err.requiresSignIn) {
+          setAuthRequired(true)
+        }
+      })
+  }
+
+  const handleSignIn = async () => {
+    setErrorMessage(null)
+    try {
+      const ok = await signInForWorkbench()
+      if (ok) {
+        setAuthRequired(false)
+        refreshRecentCases()
+      }
+    } catch (err: unknown) {
+      handleApiError(err, 'workbench.error.load_domains')
+    }
   }
 
   useEffect(() => {
@@ -164,10 +210,12 @@ export function ReviewWorkbench({ initialDomainId, t }: ReviewWorkbenchProps) {
   }
 
   const handleSelectDomain = (domainId: string) => {
+    cancelPendingOperations()
     if (activeCase && activeCase.domain_id !== domainId) {
       setActiveCase(null)
       setSelectedFindingId(null)
       setDocTab('original')
+      resetApprovalDraft()
     }
     setSelectedDomainId(domainId)
     setErrorMessage(null)
@@ -175,9 +223,12 @@ export function ReviewWorkbench({ initialDomainId, t }: ReviewWorkbenchProps) {
 
   const handleLoadSample = () => {
     if (!selectedPack) return
+    cancelPendingOperations()
     setTitle(selectedPack.sample_title)
     setDocumentText(selectedPack.sample_document)
     setCustomRegulations(selectedPack.sample_custom_regulation)
+    setRegulationFile(null)
+    if (regFileInputRef.current) regFileInputRef.current.value = ''
     if (selectedPack.sample_custom_regulation) {
       setActiveDrawer('custom_reg')
     }
@@ -185,7 +236,7 @@ export function ReviewWorkbench({ initialDomainId, t }: ReviewWorkbenchProps) {
     setSelectedFindingId(null)
     setDocTab('original')
     setFindingFilter('all')
-    setShowApprovalForm(false)
+    resetApprovalDraft()
     setErrorMessage(null)
   }
 
@@ -194,10 +245,12 @@ export function ReviewWorkbench({ initialDomainId, t }: ReviewWorkbenchProps) {
       setErrorMessage(t('workbench.error.empty_document'))
       return
     }
+    cancelPendingOperations()
+    const gen = requestGenRef.current
     setLoading(true)
     setErrorMessage(null)
     try {
-      const regFile = regFileInputRef.current?.files?.[0] ?? null
+      const regFile = regulationFile
       const caseTitle = title.trim() || selectedPack?.sample_title || 'Review Case'
       const created = regFile
         ? await uploadWorkbenchCase({
@@ -216,26 +269,35 @@ export function ReviewWorkbench({ initialDomainId, t }: ReviewWorkbenchProps) {
             auto_review: true,
             enable_llm_review: enableLlmReview,
           })
+      if (gen !== requestGenRef.current) return
       setActiveCase(created)
       setCustomRegulations(created.custom_regulations)
+      // 抽出済み規程本文が custom_regulations へ結合されたため、次回再結合を防ぐよう添付選択をクリア
+      setRegulationFile(null)
+      if (regFileInputRef.current) regFileInputRef.current.value = ''
       syncCaseDrafts(created)
       setDocTab('original')
       setFindingFilter('all')
       setActiveDrawer('none')
+      resetApprovalDraft()
+      setAuthRequired(getLastWorkbenchAuthNeedsSignIn())
       refreshRecentCases()
     } catch (err: unknown) {
-      setErrorMessage(err instanceof Error ? err.message : t('workbench.error.review_failed'))
+      if (gen !== requestGenRef.current) return
+      handleApiError(err, 'workbench.error.review_failed')
     } finally {
-      setLoading(false)
+      if (gen === requestGenRef.current) setLoading(false)
     }
   }
 
   const handleFileUpload = async (file: File | undefined) => {
     if (!file) return
+    cancelPendingOperations()
+    const gen = requestGenRef.current
     setLoading(true)
     setErrorMessage(null)
     try {
-      const regFile = regFileInputRef.current?.files?.[0] ?? null
+      const regFile = regulationFile
       const created = await uploadWorkbenchCase({
         domain_id: selectedDomainId,
         title: title.trim() || file.name,
@@ -244,47 +306,62 @@ export function ReviewWorkbench({ initialDomainId, t }: ReviewWorkbenchProps) {
         regulationFile: regFile,
         enable_llm_review: enableLlmReview,
       })
+      if (gen !== requestGenRef.current) return
       setTitle(created.title)
       setDocumentText(created.original_document)
       setCustomRegulations(created.custom_regulations)
+      setRegulationFile(null)
+      if (regFileInputRef.current) regFileInputRef.current.value = ''
       setActiveCase(created)
       syncCaseDrafts(created)
       setDocTab('original')
       setFindingFilter('all')
       setActiveDrawer('none')
+      resetApprovalDraft()
+      setAuthRequired(getLastWorkbenchAuthNeedsSignIn())
       refreshRecentCases()
     } catch (err: unknown) {
-      setErrorMessage(err instanceof Error ? err.message : t('workbench.error.upload_failed'))
+      if (gen !== requestGenRef.current) return
+      handleApiError(err, 'workbench.error.upload_failed')
     } finally {
-      setLoading(false)
+      if (gen === requestGenRef.current) setLoading(false)
       if (fileInputRef.current) fileInputRef.current.value = ''
     }
   }
 
   const handleResumeCase = async (caseId: string) => {
     if (!caseId) return
+    cancelPendingOperations()
+    const gen = requestGenRef.current
     setLoading(true)
     setErrorMessage(null)
+    resetApprovalDraft()
     try {
       const loaded = await getWorkbenchCase(caseId)
+      if (gen !== requestGenRef.current) return
       setSelectedDomainId(loaded.domain_id)
       setTitle(loaded.title)
       setDocumentText(loaded.original_document)
       setCustomRegulations(loaded.custom_regulations)
+      setRegulationFile(null)
+      if (regFileInputRef.current) regFileInputRef.current.value = ''
       setActiveCase(loaded)
       syncCaseDrafts(loaded)
       setDocTab(loaded.last_diff ? 'diff' : 'original')
+      setAuthRequired(getLastWorkbenchAuthNeedsSignIn())
     } catch (err: unknown) {
-      setErrorMessage(err instanceof Error ? err.message : t('workbench.error.load_domains'))
+      if (gen !== requestGenRef.current) return
+      handleApiError(err, 'workbench.error.load_domains')
     } finally {
-      setLoading(false)
+      if (gen === requestGenRef.current) setLoading(false)
     }
   }
 
-  const resyncOnConflict = async (caseId: string, err: unknown) => {
+  const resyncOnConflict = async (caseId: string, gen: number, err: unknown) => {
     if (err instanceof WorkbenchApiError && err.status === 409) {
       try {
         const latest = await getWorkbenchCase(caseId)
+        if (gen !== requestGenRef.current || activeCaseIdRef.current !== caseId) return
         setActiveCase(latest)
         syncCaseDrafts(latest)
       } catch {
@@ -293,115 +370,144 @@ export function ReviewWorkbench({ initialDomainId, t }: ReviewWorkbenchProps) {
     }
   }
 
-  const handleDecision = async (finding: ReviewFinding, decision: FindingDecision) => {
+  const handleDecision = async (finding: ReviewFinding, decision: FindingDecision, deleteMatch = false) => {
     if (!activeCase || mutating || applying) return
+    const targetCaseId = activeCase.case_id
+    const gen = requestGenRef.current
     setMutating(true)
     setErrorMessage(null)
     try {
-      const updated = await updateWorkbenchFinding(activeCase.case_id, finding.finding_id, {
+      const updated = await updateWorkbenchFinding(targetCaseId, finding.finding_id, {
         decision,
-        custom_replacement: draftReplacements[finding.finding_id] ?? finding.suggested_replacement ?? '',
+        custom_replacement: deleteMatch ? '' : (draftReplacements[finding.finding_id] ?? finding.suggested_replacement ?? ''),
+        delete_match: deleteMatch,
         reviewer_comment: draftComments[finding.finding_id] ?? '',
         expected_revision: activeCase.revision,
       })
-      setActiveCase((prev) => (!prev || updated.revision >= prev.revision ? updated : prev))
+      if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
+      setActiveCase((prev) => (!prev || prev.case_id !== targetCaseId || updated.revision >= prev.revision ? updated : prev))
       if (docTab === 'diff' && !updated.last_diff) {
         setDocTab('original')
       }
     } catch (err: unknown) {
-      setErrorMessage(err instanceof Error ? err.message : t('workbench.error.decision_failed'))
-      await resyncOnConflict(activeCase.case_id, err)
+      if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
+      handleApiError(err, 'workbench.error.decision_failed')
+      await resyncOnConflict(targetCaseId, gen, err)
     } finally {
-      setMutating(false)
+      if (gen === requestGenRef.current) setMutating(false)
     }
+  }
+
+  const isFindingDraftDirty = (f: ReviewFinding): boolean => {
+    const baseRep = f.custom_replacement ?? f.suggested_replacement ?? ''
+    const baseCom = f.reviewer_comment ?? ''
+    const curRep = draftReplacements[f.finding_id] ?? baseRep
+    const curCom = draftComments[f.finding_id] ?? baseCom
+    return curRep !== baseRep || curCom !== baseCom
   }
 
   const handleAcceptAllAutoFixable = async () => {
     if (!activeCase || mutating || applying || approving) return
-    // 事実確認や金額再計算が必須な項目 (requires_evidence=true) は絶対に一括自動採用しない
+    // 事実確認が必須な項目 (requires_evidence=true) および画面上で個別編集中の項目は一括自動採用から除外
     const candidates = activeCase.findings.filter(
-      (f) => f.decision === 'pending' && !f.requires_evidence && Boolean((f.suggested_replacement ?? '').trim()),
+      (f) =>
+        f.decision === 'pending' &&
+        !f.requires_evidence &&
+        !isFindingDraftDirty(f) &&
+        Boolean((f.suggested_replacement ?? '').trim()),
     )
     if (candidates.length === 0) return
+    const targetCaseId = activeCase.case_id
+    const gen = requestGenRef.current
     setMutating(true)
     setErrorMessage(null)
     try {
-      const updated = await bulkUpdateWorkbenchFindings(activeCase.case_id, {
+      const updated = await bulkUpdateWorkbenchFindings(targetCaseId, {
         finding_ids: candidates.map((c) => c.finding_id),
         decision: 'accepted',
         expected_revision: activeCase.revision,
       })
+      if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
       setActiveCase(updated)
       if (docTab === 'diff' && !updated.last_diff) {
         setDocTab('original')
       }
     } catch (err: unknown) {
-      setErrorMessage(err instanceof Error ? err.message : t('workbench.error.decision_failed'))
-      await resyncOnConflict(activeCase.case_id, err)
+      if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
+      handleApiError(err, 'workbench.error.decision_failed')
+      await resyncOnConflict(targetCaseId, gen, err)
     } finally {
-      setMutating(false)
+      if (gen === requestGenRef.current) setMutating(false)
     }
   }
 
   const handleApplyAccepted = async () => {
     if (!activeCase || mutating || applying || approving) return
+    const targetCaseId = activeCase.case_id
+    const gen = requestGenRef.current
     setApplying(true)
     setErrorMessage(null)
     try {
-      const updated = await applyWorkbenchFindings(activeCase.case_id, activeCase.revision)
-      setActiveCase((prev) => (!prev || updated.revision >= prev.revision ? updated : prev))
+      const updated = await applyWorkbenchFindings(targetCaseId, activeCase.revision)
+      if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
+      setActiveCase((prev) => (!prev || prev.case_id !== targetCaseId || updated.revision >= prev.revision ? updated : prev))
       setDocTab('diff')
       refreshRecentCases()
     } catch (err: unknown) {
-      setErrorMessage(err instanceof Error ? err.message : t('workbench.error.apply_failed'))
-      await resyncOnConflict(activeCase.case_id, err)
+      if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
+      handleApiError(err, 'workbench.error.apply_failed')
+      await resyncOnConflict(targetCaseId, gen, err)
     } finally {
-      setApplying(false)
+      if (gen === requestGenRef.current) setApplying(false)
     }
   }
 
   const handleApproveCase = async () => {
     if (!activeCase || mutating || applying || approving) return
+    const targetCaseId = activeCase.case_id
+    const gen = requestGenRef.current
     setApproving(true)
     setErrorMessage(null)
     try {
-      const updated = await approveWorkbenchCase(activeCase.case_id, {
+      const updated = await approveWorkbenchCase(targetCaseId, {
         approver_name: approverName.trim(),
         approval_comment: approvalComment.trim(),
         acknowledge_open_high: ackOpenHigh,
         expected_revision: activeCase.revision,
       })
+      if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
       setActiveCase(updated)
-      setShowApprovalForm(false)
-      setApprovalComment('')
-      setAckOpenHigh(false)
+      resetApprovalDraft()
       refreshRecentCases()
     } catch (err: unknown) {
-      setErrorMessage(err instanceof Error ? err.message : t('workbench.error.approve_failed'))
-      await resyncOnConflict(activeCase.case_id, err)
+      if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
+      handleApiError(err, 'workbench.error.approve_failed')
+      await resyncOnConflict(targetCaseId, gen, err)
     } finally {
-      setApproving(false)
+      if (gen === requestGenRef.current) setApproving(false)
     }
   }
 
   const handleExport = async (format: ExportFormat) => {
     if (!activeCase || exportingFormat) return
+    const targetCaseId = activeCase.case_id
     setExportingFormat(format)
     setErrorMessage(null)
     try {
-      await downloadWorkbenchExport(activeCase.case_id, format)
+      await downloadWorkbenchExport(targetCaseId, format)
     } catch (err: unknown) {
-      setErrorMessage(err instanceof Error ? err.message : t('workbench.error.export_failed'))
+      handleApiError(err, 'workbench.error.export_failed')
     } finally {
       setExportingFormat(null)
     }
   }
 
   const handleResetCase = () => {
+    cancelPendingOperations()
     setActiveCase(null)
     setSelectedFindingId(null)
     setDocTab('original')
-    setShowApprovalForm(false)
+    resetApprovalDraft()
     setErrorMessage(null)
   }
 
@@ -420,10 +526,17 @@ export function ReviewWorkbench({ initialDomainId, t }: ReviewWorkbenchProps) {
 
   const autoFixablePendingCount = useMemo(
     () =>
-      (activeCase?.findings ?? []).filter(
-        (f) => f.decision === 'pending' && !f.requires_evidence && Boolean((f.suggested_replacement ?? '').trim()),
-      ).length,
-    [activeCase],
+      (activeCase?.findings ?? []).filter((f) => {
+        if (f.decision !== 'pending' || f.requires_evidence || !(f.suggested_replacement ?? '').trim()) {
+          return false
+        }
+        const baseRep = f.custom_replacement ?? f.suggested_replacement ?? ''
+        const baseCom = f.reviewer_comment ?? ''
+        const curRep = draftReplacements[f.finding_id] ?? baseRep
+        const curCom = draftComments[f.finding_id] ?? baseCom
+        return curRep === baseRep && curCom === baseCom
+      }).length,
+    [activeCase, draftReplacements, draftComments],
   )
 
   const latestValidApproval = useMemo(
@@ -585,12 +698,33 @@ export function ReviewWorkbench({ initialDomainId, t }: ReviewWorkbenchProps) {
               <label htmlFor="workbench-custom-reg" className="text-xs font-medium text-[var(--text-primary)]">
                 {t('workbench.custom_reg.label')}
               </label>
-              <input
-                ref={regFileInputRef}
-                type="file"
-                accept=".txt,.md,.docx,.pptx,.xlsx,.pdf"
-                className="max-w-full text-xs text-[var(--text-secondary)]"
-              />
+              <div className="flex flex-wrap items-center gap-2">
+                {regulationFile && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent-strong)]">
+                    <span>
+                      {t('workbench.custom_reg.selected_file')}: {regulationFile.name}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="Clear policy file"
+                      onClick={() => {
+                        setRegulationFile(null)
+                        if (regFileInputRef.current) regFileInputRef.current.value = ''
+                      }}
+                      className="ml-0.5 hover:opacity-75"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                )}
+                <input
+                  ref={regFileInputRef}
+                  type="file"
+                  accept=".txt,.md,.docx,.pptx,.xlsx,.pdf"
+                  onChange={(e) => setRegulationFile(e.target.files?.[0] ?? null)}
+                  className="max-w-full text-xs text-[var(--text-secondary)]"
+                />
+              </div>
             </div>
             <textarea
               id="workbench-custom-reg"
@@ -609,13 +743,24 @@ export function ReviewWorkbench({ initialDomainId, t }: ReviewWorkbenchProps) {
 
         {activeDrawer === 'roi' && <WorkbenchRoiDrawer t={t} />}
 
-        {errorMessage && (
+        {(errorMessage || authRequired) && (
           <div
             role="alert"
-            className="mt-3 flex items-center gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+            className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
           >
-            <AlertTriangle className="h-4 w-4 shrink-0" />
-            <span>{errorMessage}</span>
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>{errorMessage || t('workbench.auth.sign_in')}</span>
+            </div>
+            {authRequired && (
+              <button
+                type="button"
+                onClick={() => void handleSignIn()}
+                className="rounded-full bg-[var(--accent)] px-3 py-1 text-xs font-semibold text-[var(--accent-ink)] hover:opacity-90"
+              >
+                {t('workbench.auth.sign_in')}
+              </button>
+            )}
           </div>
         )}
       </section>
@@ -919,13 +1064,13 @@ export function ReviewWorkbench({ initialDomainId, t }: ReviewWorkbenchProps) {
                       />
                     </div>
 
-                    <div className="mt-3 flex items-center justify-end gap-2">
+                    <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
                       <button
                         type="button"
                         disabled={mutating || applying || approving}
                         onClick={(e) => {
                           e.stopPropagation()
-                          void handleDecision(finding, 'rejected')
+                          void handleDecision(finding, 'rejected', false)
                         }}
                         className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition disabled:opacity-50 ${
                           finding.decision === 'rejected'
@@ -936,15 +1081,32 @@ export function ReviewWorkbench({ initialDomainId, t }: ReviewWorkbenchProps) {
                         <X className="h-3.5 w-3.5" />
                         <span>{t('workbench.decision.reject')}</span>
                       </button>
+                      {finding.line_number != null && (
+                        <button
+                          type="button"
+                          disabled={mutating || applying || approving}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void handleDecision(finding, 'accepted', true)
+                          }}
+                          className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition disabled:opacity-50 ${
+                            finding.decision === 'accepted' && finding.delete_match
+                              ? 'border-rose-600 bg-rose-600 text-white'
+                              : 'border-rose-500/35 bg-rose-500/10 text-rose-700 hover:bg-rose-500/20 dark:text-rose-300'
+                          }`}
+                        >
+                          <span>{t('workbench.decision.delete_accept')}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={mutating || applying || approving}
                         onClick={(e) => {
                           e.stopPropagation()
-                          void handleDecision(finding, 'accepted')
+                          void handleDecision(finding, 'accepted', false)
                         }}
                         className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-semibold transition disabled:opacity-50 ${
-                          finding.decision === 'accepted'
+                          finding.decision === 'accepted' && !finding.delete_match
                             ? 'border-emerald-600 bg-emerald-600 text-white'
                             : 'border-emerald-600/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300'
                         }`}

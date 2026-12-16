@@ -208,13 +208,15 @@ def export_case_xlsx(case: ReviewCase, pack: DomainPack | None) -> bytes:
     ws_find.auto_filter.ref = f"A1:M{max(len(case.findings) + 1, 2)}"
     ws_find.freeze_panes = "A2"
 
-    # Sheet 3: 修正後原稿（行分割で 32,767 文字上限欠落を完全回避）
+    # Sheet 3: 修正後原稿（行分割で 32,767 文字上限欠落を完全回避・全削除後の空文字も正確に反映）
     ws_doc = wb.create_sheet(title="修正後原稿")
     ws_doc.cell(row=1, column=1, value="行").font = header_font
     ws_doc.cell(row=1, column=1).fill = header_fill
     ws_doc.cell(row=1, column=2, value="修正後テキスト").font = header_font
     ws_doc.cell(row=1, column=2).fill = header_fill
-    for idx, chunk in enumerate(_chunk_text_lines(case.revised_document or case.original_document), 2):
+    from src.workbench import _effective_document
+
+    for idx, chunk in enumerate(_chunk_text_lines(_effective_document(case)), 2):
         ws_doc.cell(row=idx, column=1, value=idx - 1)
         ws_doc.cell(row=idx, column=2, value=_safe_excel_text(chunk)).alignment = Alignment(
             vertical="top", wrap_text=True
@@ -236,12 +238,14 @@ def export_case_xlsx(case: ReviewCase, pack: DomainPack | None) -> bytes:
     ws_diff.column_dimensions["A"].width = 8
     ws_diff.column_dimensions["B"].width = 100
 
-    # Sheet 5: 承認監査ハッシュログ（外部検証できるよう全ハッシュを省略せず出力・コメントと失効理由を分離）
+    # Sheet 5: 承認監査ハッシュログ（外部検証できるよう全ハッシュ入力フィールドを省略せず出力）
     ws_appr = wb.create_sheet(title="承認監査ログ")
     appr_cols = [
         ("承認ID", 16),
         ("対象Rev", 10),
+        ("Pack版", 12),
         ("有効状態", 12),
+        ("承認者ID", 28),
         ("承認者", 24),
         ("認証方式", 14),
         ("承認日時 (UTC)", 22),
@@ -249,6 +253,7 @@ def export_case_xlsx(case: ReviewCase, pack: DomainPack | None) -> bytes:
         ("失効理由", 30),
         ("原文 SHA-256", 66),
         ("修正版 SHA-256", 66),
+        ("持ち込み規程 SHA-256", 66),
         ("指摘・採否 SHA-256", 66),
         ("前段チェーン SHA-256", 66),
         ("チェーン SHA-256", 66),
@@ -262,7 +267,9 @@ def export_case_xlsx(case: ReviewCase, pack: DomainPack | None) -> bytes:
         row_vals = [
             rec.approval_id,
             rec.approved_revision,
+            rec.pack_version or case.pack_version,
             "有効" if rec.valid else "失効済",
+            rec.approver_id,
             rec.approver_name,
             rec.approver_auth_mode,
             rec.approved_at,
@@ -270,6 +277,7 @@ def export_case_xlsx(case: ReviewCase, pack: DomainPack | None) -> bytes:
             rec.invalidated_reason or "-",
             rec.original_doc_sha256,
             rec.revised_doc_sha256,
+            rec.custom_regulations_sha256,
             rec.findings_sha256,
             rec.previous_chain_hash,
             rec.chain_hash,
@@ -309,7 +317,9 @@ def export_case_docx(case: ReviewCase, pack: DomainPack | None) -> bytes:
         meta_table.rows[i].cells[1].text = _clean_xml(v)
 
     doc.add_heading("1. 修正後原稿", level=1)
-    body_text = _clean_xml(case.revised_document or case.original_document)
+    from src.workbench import _effective_document
+
+    body_text = _clean_xml(_effective_document(case))
     for line in body_text.splitlines():
         stripped = line.strip()
         if not stripped:
@@ -604,7 +614,9 @@ def export_case_markdown(case: ReviewCase, pack: DomainPack | None) -> str:
             f"{_escape_md_cell(_DECISION_LABELS.get(f.decision, f.decision))} | "
             f"{_escape_md_cell(f.reviewer_comment or '-')} |"
         )
-    lines.extend(["", "## 2. 修正後原稿", "", _clean_xml(case.revised_document or case.original_document)])
+    from src.workbench import _effective_document
+
+    lines.extend(["", "## 2. 修正後原稿", "", _clean_xml(_effective_document(case))])
     if case.last_diff:
         lines.extend(["", "## 3. ユニファイド差分", "", "```diff", _clean_xml(case.last_diff), "```"])
     if case.approval_history:

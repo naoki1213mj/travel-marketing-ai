@@ -31,7 +31,7 @@ def _load_packs_from_dir(directory: Path, *, source_label: str) -> dict[str, Dom
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             pack = DomainPack.model_validate(raw)
-        except (OSError, json.JSONDecodeError, ValidationError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValidationError) as exc:
             logger.warning("Domain Pack の読み込みをスキップ (%s / %s): %s", source_label, path.name, exc)
             continue
         loaded[pack.id] = pack

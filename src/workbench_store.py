@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 _COSMOS_DOC_TYPE = "workbench_case"
 _COSMOS_ID_PREFIX = "wb-"
 _COSMOS_INIT_RETRY_SECONDS = 60.0
+MAX_COSMOS_ITEM_BYTES = 1_900_000  # Cosmos DB 2MB 上限に対する安全マージン
 _cosmos_container_cache = None
 _cosmos_retry_after_monotonic = 0.0
 
@@ -37,6 +38,10 @@ class StorageUnavailableError(Exception):
 
 class StoreConflictError(Exception):
     """永続ストアの原子的条件更新（ETag 412 / revision 不一致）で競合したときのエラー（HTTP 409）。"""
+
+
+class ItemTooLargeError(ValueError):
+    """案件ペイロードが Cosmos DB の 2MB 項目上限を超えるときのエラー（HTTP 413）。"""
 
 
 def _is_cosmos_configured() -> bool:
@@ -145,6 +150,12 @@ def save_case_sync(
         doc["user_id"] = case.owner_id
         doc["doc_type"] = _COSMOS_DOC_TYPE
         doc["ttl"] = -1  # 承認監査記録の自動削除を禁止
+        serialized_bytes = len(json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        if serialized_bytes > MAX_COSMOS_ITEM_BYTES:
+            raise ItemTooLargeError(
+                f"案件データ（{serialized_bytes:,} バイト）が Cosmos DB の 2MB 上限を超過しました。"
+                "原稿または修正対象を分割して審査してください。"
+            )
         try:
             if expected_etag:
                 from azure.core import MatchConditions
@@ -161,6 +172,10 @@ def save_case_sync(
         except Exception as exc:
             if _is_cosmos_status(exc, 412) or _is_cosmos_status(exc, 409):
                 raise StoreConflictError("他の操作により案件が同時に更新されました。最新状態を再読込してください。") from exc
+            if _is_cosmos_status(exc, 413):
+                raise ItemTooLargeError(
+                    "案件データが Cosmos DB の 2MB 項目上限を超過しました。原稿または修正対象を分割してください。"
+                ) from exc
             logger.error("Workbench Cosmos 保存失敗: %s", exc)
             raise StorageUnavailableError("案件の保存に失敗しました（Cosmos DB 障害）。") from exc
 

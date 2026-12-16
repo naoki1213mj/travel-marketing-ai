@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 import urllib.request
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -35,6 +36,7 @@ def _emit_regulation_evidence_event(
     provider: str,
     evidence: list[dict[str, object]],
     charts: list[dict[str, object]] | None = None,
+    fallback: str | None = None,
 ) -> None:
     """規制チェックで利用した根拠を追加の tool_event として送る。"""
     emit_tool_event(
@@ -46,6 +48,7 @@ def _emit_regulation_evidence_event(
             provider=provider,
             evidence=evidence,
             charts=charts,
+            fallback=fallback,
         )
     )
 
@@ -251,13 +254,43 @@ def _get_fallback_regulations(query: str) -> str:
     )
 
 
-@tool
-async def search_knowledge_base(query: str) -> str:
-    """Foundry IQ ナレッジベースから規制・法令情報を検索する（Agentic Retrieval API）。
+def _is_allowed_knowledge_base(kb_name: str) -> bool:
+    """サーバー側の許可リスト（既定 KB + 登録済み Domain Pack の KB 名）に含まれるか検証する。"""
+    if kb_name == _KB_NAME:
+        return True
+    try:
+        from src.domain_packs import list_domain_packs
 
-    Args:
-        query: 検索クエリ（例: 「景品表示法 有利誤認」「旅行業法 広告規制」）
-    """
+        allowed = {_KB_NAME} | {p.knowledge_base_name for p in list_domain_packs()}
+        return kb_name in allowed
+    except Exception:
+        return False
+
+
+async def _guard_kb_payload(payload: str, query: str) -> str:
+    """外部 KB 応答にプロンプト注入パターンが含まれる場合はモデルへ渡さず拒否する。"""
+    from src.middleware import check_tool_response
+
+    shield = await check_tool_response(payload)
+    if not shield.is_safe:
+        logger.warning("Foundry IQ ツール応答に危険パターンを検知したため遮断しました: %s", shield.details)
+        return json.dumps(
+            {
+                "source": "blocked_by_guard",
+                "query": query,
+                "results": [],
+                "message": "外部ナレッジベース応答に指示上書きの疑いがあるため参照を遮断しました。",
+            },
+            ensure_ascii=False,
+        )
+    return payload
+
+
+async def search_knowledge_base_for_kb(query: str, *, knowledge_base_name: str | None = None) -> str:
+    """サーバー内部専用: 許可リスト検証付きで指定 Foundry IQ ナレッジベースを検索する。"""
+    kb_name = (knowledge_base_name or _KB_NAME).strip() or _KB_NAME
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", kb_name) or not _is_allowed_knowledge_base(kb_name):
+        raise ValueError(f"許可されていないナレッジベース名です: {kb_name}")
     async with trace_tool_invocation(
         "foundry_iq_search",
         agent_name="regulation-check-agent",
@@ -269,20 +302,21 @@ async def search_knowledge_base(query: str) -> str:
             logger.info("Search endpoint 未設定、フォールバック使用")
             _emit_regulation_evidence_event(
                 "foundry_iq_search",
-                source="foundry",
-                provider="foundry",
+                source="local-check",
+                provider="local",
                 evidence=_fallback_regulation_evidence(query),
                 charts=_local_check_chart(
                     [{"category": "NG expressions", "count": len(NG_EXPRESSIONS)}, {"category": "Travel law checks", "count": len(TRAVEL_LAW_CHECKLIST)}],
                     title="ローカル規制チェック項目",
                     source="local-check",
                 ),
+                fallback="local-regulation-rules",
             )
             return _get_fallback_regulations(query)
 
         try:
             # Agentic Retrieval API で Knowledge Base にクエリを送信
-            url = f"{search_endpoint}/knowledgebases/{_KB_NAME}/retrieve?api-version={_KB_API_VERSION}"
+            url = f"{search_endpoint}/knowledgebases/{kb_name}/retrieve?api-version={_KB_API_VERSION}"
             request_body = {
                 "messages": [
                     {
@@ -346,9 +380,10 @@ async def search_knowledge_base(query: str) -> str:
                 logger.info("Foundry IQ KB 検索結果なし、フォールバック使用")
                 _emit_regulation_evidence_event(
                     "foundry_iq_search",
-                    source="foundry",
-                    provider="foundry",
+                    source="local-check",
+                    provider="local",
                     evidence=_fallback_regulation_evidence(query),
+                    fallback="local-regulation-rules",
                 )
                 return _get_fallback_regulations(query)
 
@@ -366,38 +401,51 @@ async def search_knowledge_base(query: str) -> str:
                 if ref_summaries
                 else None,
             )
-            return json.dumps(
+            payload = json.dumps(
                 {
                     "source": "Foundry IQ Agentic Retrieval",
-                    "knowledge_base": _KB_NAME,
+                    "knowledge_base": kb_name,
                     "query": query,
                     "results": results,
                     "references": ref_summaries,
                 },
                 ensure_ascii=False,
             )
+            return await _guard_kb_payload(payload, query)
         except urllib.error.HTTPError as e:
             error_body = e.read().decode("utf-8", errors="replace")[:500]
             logger.warning("Foundry IQ KB 検索失敗 (HTTP %d): %s", e.code, error_body)
-            # KB が未作成 (404) の場合は直接 Index 検索にフォールバック
-            if e.code == 404:
-                return await _fallback_index_search(query, search_endpoint, api_key)
+            # KB が未作成 (404) の場合は直接 Index 検索にフォールバック（既定 KB のみ）
+            if e.code == 404 and kb_name == _KB_NAME:
+                return await _guard_kb_payload(await _fallback_index_search(query, search_endpoint, api_key), query)
             _emit_regulation_evidence_event(
                 "foundry_iq_search",
-                source="foundry",
-                provider="foundry",
+                source="local-check",
+                provider="local",
                 evidence=_fallback_regulation_evidence(query),
+                fallback="local-regulation-rules",
             )
             return _get_fallback_regulations(query)
         except Exception as e:
             logger.warning("Foundry IQ KB 検索失敗: %s", e)
             _emit_regulation_evidence_event(
                 "foundry_iq_search",
-                source="foundry",
-                provider="foundry",
+                source="local-check",
+                provider="local",
                 evidence=_fallback_regulation_evidence(query),
+                fallback="local-regulation-rules",
             )
             return _get_fallback_regulations(query)
+
+
+@tool
+async def search_knowledge_base(query: str) -> str:
+    """Foundry IQ ナレッジベースから規制・法令情報を検索する（Agentic Retrieval API）。
+
+    Args:
+        query: 検索クエリ（例: 「景品表示法 有利誤認」「旅行業法 広告規制」）
+    """
+    return await search_knowledge_base_for_kb(query, knowledge_base_name=_KB_NAME)
 
 
 async def _fallback_index_search(query: str, search_endpoint: str, api_key: str) -> str:

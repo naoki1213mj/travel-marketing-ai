@@ -301,4 +301,44 @@ describe('ReviewWorkbench', () => {
       expect(screen.getByText('test disclaimer')).toBeInTheDocument()
     })
   })
+
+  it('preserves selected policy file when switching drawers and excludes dirty findings from bulk-accept', async () => {
+    mockFetch.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/api/domains')) {
+        return new Response(JSON.stringify(SAMPLE_DOMAINS), { status: 200 })
+      }
+      if (url.endsWith('/api/workbench/cases/upload')) {
+        return new Response(JSON.stringify({ case: SAMPLE_CASE }), { status: 201 })
+      }
+      if (url.endsWith('/api/workbench/cases')) {
+        return new Response(JSON.stringify({ cases: [] }), { status: 200 })
+      }
+      return new Response('{}', { status: 200 })
+    })
+
+    const { container } = render(<ReviewWorkbench t={t} />)
+    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+
+    fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+    const regInput = container.querySelector('input[type="file"][accept*=".pdf"]:not(.hidden)') as HTMLInputElement
+    const policyFile = new File(['割引は10%まで'], 'policy.txt', { type: 'text/plain' })
+    fireEvent.change(regInput, { target: { files: [policyFile] } })
+
+    // 別ドロワー（ROI）へ切り替えてファイル input がアンマウントされても規程ファイルが保持され upload 経路で送信される
+    fireEvent.click(screen.getByRole('button', { name: /workbench\.action\.roi/ }))
+    fireEvent.click(screen.getByText('workbench.action.run_review'))
+
+    await waitFor(() => {
+      const uploadCall = mockFetch.mock.calls.find((c) => String(c[0]).endsWith('/api/workbench/cases/upload'))
+      expect(uploadCall).toBeTruthy()
+      const fd = (uploadCall?.[1] as RequestInit)?.body as FormData
+      expect(fd.get('regulation_file')).toBeTruthy()
+    })
+
+    // 置換案を手動編集すると自動一括採用ボタンの対象から外れること
+    const repInput = screen.getByLabelText('REV-001 replacement')
+    fireEvent.change(repInput, { target: { value: '手動編集済み名称' } })
+    expect(screen.queryByRole('button', { name: /workbench\.action\.accept_auto_fixable/ })).not.toBeInTheDocument()
+  })
 })

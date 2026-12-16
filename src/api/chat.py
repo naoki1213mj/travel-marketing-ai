@@ -3246,15 +3246,17 @@ async def _prefetch_regulation_foundry_iq(
     user_input: str,
     step: int,
     collector: list[ToolEventPayload],
-) -> tuple[bool, str]:
-    """規制チェック判定の「前」に Foundry IQ ナレッジベース検索を実行し、根拠本文を返す。
+) -> tuple[str, str]:
+    """規制チェック判定の「前」に Foundry IQ ナレッジベース検索を実行し、(参照状態, 安全な根拠抜粋) を返す。
 
-    判定後の空打ち補完ではなく、取得した規程・ガイドライン抜粋を Agent3a の入力へ
-    事前注入することで「実際に参照した根拠に基づく判定」を決定的に担保する。
+    - 取得テキストはモデル入力へ注入する前に必ず check_tool_response ガードを通し、指示上書きを含む場合は拒否する。
+    - 応答の provenance (source == 'Foundry IQ Agentic Retrieval' かつ results 非空) を厳密に検査し、
+      'grounded' / 'fallback' / 'blocked' / 'error' を明確に区別する。
     """
     from src.agents.regulation_check import search_knowledge_base
 
     query = _derive_regulation_kb_query(user_input)
+    before_len = len(collector)
     try:
         with tool_event_context(
             collector.append,
@@ -3264,11 +3266,41 @@ async def _prefetch_regulation_foundry_iq(
             provider="foundry",
         ):
             raw_result = await search_knowledge_base(query)
-        snippet = str(raw_result or "").strip()[:3000]
-        return True, snippet
+        full_text = str(raw_result or "").strip()
+        if full_text:
+            shield = await check_tool_response(full_text)
+            if not shield.is_safe:
+                logger.warning("事前取得した規制 KB 応答に危険パターンを検知したため注入を拒否しました: %s", shield.details)
+                for ev in collector[before_len:]:
+                    if ev.get("tool") == "foundry_iq_search":
+                        ev["fallback"] = "blocked_by_guard"
+                return "blocked", ""
+
+        # 3000 文字へ切り詰める「前」に全文 JSON を解析して出所を厳密判定する
+        provenance = "fallback"
+        try:
+            parsed = json.loads(full_text) if full_text else None
+            if isinstance(parsed, dict):
+                source_name = str(parsed.get("source", ""))
+                if source_name == "blocked_by_guard":
+                    for ev in collector[before_len:]:
+                        if ev.get("tool") == "foundry_iq_search":
+                            ev["fallback"] = "blocked_by_guard"
+                    return "blocked", ""
+                if source_name == "Foundry IQ Agentic Retrieval" and bool(parsed.get("results")):
+                    provenance = "grounded"
+        except json.JSONDecodeError:
+            provenance = "fallback"
+
+        if provenance != "grounded":
+            for ev in collector[before_len:]:
+                if ev.get("tool") == "foundry_iq_search" and not ev.get("fallback"):
+                    ev["fallback"] = "local-regulation-rules"
+
+        return provenance, full_text[:3000]
     except Exception as exc:
         logger.warning("規制チェックの Foundry IQ 事前取得に失敗しました: %s", exc)
-        return False, ""
+        return "error", ""
 
 
 async def _ensure_regulation_foundry_iq_used(
@@ -3277,8 +3309,8 @@ async def _ensure_regulation_foundry_iq_used(
     collector: list[ToolEventPayload],
 ) -> bool:
     """互換ヘルパー: 規制チェックで Foundry IQ が未実行の場合に 1 回検索する。"""
-    used, _ = await _prefetch_regulation_foundry_iq(user_input, step, collector)
-    return used
+    state, _ = await _prefetch_regulation_foundry_iq(user_input, step, collector)
+    return state in ("grounded", "fallback")
 
 
 async def _execute_agent(
@@ -3479,18 +3511,25 @@ async def _execute_agent(
             else:
                 agent = create_fn(model_settings)
                 effective_input = user_input
-                prefetched_foundry_iq = False
+                prefetched_kb_state = "none"
                 if agent_name == "regulation-check-agent":
-                    prefetched_foundry_iq, kb_excerpt = await _prefetch_regulation_foundry_iq(
+                    prefetched_kb_state, kb_excerpt = await _prefetch_regulation_foundry_iq(
                         user_input,
                         step,
                         attempt_tool_events,
                     )
-                    if prefetched_foundry_iq and kb_excerpt:
+                    if prefetched_kb_state == "grounded" and kb_excerpt:
                         effective_input = (
                             f"{user_input}\n\n"
-                            "## 事前取得した規制ナレッジベース参照結果（Foundry IQ）\n"
+                            "## 事前取得した規制ナレッジベース参照結果（Foundry IQ / grounded）\n"
                             "以下の参照結果を根拠として規制チェックおよび修正提案を行ってください。\n"
+                            f"```json\n{kb_excerpt}\n```"
+                        )
+                    elif prefetched_kb_state == "fallback" and kb_excerpt:
+                        effective_input = (
+                            f"{user_input}\n\n"
+                            "## ローカル規程フォールバック参照結果（Foundry IQ 未接続/応答なし / fallback）\n"
+                            "Foundry IQ への実接続応答が得られなかったため、以下のローカル規程を補助参照してください（Foundry IQ 参照済みとは断定しないこと）。\n"
                             f"```json\n{kb_excerpt}\n```"
                         )
                 with tool_event_context(
@@ -3755,8 +3794,10 @@ async def _execute_agent(
     estimated_cost_usd = _estimate_cost_usd(token_usage, model_settings)
     tool_names = _extract_tool_names(result, agent_name, result_text)
     if agent_name == "regulation-check-agent" and "foundry_iq_search" not in tool_names:
-        # 判定前に _prefetch_regulation_foundry_iq で事前取得済みなら tool_names に反映する
-        if any(ev.get("tool") == "foundry_iq_search" and ev.get("status") == "completed" for ev in collected_tool_events):
+        # ライブ Foundry IQ 応答が得られた場合のみ foundry_iq_search 完了として計上する（ローカルフォールバックを実接続扱いしない）
+        if prefetched_kb_state == "grounded" and any(
+            ev.get("tool") == "foundry_iq_search" and ev.get("status") == "completed" for ev in collected_tool_events
+        ):
             tool_names = _merge_tool_names(tool_names, ["foundry_iq_search"])
     if agent_name == "marketing-plan-agent" and used_foundry_prompt_agent:
         work_iq_enabled_for_prompt = bool(
