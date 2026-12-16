@@ -164,6 +164,24 @@ resource opCatchAllPut 'Microsoft.ApiManagement/service/apis/operations@2024-06-
   }
 }
 
+resource opCatchAllPatch 'Microsoft.ApiManagement/service/apis/operations@2024-06-01-preview' = {
+  parent: spaApi
+  name: 'catch-all-patch'
+  properties: {
+    displayName: 'PATCH /{*path}'
+    method: 'PATCH'
+    urlTemplate: '/{*path}'
+    templateParameters: [
+      {
+        name: 'path'
+        type: 'string'
+        required: false
+        values: []
+      }
+    ]
+  }
+}
+
 resource opCatchAllDelete 'Microsoft.ApiManagement/service/apis/operations@2024-06-01-preview' = {
   parent: spaApi
   name: 'catch-all-delete'

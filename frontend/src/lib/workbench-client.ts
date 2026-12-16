@@ -1,11 +1,14 @@
 import { getDelegatedApiAuth } from './api-auth'
 import { apiUrl } from './api-base'
+import type { ArchitectureSummary } from './architecture-data'
 
 export type EvidenceState = 'deterministic' | 'custom_regulation' | 'grounded' | 'llm_contextual' | 'fallback'
 export type FindingDecision = 'pending' | 'accepted' | 'rejected'
 export type SeverityLevel = 'high' | 'medium' | 'low'
-export type ExportFormat = 'xlsx' | 'docx' | 'pptx' | 'md' | 'original'
+export type ExportFormat = 'xlsx' | 'docx' | 'pptx' | 'md' | 'original' | 'docx_redline'
 export type PreservedOfficeExt = 'docx' | 'pptx' | 'xlsx'
+/** 審査対象: 原文（通常の再審査）/ 局所反映済みの修正版（第 2 稿の非破壊再チェック） */
+export type ReviewTargetSource = 'original' | 'revised'
 
 const PRESERVED_OFFICE_EXTS: readonly PreservedOfficeExt[] = ['docx', 'pptx', 'xlsx']
 
@@ -21,7 +24,7 @@ export interface DomainPacksResponse {
   review_models?: ReviewModelOption[]
 }
 
-/** format='original' 時に X-Workbench-* レスポンスヘッダーから復元する書式維持反映サマリ */
+/** format='original' / 'docx_redline' 時に X-Workbench-* レスポンスヘッダーから復元する反映サマリ */
 export interface ExportDownloadResult {
   patchedCount: number
   conflictedCount: number
@@ -32,6 +35,47 @@ export interface ExportDownloadResult {
   filename: string
   /** X-Workbench-Case-Revision: サーバーが実際に出力した案件リビジョン */
   caseRevision?: number
+  /** X-Workbench-Redline-Mode: 'preserved_docx'（取込済み原本へ記録）/ 'generated_docx'（テキストから生成） */
+  redlineMode?: string
+}
+
+export interface DeleteCaseResult {
+  deleted: boolean
+  case_id: string
+  binary_deleted: boolean
+  deleted_at: string
+}
+
+/** 審査で実際に読めた範囲・読めなかった範囲と、持ち込み規程の自動判定率 */
+export interface ReviewCoverageSummary {
+  source_format: string
+  source_size_bytes: number
+  total_chars: number
+  total_lines: number
+  unit_label: string
+  total_units: number
+  extracted_units: number
+  empty_or_image_only_units: number
+  preserved_original_available: boolean
+  preserved_original_reason: string
+  custom_rule_total: number
+  custom_rule_auto_evaluated: number
+  custom_rule_manual_count: number
+  exclusions: string[]
+}
+
+/** 修正版（第 2 稿）の決定的再チェック結果と前回指摘との突合 */
+export interface RecheckSummary {
+  target_source: ReviewTargetSource
+  previous_finding_count: number
+  resolved_count: number
+  remaining_count: number
+  new_count: number
+  resolved_finding_ids: string[]
+  remaining_finding_ids: string[]
+  new_finding_ids: string[]
+  excluded_llm_finding_count: number
+  checked_at: string
 }
 
 /** 原本書式維持パッチの監査サマリ（承認前の Office 適用可否ゲートに使用） */
@@ -176,6 +220,9 @@ export interface ReviewCase {
   source_binary_sha256?: string
   source_binary_note?: string
   office_patch_audit?: OfficePatchAuditSummary | null
+  coverage?: ReviewCoverageSummary | null
+  recheck_summary?: RecheckSummary | null
+  revised_recheck_findings?: ReviewFinding[]
   created_at: string
   updated_at: string
 }
@@ -370,6 +417,7 @@ export async function uploadWorkbenchCase(input: {
 /**
  * 既存案件を同じ case_id のまま再審査する。
  * 新規案件を作り直さないため、取込済み Office 原本バイナリ (has_preserved_source_binary) が維持される。
+ * target_source='revised' は局所反映済みの修正版を非破壊に再チェックし、原文の差分・採否・承認は変更しない。
  */
 export async function reRunWorkbenchReview(
   caseId: string,
@@ -378,6 +426,7 @@ export async function reRunWorkbenchReview(
     enable_llm_review?: boolean
     enable_web_iq?: boolean
     review_model?: string
+    target_source?: ReviewTargetSource
   },
 ): Promise<ReviewCase> {
   const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
@@ -391,10 +440,37 @@ export async function reRunWorkbenchReview(
       enable_llm_review: payload.enable_llm_review ?? false,
       enable_web_iq: payload.enable_web_iq ?? false,
       review_model: reviewModel || undefined,
+      target_source: payload.target_source,
     }),
   })
   const data = await parseJsonOrThrow<{ case: ReviewCase }>(response, needsSignIn)
   return data.case
+}
+
+/** 案件レコードと保管済み Office 原本バイナリを完全に削除する（復元不可） */
+export async function deleteWorkbenchCase(caseId: string): Promise<DeleteCaseResult> {
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus()
+  const response = await fetch(apiUrl(`/api/workbench/cases/${encodeURIComponent(caseId)}`), {
+    method: 'DELETE',
+    credentials: 'same-origin',
+    headers,
+  })
+  return parseJsonOrThrow<DeleteCaseResult>(response, needsSignIn)
+}
+
+/**
+ * 構成図モーダル用の非機密ランタイム情報（接続有無の真偽値・既定モデル等）を取得する。
+ * 取得できない環境（オフライン・未デプロイ・テスト）では null を返し、静的な既定値で描画させる。
+ */
+export async function fetchArchitectureSummary(): Promise<ArchitectureSummary | null> {
+  try {
+    const response = await fetch(apiUrl('/api/architecture/summary'), { credentials: 'same-origin' })
+    if (!response.ok) return null
+    const data = (await response.json()) as unknown
+    return data && typeof data === 'object' && !Array.isArray(data) ? (data as ArchitectureSummary) : null
+  } catch {
+    return null
+  }
 }
 
 export async function updateWorkbenchFinding(
@@ -560,6 +636,20 @@ export async function downloadWorkbenchExport(
       preservedFormat,
       filename,
       caseRevision: parseRevisionHeader(response),
+    }
+  } else if (format === 'docx_redline') {
+    // 'docx_redline' は拡張子ではないため、Word 変更履歴として .docx で保存する
+    filename = `redline-review-${caseId}.docx`
+    result = {
+      patchedCount: parseCountHeader(response, 'X-Workbench-Patched-Count'),
+      conflictedCount: parseCountHeader(response, 'X-Workbench-Conflicted-Count'),
+      skippedFormulaCount: 0,
+      unmappedCount: parseCountHeader(response, 'X-Workbench-Unmapped-Count'),
+      appendedNotes: 0,
+      preservedFormat: 'docx',
+      filename,
+      caseRevision: parseRevisionHeader(response),
+      redlineMode: response.headers.get('X-Workbench-Redline-Mode')?.trim() || undefined,
     }
   }
 

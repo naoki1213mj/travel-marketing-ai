@@ -8,11 +8,13 @@ import io
 import re
 import sqlite3
 import zipfile
+from typing import Any
 
 import pytest
 from docx import Document as DocxDocument
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Pt, RGBColor
+from lxml import etree
 from openpyxl import Workbook, load_workbook
 from openpyxl.cell.rich_text import CellRichText, TextBlock
 from openpyxl.cell.text import InlineFont
@@ -946,6 +948,36 @@ class TestBinaryStore:
         with pytest.raises(workbench_store.StorageUnavailableError):
             binary_store.load_source_binary_sync("case-5", "owner-a")
 
+    def test_cosmos_delete_removes_case_and_binary_only_within_owner_partition(self, monkeypatch) -> None:
+        fake = _FakeCosmosContainer()
+        _use_fake_cosmos(monkeypatch, fake)
+        case = _bare_case("case-del", "owner-a")
+        prepared = binary_store.prepare_source_binary("case-del", "owner-a", "plan.docx", b"PK data")
+        binary_store.apply_binary_result_to_case(case, prepared.result)
+        binary_store.save_case_and_binary_sync(case, prepared)
+        assert set(fake.items) == {("wb-case-del", "owner-a"), ("wb-bin-case-del", "owner-a")}
+
+        # 別所有者のパーティション・原本項目を指す ID では何も削除しない
+        assert binary_store.delete_case_and_binary_sync("case-del", "owner-b") == (False, False)
+        assert binary_store.delete_case_and_binary_sync("bin-case-del", "owner-a") == (False, False)
+        assert len(fake.items) == 2
+
+        assert binary_store.delete_case_and_binary_sync("case-del", "owner-a") == (True, True)
+        assert fake.items == {}
+        assert binary_store.delete_case_and_binary_sync("case-del", "owner-a") == (False, False)
+
+    def test_cosmos_delete_failure_fails_closed_with_storage_unavailable(self, monkeypatch) -> None:
+        class _DeleteFailingContainer(_FakeCosmosContainer):
+            def delete_item(self, item: str, partition_key: str) -> None:
+                raise _FakeCosmosError(503)
+
+        fake = _DeleteFailingContainer()
+        _use_fake_cosmos(monkeypatch, fake)
+        workbench_store.save_case_sync(_bare_case("case-503", "owner-a"))
+        with pytest.raises(workbench_store.StorageUnavailableError):
+            binary_store.delete_case_and_binary_sync("case-503", "owner-a")
+        assert ("wb-case-503", "owner-a") in fake.items
+
 
 # ---------------------------------------------------------------------------
 # rubber-duck 回帰: Word 結合セル（B2）・Excel 共有文字列/文字数上限（N4/N5）
@@ -1462,3 +1494,179 @@ class TestOfficeApprovalGate:
         # v2 レコードは原本 Office 系フィールドを持たないため、反映検証結果の変化は v2 検証に影響しない
         case.office_patch_audit = None
         assert verify_approval_chain(case)[0] is True
+
+
+# ---------------------------------------------------------------------------
+# Phase 3.5: Word 変更履歴（w:del / w:ins）+ 根拠コメント出力
+# ---------------------------------------------------------------------------
+
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def _redline_parts(docx_bytes: bytes) -> tuple[Any, Any | None]:
+    with zipfile.ZipFile(io.BytesIO(docx_bytes)) as zf:
+        document = etree.fromstring(zf.read("word/document.xml"))
+        comments = etree.fromstring(zf.read("word/comments.xml")) if "word/comments.xml" in zf.namelist() else None
+    return document, comments
+
+
+def _redline_views(docx_bytes: bytes) -> tuple[list[str], list[str]]:
+    """変更履歴をすべて承諾した場合 / すべて元に戻した場合の本文段落テキスト（空段落は除く）を返す。"""
+    document, _ = _redline_parts(docx_bytes)
+    accepted: list[str] = []
+    rejected: list[str] = []
+    for paragraph in document.iter(f"{_W}p"):
+        accept_parts: list[str] = []
+        reject_parts: list[str] = []
+        for element in paragraph.iter(f"{_W}t", f"{_W}delText", f"{_W}tab"):
+            ancestors = {ancestor.tag for ancestor in element.iterancestors()}
+            if f"{_W}pPr" in ancestors:
+                continue
+            text = "\t" if element.tag == f"{_W}tab" else (element.text or "")
+            if f"{_W}del" not in ancestors:
+                accept_parts.append(text)
+            if f"{_W}ins" not in ancestors:
+                reject_parts.append(text)
+        inserted_paragraph = paragraph.find(f"{_W}pPr/{_W}rPr/{_W}ins") is not None
+        if "".join(accept_parts):
+            accepted.append("".join(accept_parts))
+        if "".join(reject_parts) and not inserted_paragraph:
+            rejected.append("".join(reject_parts))
+    return accepted, rejected
+
+
+def _formatted_docx_with_existing_comment() -> bytes:
+    doc = DocxDocument()
+    doc.add_heading("提案書", level=1)
+    paragraph = doc.add_paragraph()
+    paragraph.add_run("Azure AI ").bold = True
+    paragraph.add_run("Foundry").font.color.rgb = RGBColor(0xC0, 0x00, 0x00)
+    paragraph.add_run(" と Azure AI Foundry を比較し、推論費を必ず40%削減します。")
+    noted = doc.add_paragraph("法務確認済みの段落")
+    doc.add_comment(runs=[noted.runs[0]], text="法務の既存コメント", author="Legal", initials="LG")
+    return _docx_bytes(doc)
+
+
+class TestDocxRedline:
+    def test_preserved_docx_redline_tracks_changes_with_comments_and_keeps_formatting(self) -> None:
+        raw = _formatted_docx_with_existing_comment()
+        original = _case_document("plan.docx", raw)
+        findings = [
+            _finding_for(
+                original,
+                "Azure AI Foundry",
+                "REV-001",
+                occurrence=1,
+                title="旧製品名",
+                evidence_citation="提案レビュー基準 §1.1",
+                suggested_replacement="Microsoft Foundry",
+                reviewer_comment="正式名称へ統一",
+            ),
+            _finding_for(original, "Azure AI Foundry", "REV-002", occurrence=2, delete_match=True),
+            _finding_for(original, "推論費を必ず40%削減します", "REV-003"),
+            _finding_for(original, "法務確認済み", "REV-004", decision="rejected", suggested_replacement="X"),
+            _make_finding("REV-005", suggested_replacement="■ 配備リージョン: Japan East"),
+        ]
+
+        result = office_patch.patch_docx_redline(
+            raw, original, findings, author="審査責任者 佐藤", timestamp_iso="2026-12-16T21:00:00+09:00"
+        )
+
+        assert result.patched_finding_ids == ["REV-001", "REV-002", "REV-003", "REV-005"]
+        assert result.conflicted_finding_ids == result.unmapped_finding_ids == []
+        assert result.appended_notes == 1
+        revised, _, _ = apply_accepted_findings_to_document(original, findings)
+        accepted, rejected = _redline_views(result.patched_bytes)
+        assert accepted[:3] == revised.splitlines()[:3]
+        assert accepted[3:] == ["審査追記・確認済み事項", "[REV-005] ■ 配備リージョン: Japan East"]
+        assert rejected == original.splitlines()
+
+        document, comments = _redline_parts(result.patched_bytes)
+        revisions = [el for el in document.iter() if el.tag in {f"{_W}del", f"{_W}ins"}]
+        assert {(el.get(f"{_W}author"), el.get(f"{_W}date")) for el in revisions} == {("審査責任者 佐藤", "2026-12-16T12:00:00Z")}
+        deleted_runs = [el.getparent() for el in document.iter(f"{_W}delText")]
+        assert ["".join(t.text for t in run.iter(f"{_W}delText")) for run in deleted_runs] == [
+            "Azure AI ",
+            "Foundry",
+            "Azure AI Foundry",
+        ]
+        assert deleted_runs[0].find(f"{_W}rPr/{_W}b") is not None
+        assert deleted_runs[1].find(f"{_W}rPr/{_W}color").get(f"{_W}val") == "C00000"
+        replacement_run = next(t.getparent() for t in document.iter(f"{_W}t") if t.text == "Microsoft Foundry")
+        assert replacement_run.getparent().tag == f"{_W}ins"
+        assert replacement_run.find(f"{_W}rPr/{_W}b") is not None
+
+        # 既存コメントは保持し、新規コメントは重複しない ID で追記する（変更履歴 ID とも衝突しない）
+        assert comments is not None
+        by_id = {c.get(f"{_W}id"): "".join(t.text or "" for t in c.iter(f"{_W}t")) for c in comments.iter(f"{_W}comment")}
+        assert by_id["0"] == "法務の既存コメント"
+        assert len(by_id) == 5
+        assert "[REV-001] 旧製品名 / 根拠: 提案レビュー基準 §1.1 / コメント: 正式名称へ統一" in by_id.values()
+        assert not any("REV-004" in text for text in by_id.values())
+        revision_ids = [el.get(f"{_W}id") for el in revisions]
+        assert len(revision_ids) == len(set(revision_ids))
+        assert not set(revision_ids) & set(by_id)
+        for comment_id in set(by_id) - {"0"}:
+            for marker in ("commentRangeStart", "commentRangeEnd", "commentReference"):
+                assert document.find(f".//{_W}{marker}[@{_W}id='{comment_id}']") is not None, (comment_id, marker)
+
+        reopened = DocxDocument(io.BytesIO(result.patched_bytes))
+        assert reopened.paragraphs[0].style.name == "Heading 1"
+
+    def test_non_text_element_inside_span_is_reported_unmapped_instead_of_deleted(self) -> None:
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+
+        doc = DocxDocument()
+        paragraph = doc.add_paragraph()
+        paragraph.add_run("Azure AI ")
+        symbol_run = paragraph.add_run()
+        symbol_run._r.append(OxmlElement("w:sym", attrs={qn("w:font"): "Wingdings", qn("w:char"): "F04A"}))
+        paragraph.add_run("Foundry の構成")
+        raw = _docx_bytes(doc)
+        original = _case_document("symbol.docx", raw)
+        assert original == "Azure AI Foundry の構成"
+
+        finding = _finding_for(original, "Azure AI Foundry", "REV-001", suggested_replacement="Microsoft Foundry")
+        result = office_patch.patch_docx_redline(raw, original, [finding])
+
+        assert result.unmapped_finding_ids == ["REV-001"]
+        assert result.patched_finding_ids == []
+        document, comments = _redline_parts(result.patched_bytes)
+        assert document.find(f".//{_W}sym") is not None
+        assert document.find(f".//{_W}del") is None and comments is None
+
+    def test_generated_text_redline_for_case_without_original_docx(self) -> None:
+        from src.workbench import ReviewCase
+
+        original = "# 企画書\n\n\t旧名称 Azure AI Foundry を採用\n価格は 1,000円（税別）"
+        findings = [
+            _finding_for(original, "Azure AI Foundry", "REV-001", suggested_replacement="Microsoft Foundry", evidence_citation="提案レビュー基準 §1.1"),
+            _finding_for(original, "1,000円（税別）", "REV-002", custom_replacement="1,100円（税込）"),
+            _finding_for(original, "企画書", "REV-003", decision="pending", suggested_replacement="企画"),
+        ]
+        case = ReviewCase(
+            case_id="case-redline",
+            owner_id="owner-r",
+            domain_id="proposal_review",
+            pack_version="1.0.0",
+            title="テキスト案件",
+            original_document=original,
+            revised_document=original,
+            findings=findings,
+            created_at="2026-12-16T00:00:00+00:00",
+            updated_at="2026-12-16T00:00:00+00:00",
+        )
+
+        payload = office_patch.build_text_docx_redline(case, timestamp_iso="2026-12-16T00:00:00+00:00")
+
+        revised, _, _ = apply_accepted_findings_to_document(original, findings)
+        accepted, rejected = _redline_views(payload)
+        assert accepted[0] == "テキスト案件（Word 変更履歴付き修正案）"
+        assert accepted[2:] == [line for line in revised.splitlines() if line]
+        assert rejected[2:] == [line for line in original.splitlines() if line]
+        document, comments = _redline_parts(payload)
+        assert {el.get(f"{_W}author") for el in document.iter(f"{_W}ins")} == {office_patch.DEFAULT_REDLINE_AUTHOR}
+        comment_texts = ["".join(t.text or "" for t in c.iter(f"{_W}t")) for c in comments.iter(f"{_W}comment")]
+        assert len(comment_texts) == 2
+        assert any("[REV-001]" in text and "提案レビュー基準 §1.1" in text for text in comment_texts)

@@ -1,14 +1,16 @@
 """根拠付き審査・差分修正ワークベンチ API ルーター。
 
 - GET  /api/domains                                    : 公開 Domain Pack 一覧
+- GET  /api/architecture/summary                       : アーキテクチャ表示用の非機密ランタイム情報
 - GET  /api/workbench/cases                            : 所有者の審査案件一覧
 - POST /api/workbench/cases                            : テキストから新規案件作成（domain_id 固定）
 - POST /api/workbench/cases/upload                     : Office (.docx/.pptx/.xlsx) / PDF / MD / TXT アップロード作成
 - GET  /api/workbench/cases/{case_id}                  : 案件詳細取得
-- POST /api/workbench/cases/{case_id}/review           : 判定前グラウンディング + 審査実行
+- DELETE /api/workbench/cases/{case_id}                : 案件と保管済み原本の完全削除
+- POST /api/workbench/cases/{case_id}/review           : 判定前グラウンディング + 審査実行（修正版の非破壊再検査を含む）
 - PATCH /api/workbench/cases/{case_id}/findings/{fid}  : 指摘単位の採用/却下/コメント更新
 - POST /api/workbench/cases/{case_id}/apply            : 採用分のみの局所差分パッチ適用
-- GET  /api/workbench/cases/{case_id}/export           : Office (.xlsx / .docx) / Markdown エクスポート
+- GET  /api/workbench/cases/{case_id}/export           : Office (.xlsx / .docx / Word 変更履歴) / Markdown エクスポート
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import re
 import urllib.parse
+from datetime import datetime, timezone
 from pathlib import PurePath
 from typing import Literal
 
@@ -23,8 +26,14 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Respon
 from pydantic import BaseModel, Field
 
 from src.api.chat import limiter
+from src.config import get_settings, is_production_environment
 from src.domain_packs import get_domain_pack, list_domain_packs
-from src.model_deployments import get_workbench_review_models, resolve_model_deployment
+from src.model_deployments import (
+    get_workbench_default_review_model,
+    get_workbench_review_models,
+    parse_bool_setting,
+    resolve_model_deployment,
+)
 from src.request_identity import RequestIdentity, RequestIdentityError, extract_request_identity
 from src.workbench import (
     MAX_CUSTOM_REGULATION_CHARS,
@@ -37,19 +46,25 @@ from src.workbench import (
     approve_review_case,
     bulk_update_finding_decisions,
     create_review_case,
+    delete_review_case,
     export_case_docx,
+    export_case_docx_redline,
     export_case_markdown,
     export_case_original_office,
     export_case_pptx,
     export_case_xlsx,
     extract_text_from_upload,
+    extract_upload_with_coverage,
     get_review_case,
     list_review_case_summaries,
+    redline_mode_for_case,
     run_review_for_case,
     update_finding_decision,
     verify_approval_chain,
 )
 from src.workbench_benchmark import BenchmarkInputCase, run_benchmark_for_domain
+from src.workbench_binary_store import MAX_COSMOS_BINARY_BYTES
+from src.workbench_store import get_active_storage_backend
 
 router = APIRouter(tags=["workbench"])
 
@@ -100,12 +115,16 @@ class BulkDecisionRequest(BaseModel):
 
 
 class ExpectedRevisionRequest(BaseModel):
-    """楽観ロック用オプションリクエスト。"""
+    """楽観ロック用オプションリクエスト。
+
+    `target_source="revised"` は審査エンドポイントで局所反映済み修正版の非破壊再検査を行う（適用エンドポイントでは無視）。
+    """
 
     expected_revision: int | None = Field(default=None, ge=1)
     enable_llm_review: bool = Field(default=False)
     enable_web_iq: bool = Field(default=False)
     review_model: str | None = Field(default=None, max_length=80)
+    target_source: Literal["original", "revised"] = Field(default="original")
 
 
 class ApproveCaseRequest(BaseModel):
@@ -156,6 +175,35 @@ async def get_domains() -> dict[str, object]:
         "domains": [pack.public_summary() for pack in packs],
         "default_domain_id": packs[0].id if packs else "proposal_review",
         "review_models": get_workbench_review_models(),
+    }
+
+
+@router.get("/api/architecture/summary")
+@limiter.limit("60/minute")
+async def get_architecture_summary(request: Request) -> dict[str, object]:
+    """アーキテクチャ表示用の非機密ランタイム情報だけを返す。
+
+    接続有無は真偽値でのみ返し、エンドポイント URL・サブスクリプション/テナント ID・リソース名・シークレットは返さない。
+    """
+    settings = get_settings()
+
+    def _configured(*keys: str) -> bool:
+        return any(str(settings.get(key, "") or "").strip() for key in keys)
+
+    return {
+        "environment": "production" if is_production_environment() else "development",
+        "storage_backend": get_active_storage_backend(),
+        "max_cosmos_binary_bytes": MAX_COSMOS_BINARY_BYTES,
+        "foundry_configured": _configured("project_endpoint"),
+        "search_configured": _configured("search_endpoint"),
+        "fabric_configured": _configured("fabric_data_agent_url_v2", "fabric_data_agent_url", "fabric_sql_endpoint"),
+        "speech_configured": _configured("speech_service_endpoint"),
+        "logic_apps_configured": _configured("logic_app_callback_url", "manager_approval_trigger_url"),
+        "require_authenticated_owner": parse_bool_setting(settings["require_authenticated_owner"]),
+        "default_model": get_workbench_default_review_model(settings),
+        "review_models": get_workbench_review_models(settings),
+        "domain_count": len(list_domain_packs()),
+        "web_iq_dpa_boundary": "outside_dpa_no_draft_sent",
     }
 
 
@@ -232,7 +280,7 @@ async def upload_case(
             raise HTTPException(status_code=400, detail=str(exc)) from None
     raw_bytes = await _read_upload_bounded(file)
     try:
-        extracted_doc = await extract_text_from_upload(file.filename or "document.txt", raw_bytes)
+        extracted_doc, coverage = await extract_upload_with_coverage(file.filename or "document.txt", raw_bytes)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
@@ -258,6 +306,7 @@ async def upload_case(
             custom_regulations=combined_reg,
             source_filename=file.filename or "",
             source_binary=raw_bytes,
+            coverage=coverage,
         )
         if auto_review:
             case = await run_review_for_case(
@@ -292,6 +341,25 @@ async def get_case_detail(case_id: str, request: Request) -> dict[str, object]:
     return {"case": case.public_dict()}
 
 
+@router.delete("/api/workbench/cases/{case_id}")
+@limiter.limit("30/minute")
+async def delete_case_endpoint(case_id: str, request: Request) -> dict[str, object]:
+    """審査案件と保管済み原本 Office バイナリを完全削除する（別所有者の案件は 404）。"""
+    owner_id = _resolve_owner(request)
+    try:
+        case_deleted, binary_deleted = await delete_review_case(case_id, owner_id)
+    except StorageUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    if not case_deleted:
+        raise HTTPException(status_code=404, detail="指定された審査案件が見つかりません。")
+    return {
+        "deleted": True,
+        "case_id": case_id,
+        "binary_deleted": binary_deleted,
+        "deleted_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
 @router.post("/api/workbench/cases/{case_id}/review")
 @limiter.limit("30/minute")
 async def run_case_review_endpoint(
@@ -299,7 +367,7 @@ async def run_case_review_endpoint(
     request: Request,
     payload: ExpectedRevisionRequest | None = None,
 ) -> dict[str, object]:
-    """案件に対して判定前グラウンディングと審査を再実行する。"""
+    """案件に対して判定前グラウンディングと審査を再実行する（`target_source="revised"` は修正版の非破壊再検査）。"""
     owner_id = _resolve_owner(request)
     try:
         case = await run_review_for_case(
@@ -309,6 +377,7 @@ async def run_case_review_endpoint(
             enable_llm_review=payload.enable_llm_review if payload else False,
             enable_web_iq=payload.enable_web_iq if payload else False,
             review_model=payload.review_model if payload else None,
+            target_source=payload.target_source if payload else "original",
         )
     except KeyError:
         raise HTTPException(status_code=404, detail="指定された審査案件が見つかりません。") from None
@@ -523,10 +592,10 @@ def _export_headers(case_revision: int, filename_disposition: str, extra: dict[s
 async def export_case_endpoint(
     case_id: str,
     request: Request,
-    format: Literal["xlsx", "docx", "pptx", "md", "original"] = Query(default="xlsx"),
+    format: Literal["xlsx", "docx", "pptx", "md", "original", "docx_redline"] = Query(default="xlsx"),
     expected_revision: int | None = Query(default=None, ge=1),
 ) -> Response:
-    """指摘対応表 Excel / 審査記録 Word / 報告 PPTX / Markdown / 原本書式維持 Office を出力する。
+    """指摘対応表 Excel / 審査記録 Word / 報告 PPTX / Markdown / 原本書式維持 Office / Word 変更履歴を出力する。
 
     `expected_revision` を指定した場合、画面表示中のリビジョンと最新の案件リビジョンが一致しなければ
     409 を返し、利用者が見ていない状態の成果物を出力しない。
@@ -546,6 +615,8 @@ async def export_case_endpoint(
 
     pack = get_domain_pack(case.domain_id)
     stem = f"review-{case.domain_id}-{case.case_id}"
+    base_source = re.split(r"[\\/]", case.source_filename or "")[-1]
+    orig_stem = PurePath(base_source).stem if base_source else stem
 
     if format == "original":
         try:
@@ -555,8 +626,6 @@ async def export_case_endpoint(
         except StorageUnavailableError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from None
         ext_clean = patch_res.ext.lstrip(".")
-        base_source = re.split(r"[\\/]", case.source_filename or "")[-1]
-        orig_stem = PurePath(base_source).stem if base_source else stem
         return Response(
             content=patch_res.patched_bytes,
             media_type=patch_res.media_type,
@@ -570,6 +639,28 @@ async def export_case_endpoint(
                     "X-Workbench-Unmapped-Count": str(len(patch_res.unmapped_finding_ids)),
                     "X-Workbench-Appended-Notes": str(patch_res.appended_notes),
                     "X-Workbench-Preserved-Format": ext_clean,
+                },
+            ),
+        )
+
+    if format == "docx_redline":
+        try:
+            redline = await export_case_docx_redline(case, owner_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        except StorageUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        return Response(
+            content=redline.patched_bytes,
+            media_type=redline.media_type,
+            headers=_export_headers(
+                case.revision,
+                _build_content_disposition(f"redline-{orig_stem}", "docx"),
+                {
+                    "X-Workbench-Patched-Count": str(len(redline.patched_finding_ids)),
+                    "X-Workbench-Conflicted-Count": str(len(redline.conflicted_finding_ids)),
+                    "X-Workbench-Unmapped-Count": str(len(redline.unmapped_finding_ids)),
+                    "X-Workbench-Redline-Mode": redline_mode_for_case(case),
                 },
             ),
         )

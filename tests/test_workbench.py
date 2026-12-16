@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import io
 import json
+import re
+import sqlite3
+import struct
+import zipfile
+import zlib
 
 import pytest
 from docx import Document as DocxDocument
 from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
 from pptx import Presentation
+from pptx.util import Inches
 
 from src.domain_packs import get_domain_pack, list_domain_packs, reset_domain_pack_cache
 from src.main import app
@@ -1776,3 +1782,566 @@ class TestRubberDuckBackendRegressions:
         monkeypatch.setattr(workbench_store, "MAX_COSMOS_ITEM_BYTES", (utf8_size + wire_size) // 2)
         with pytest.raises(ItemTooLargeError):
             workbench_store.build_cosmos_case_doc(case)
+
+
+# ---------------------------------------------------------------------------
+# Phase 3.5: 全角正規化・持ち込み規程の集約・審査カバレッジ・修正版再検査・完全削除・Word 変更履歴・構成情報
+# ---------------------------------------------------------------------------
+
+_DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+_PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+_OTHER_SESSION = "other_session_token_value_1234567890"
+
+
+def _pdf_bytes(pages: list[list[str]]) -> bytes:
+    """Helvetica の ASCII 行だけを持つ最小 PDF を作る（空リストのページはスキャン画像のみのページ相当）。"""
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Kids [{' '.join(f'{4 + 2 * i} 0 R' for i in range(len(pages)))}] /Count {len(pages)} >>".encode(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    for index, lines in enumerate(pages):
+        objects.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
+            f"/Contents {5 + 2 * index} 0 R >>".encode()
+        )
+        ops = ["BT", "/F1 9 Tf", "11 TL", "40 770 Td", *(f"({line}) Tj T*" for line in lines), "ET"] if lines else []
+        stream = "\n".join(ops).encode()
+        objects.append(b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream")
+    out = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode()
+    out += b"".join(f"{offset:010d} 00000 n \n".encode() for offset in offsets)
+    out += f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    return bytes(out)
+
+
+def _tiny_png() -> bytes:
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", header) + _chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00")) + _chunk(b"IEND", b"")
+
+
+def _upload(client: TestClient, filename: str, payload: bytes, mime: str, **files: tuple[str, bytes, str]):
+    return client.post(
+        "/api/workbench/cases/upload",
+        data={"domain_id": "proposal_review"},
+        files={"file": (filename, payload, mime), **files},
+    )
+
+
+class TestPhase35EnterpriseHardening:
+    """全角正規化・規程集約・カバレッジ・非破壊再検査・完全削除・Word 変更履歴・構成情報の結合テスト。"""
+
+    def test_fullwidth_expressions_are_detected_and_patched_at_exact_original_offsets(self) -> None:
+        client = TestClient(app)
+        document = "# 沖縄ツアー\n業界Ｎｏ．１の満足度９８％ツアーが今なら５０％ＯＦＦ！\n集合は那覇空港です。"
+        resp = client.post(
+            "/api/workbench/cases",
+            json={
+                "domain_id": "travel",
+                "title": "全角表記テスト",
+                "document": document,
+                "custom_regulations": "割引は３０％まで",
+                "auto_review": True,
+            },
+        )
+        assert resp.status_code == 201
+        case = resp.json()["case"]
+        lines = case["original_document"].splitlines()
+        line_findings = [f for f in case["findings"] if f["line_number"] is not None]
+        assert {"業界Ｎｏ．１", "満足度９８％", "５０％ＯＦＦ"} <= {f["original_excerpt"] for f in line_findings}
+        for finding in line_findings:
+            assert lines[finding["line_number"] - 1][finding["match_start"] : finding["match_end"]] == finding["original_excerpt"]
+
+        discount = next(f for f in case["findings"] if f["rule_id"] == "BYOD-DISCOUNT")
+        assert discount["title"] == "割引率 50% が社内上限（30%）を超過"
+        accepted = client.patch(
+            f"/api/workbench/cases/{case['case_id']}/findings/{discount['finding_id']}",
+            json={"decision": "accepted", "expected_revision": case["revision"]},
+        ).json()["case"]
+        applied = client.post(
+            f"/api/workbench/cases/{case['case_id']}/apply",
+            json={"expected_revision": accepted["revision"]},
+        ).json()["case"]
+        assert applied["revised_document"].splitlines() == [
+            "# 沖縄ツアー",
+            "業界Ｎｏ．１の満足度９８％ツアーが今なら30%OFF！",
+            "集合は那覇空港です。",
+        ]
+        assert applied["apply_audit"]["changed_lines"] == 1
+
+        pack = get_domain_pack("proposal_review")
+        assert pack is not None
+        from src.workbench import evaluate_document_deterministic
+
+        findings, _ = evaluate_document_deterministic(pack, "Ａｚｕｒｅ ＡＩ Ｆｏｕｎｄｒｙ を導入します。")
+        prop1 = next(f for f in findings if f.rule_id == "PROP-001")
+        assert (prop1.match_start, prop1.match_end, prop1.original_excerpt) == (0, 16, "Ａｚｕｒｅ ＡＩ Ｆｏｕｎｄｒｙ")
+
+    def test_shift_jis_text_upload_is_decoded_with_line_coverage(self) -> None:
+        client = TestClient(app)
+        text = "顧客提案書\nAzure AI Foundry を導入します。"
+        resp = _upload(client, "提案書.txt", text.encode("cp932"), "text/plain")
+        assert resp.status_code == 201
+        case = resp.json()["case"]
+        assert case["original_document"] == text
+        assert "PROP-001" in {f["rule_id"] for f in case["findings"]}
+        coverage = case["coverage"]
+        assert (coverage["source_format"], coverage["unit_label"], coverage["total_units"]) == ("txt", "行", 2)
+        assert coverage["preserved_original_available"] is False
+        assert "テキスト入力" in coverage["preserved_original_reason"]
+
+    @pytest.mark.parametrize("clause_count", [120, 600])
+    def test_large_policy_pdf_yields_one_manual_checklist_summary(self, clause_count: int) -> None:
+        client = TestClient(app)
+        clauses = [f"Rule {n:03d} follow brand tone {n:03d};" for n in range(1, clause_count + 1)]
+        policy_pdf = _pdf_bytes([clauses[i : i + 60] for i in range(0, clause_count, 60)])
+        resp = _upload(
+            client,
+            "plan.txt",
+            "Microsoft Foundry の導入提案です。".encode(),
+            "text/plain",
+            regulation_file=("policy.pdf", policy_pdf, "application/pdf"),
+        )
+        assert resp.status_code == 201
+        case = resp.json()["case"]
+        manual = [f for f in case["findings"] if f["rule_id"] == "BYOD-MANUAL-CHECK"]
+        assert len(manual) == 1
+        assert manual[0]["severity"] == "low"
+        assert manual[0]["category"] == "顧客独自規程（手動確認チェックリスト）"
+        assert manual[0]["title"] == f"自動判定外の持ち込み規程 {clause_count} 条（手動確認チェックリストを確認）"
+        assert "Rule 001" in manual[0]["issue"] and len(manual[0]["issue"]) <= 480
+
+        # B5: 600 条すべてが欠損なくチェックリストに保持されること
+        checklist = case["unverified_custom_rules"]
+        assert len(checklist) == clause_count
+        assert checklist[0] == "Rule 001 follow brand tone 001"
+        assert checklist[-1] == f"Rule {clause_count:03d} follow brand tone {clause_count:03d}"
+        coverage = case["coverage"]
+        assert coverage["custom_rule_total"] == coverage["custom_rule_manual_count"] == clause_count
+        assert coverage["custom_rule_auto_evaluated"] == 0
+
+    def test_coverage_reports_extracted_and_image_only_units_per_format(self) -> None:
+        client = TestClient(app)
+
+        prs = Presentation()
+        blank = prs.slide_layouts[6]
+        prs.slides.add_slide(blank).shapes.add_textbox(Inches(1), Inches(1), Inches(6), Inches(1)).text_frame.text = "Azure AI Foundry 提案"
+        prs.slides.add_slide(blank).shapes.add_picture(io.BytesIO(_tiny_png()), Inches(1), Inches(1))
+        prs.slides.add_slide(blank).shapes.add_textbox(Inches(1), Inches(1), Inches(6), Inches(1)).text_frame.text = "第二の論点"
+        pptx_buf = io.BytesIO()
+        prs.save(pptx_buf)
+        pptx_case = _upload(client, "deck.pptx", pptx_buf.getvalue(), _PPTX_MIME).json()["case"]
+        cov = pptx_case["coverage"]
+        assert (cov["source_format"], cov["unit_label"]) == ("pptx", "スライド")
+        assert (cov["total_units"], cov["extracted_units"], cov["empty_or_image_only_units"]) == (3, 2, 1)
+        assert cov["preserved_original_available"] is True and ".pptx" in cov["preserved_original_reason"]
+        assert "画像" in cov["exclusions"][0]
+
+        doc = DocxDocument()
+        doc.add_paragraph("Azure AI Foundry 提案書")
+        doc.add_paragraph("")
+        table = doc.add_table(rows=1, cols=2)
+        table.rows[0].cells[0].text = "項目"
+        table.rows[0].cells[1].text = "内容"
+        doc.add_paragraph("末尾段落")
+        docx_buf = io.BytesIO()
+        doc.save(docx_buf)
+        cov = _upload(client, "plan.docx", docx_buf.getvalue(), _DOCX_MIME).json()["case"]["coverage"]
+        assert (cov["source_format"], cov["unit_label"]) == ("docx", "段落・表")
+        assert (cov["total_units"], cov["extracted_units"], cov["empty_or_image_only_units"]) == (4, 3, 1)
+        assert "Word 変更履歴出力" in cov["preserved_original_reason"]
+        assert "ヘッダー・フッター" in cov["exclusions"][0]
+
+        pdf_case = _upload(client, "scan.pdf", _pdf_bytes([["Azure AI Foundry proposal"], []]), "application/pdf")
+        cov = pdf_case.json()["case"]["coverage"]
+        assert (cov["source_format"], cov["unit_label"]) == ("pdf", "ページ")
+        assert (cov["total_units"], cov["extracted_units"], cov["empty_or_image_only_units"]) == (2, 1, 1)
+        assert cov["preserved_original_available"] is False and "PDF" in cov["preserved_original_reason"]
+        assert "OCR" in cov["exclusions"][0]
+
+    def test_revised_recheck_is_non_destructive_and_keeps_approval_chain_valid(self) -> None:
+        client = TestClient(app)
+        case = client.post(
+            "/api/workbench/cases",
+            json={
+                "domain_id": "proposal_review",
+                "title": "第2稿再検査",
+                "document": "# 顧客提案書\nAzure AI Foundry と Azure AI Foundry を比較します。\n推論費を必ず40%削減します。",
+                "auto_review": True,
+            },
+        ).json()["case"]
+        case_id = case["case_id"]
+        not_yet = client.post(
+            f"/api/workbench/cases/{case_id}/review",
+            json={"expected_revision": case["revision"], "target_source": "revised"},
+        )
+        assert not_yet.status_code == 400
+        assert "修正版がまだ生成されていません" in str(not_yet.json())
+
+        prop1_ids = sorted(f["finding_id"] for f in case["findings"] if f["rule_id"] == "PROP-001")
+        assert len(prop1_ids) == 2
+        accepted = client.post(
+            f"/api/workbench/cases/{case_id}/findings/bulk-decision",
+            json={"finding_ids": prop1_ids, "decision": "accepted", "expected_revision": case["revision"]},
+        ).json()["case"]
+        applied = client.post(f"/api/workbench/cases/{case_id}/apply", json={"expected_revision": accepted["revision"]}).json()["case"]
+        approved = client.post(
+            f"/api/workbench/cases/{case_id}/approve",
+            json={
+                "approver_name": "審査責任者",
+                "approval_comment": "PROP-003 は別途対応",
+                "acknowledge_open_high": True,
+                "expected_revision": applied["revision"],
+            },
+        ).json()["case"]
+        assert approved["status"] == "approved"
+
+        resp = client.post(
+            f"/api/workbench/cases/{case_id}/review",
+            json={"expected_revision": approved["revision"], "target_source": "revised"},
+        )
+        assert resp.status_code == 200
+        rechecked = resp.json()["case"]
+        summary = rechecked["recheck_summary"]
+        assert summary["target_source"] == "revised"
+        assert summary["previous_finding_count"] == len(approved["findings"])
+        assert (summary["resolved_count"], summary["new_count"]) == (2, 0)
+        assert summary["remaining_count"] == len(approved["findings"]) - 2
+        assert sorted(summary["resolved_finding_ids"]) == prop1_ids
+        assert rechecked["revised_recheck_findings"]
+        assert all(f["finding_id"].startswith("RCK-") for f in rechecked["revised_recheck_findings"])
+        assert "PROP-001" not in {f["rule_id"] for f in rechecked["revised_recheck_findings"]}
+
+        # 原文・修正版・差分・採否・承認履歴は一切変わらず、有効な承認ハッシュチェーンも維持される
+        for key in ("status", "findings", "original_document", "revised_document", "last_diff", "apply_audit", "approval_history", "evidence_sources"):
+            assert rechecked[key] == approved[key], key
+        assert rechecked["revision"] == approved["revision"] + 1
+        assert rechecked["approval_chain_valid"] is True
+        assert client.get(f"/api/workbench/cases/{case_id}/verify").json()["valid"] is True
+
+        # 採否が変わると古い再検査結果は破棄される
+        changed = client.patch(
+            f"/api/workbench/cases/{case_id}/findings/{prop1_ids[0]}",
+            json={"decision": "rejected", "expected_revision": rechecked["revision"]},
+        ).json()["case"]
+        assert changed["recheck_summary"] is None and changed["revised_recheck_findings"] == []
+
+    def test_revised_recheck_credits_resolution_to_the_finding_actually_fixed(self) -> None:
+        client = TestClient(app)
+        case = client.post(
+            "/api/workbench/cases",
+            json={
+                "domain_id": "real_estate",
+                "title": "同一ルール複数箇所",
+                "document": "物件概要\n日当たり完璧の住まい\n設備\n眺望完璧のバルコニー",
+                "custom_regulations": "「申込期限」を明記すること\n「問い合わせ先」を明記すること",
+                "auto_review": True,
+            },
+        ).json()["case"]
+        line2, line4 = sorted((f for f in case["findings"] if f["rule_id"] == "RE-001"), key=lambda f: f["line_number"])
+        terms = {f["title"]: f for f in case["findings"] if f["rule_id"] == "BYOD-REQUIRED-TERM"}
+        deadline = next(f for title, f in terms.items() if "申込期限" in title)
+        contact = next(f for title, f in terms.items() if "問い合わせ先" in title)
+
+        for finding, replacement in ((line2, "良好"), (deadline, "申込期限: 2026年12月20日")):
+            case = client.patch(
+                f"/api/workbench/cases/{case['case_id']}/findings/{finding['finding_id']}",
+                json={"decision": "accepted", "custom_replacement": replacement, "expected_revision": case["revision"]},
+            ).json()["case"]
+        case = client.post(f"/api/workbench/cases/{case['case_id']}/apply", json={"expected_revision": case["revision"]}).json()["case"]
+        summary = client.post(
+            f"/api/workbench/cases/{case['case_id']}/review",
+            json={"expected_revision": case["revision"], "target_source": "revised"},
+        ).json()["case"]["recheck_summary"]
+
+        assert set(summary["resolved_finding_ids"]) == {line2["finding_id"], deadline["finding_id"]}
+        assert {line4["finding_id"], contact["finding_id"]} <= set(summary["remaining_finding_ids"])
+        assert summary["new_count"] == 0
+
+    def test_delete_case_removes_case_and_original_binary_with_owner_isolation(self, tmp_path) -> None:
+        client_a = TestClient(app)
+        client_b = TestClient(app)
+        client_b.cookies.set("tm_session_id", _OTHER_SESSION)
+        doc = DocxDocument()
+        doc.add_paragraph("Azure AI Foundry の導入提案です。")
+        buf = io.BytesIO()
+        doc.save(buf)
+        created = _upload(client_a, "plan.docx", buf.getvalue(), _DOCX_MIME).json()["case"]
+        case_id = created["case_id"]
+        assert created["has_preserved_source_binary"] is True
+
+        assert client_b.delete(f"/api/workbench/cases/{case_id}").status_code == 404
+        assert client_a.get(f"/api/workbench/cases/{case_id}").status_code == 200
+
+        resp = client_a.delete(f"/api/workbench/cases/{case_id}")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert (body["deleted"], body["case_id"], body["binary_deleted"]) == (True, case_id, True)
+        assert body["deleted_at"]
+        assert client_a.get(f"/api/workbench/cases/{case_id}").status_code == 404
+        assert client_a.get(f"/api/workbench/cases/{case_id}/export?format=original").status_code == 404
+        assert client_a.delete(f"/api/workbench/cases/{case_id}").status_code == 404
+        with sqlite3.connect(tmp_path / "workbench_test.db") as conn:
+            assert conn.execute("SELECT COUNT(*) FROM workbench_binaries WHERE case_id = ?", (case_id,)).fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM workbench_cases WHERE case_id = ?", (case_id,)).fetchone()[0] == 0
+
+    def test_docx_redline_export_for_text_and_preserved_docx_cases(self) -> None:
+        client = TestClient(app)
+        text_case = client.post(
+            "/api/workbench/cases",
+            json={"domain_id": "proposal_review", "title": "テキスト案件", "document": "Azure AI Foundry を導入します。", "auto_review": True},
+        ).json()["case"]
+        prop1 = next(f for f in text_case["findings"] if f["rule_id"] == "PROP-001")
+        text_case = client.patch(
+            f"/api/workbench/cases/{text_case['case_id']}/findings/{prop1['finding_id']}",
+            json={"decision": "accepted", "reviewer_comment": "正式名称へ統一", "expected_revision": text_case["revision"]},
+        ).json()["case"]
+        resp = client.get(
+            f"/api/workbench/cases/{text_case['case_id']}/export?format=docx_redline&expected_revision={text_case['revision']}"
+        )
+        assert resp.status_code == 200
+        assert resp.headers["X-Workbench-Redline-Mode"] == "generated_docx"
+        assert resp.headers["X-Workbench-Patched-Count"] == "1"
+        assert resp.headers["X-Workbench-Case-Revision"] == str(text_case["revision"])
+        with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+            document_xml = zf.read("word/document.xml").decode("utf-8")
+            comments_xml = zf.read("word/comments.xml").decode("utf-8")
+        assert "<w:del " in document_xml and "<w:delText" in document_xml and "<w:ins " in document_xml
+        assert "Microsoft Foundry" in document_xml
+        assert prop1["evidence_citation"] in comments_xml and "正式名称へ統一" in comments_xml
+        DocxDocument(io.BytesIO(resp.content))
+
+        doc = DocxDocument()
+        doc.add_heading("提案書", level=1)
+        doc.add_paragraph("Azure AI Foundry の導入提案です。")
+        buf = io.BytesIO()
+        doc.save(buf)
+        office_case = _upload(client, "plan.docx", buf.getvalue(), _DOCX_MIME).json()["case"]
+        office_prop1 = next(f for f in office_case["findings"] if f["rule_id"] == "PROP-001")
+        office_case = client.patch(
+            f"/api/workbench/cases/{office_case['case_id']}/findings/{office_prop1['finding_id']}",
+            json={"decision": "accepted", "expected_revision": office_case["revision"]},
+        ).json()["case"]
+        office_case = client.post(
+            f"/api/workbench/cases/{office_case['case_id']}/apply", json={"expected_revision": office_case["revision"]}
+        ).json()["case"]
+        office_case = client.post(
+            f"/api/workbench/cases/{office_case['case_id']}/approve",
+            json={
+                "approver_name": "法務 佐藤",
+                "approval_comment": "確認済み",
+                "acknowledge_open_high": True,
+                "expected_revision": office_case["revision"],
+            },
+        ).json()["case"]
+        resp = client.get(f"/api/workbench/cases/{office_case['case_id']}/export?format=docx_redline")
+        assert resp.status_code == 200
+        assert resp.headers["X-Workbench-Redline-Mode"] == "preserved_docx"
+        assert 'filename="redline-plan.docx"' in resp.headers["Content-Disposition"]
+        with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+            document_xml = zf.read("word/document.xml").decode("utf-8")
+        assert 'w:author="法務 佐藤"' in document_xml
+        assert DocxDocument(io.BytesIO(resp.content)).paragraphs[0].style.name == "Heading 1"
+
+    def test_architecture_summary_exposes_only_non_secret_runtime_facts(self, monkeypatch) -> None:
+        import src.config as config_module
+
+        tenant_like_id = "11111111-2222-3333-4444-555555555555"
+        secrets = {
+            "AZURE_AI_PROJECT_ENDPOINT": "https://contoso-secret.services.ai.azure.com/api/projects/p-0f3c2a91",
+            "SEARCH_ENDPOINT": "https://search-secret.search.windows.net",
+            "FABRIC_DATA_AGENT_URL_V2": f"https://api.fabric.microsoft.com/v1/workspaces/{tenant_like_id}/aiskills/agent",
+            "SPEECH_SERVICE_ENDPOINT": "https://speech-secret.cognitiveservices.azure.com/",
+            "LOGIC_APP_CALLBACK_URL": "https://prod-00.japaneast.logic.azure.com/workflows/abc?sig=SuperSecretSig123",
+        }
+        monkeypatch.setattr(config_module, "_get_azd_env_values", lambda: {})
+        for name in ("ENVIRONMENT", "FABRIC_DATA_AGENT_URL", "FABRIC_SQL_ENDPOINT", "MANAGER_APPROVAL_TRIGGER_URL"):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in secrets.items():
+            monkeypatch.setenv(name, value)
+
+        resp = TestClient(app).get("/api/architecture/summary")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert set(body) == {
+            "environment",
+            "storage_backend",
+            "max_cosmos_binary_bytes",
+            "foundry_configured",
+            "search_configured",
+            "fabric_configured",
+            "speech_configured",
+            "logic_apps_configured",
+            "require_authenticated_owner",
+            "default_model",
+            "review_models",
+            "domain_count",
+            "web_iq_dpa_boundary",
+        }
+        assert (body["environment"], body["storage_backend"]) == ("development", "sqlite")
+        assert all(
+            body[key] is True
+            for key in ("foundry_configured", "search_configured", "fabric_configured", "speech_configured", "logic_apps_configured")
+        )
+        assert body["require_authenticated_owner"] is False
+        assert body["domain_count"] == len(list_domain_packs())
+        assert body["web_iq_dpa_boundary"] == "outside_dpa_no_draft_sent"
+
+        raw = resp.text
+        assert "http" not in raw.lower()
+        assert all(value not in raw for value in secrets.values())
+        assert "SuperSecretSig123" not in raw and "contoso-secret" not in raw
+        assert re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", raw, re.IGNORECASE) is None
+
+    def test_p35_rubber_duck_regressions_decimal_discount_recheck_gate_and_tracked_changes(self, monkeypatch) -> None:
+        """Phase 3.5 rubber-duck B1/B2/B3/B4/N3/N4 回帰テスト。"""
+        from docx.oxml import OxmlElement, parse_xml
+        from docx.oxml.ns import nsdecls
+
+        from src import workbench_binary_store, workbench_office_patch, workbench_store
+
+        client = TestClient(app)
+
+        # B2: 小数割引 29.99%OFF は上限30%以下なので誤検知せず、50.25%OFF は全体検出する
+        disc_case = client.post(
+            "/api/workbench/cases",
+            json={
+                "domain_id": "retail_cpg",
+                "title": "小数割引テスト",
+                "document": "限定 ２９．９９％ＯＦＦ 商品と ５０．２５％ＯＦＦ 商品（税込・対象店舗限定）。",
+                "custom_regulations": "割引は３０％まで",
+                "auto_review": True,
+            },
+        ).json()["case"]
+        disc_findings = [f for f in disc_case["findings"] if f["rule_id"] == "BYOD-DISCOUNT"]
+        assert len(disc_findings) == 1
+        assert disc_findings[0]["original_excerpt"] == "５０．２５％ＯＦＦ"
+
+        # N3/N4: 半角カナ完全ﾊﾞﾘｱﾌﾘｰと 業界Ｎｏ．１０ / 業界Ｎｏ．⑩ は誤検知しない
+        re_case = client.post(
+            "/api/workbench/cases",
+            json={
+                "domain_id": "real_estate",
+                "title": "誤検知防止",
+                "document": "完全ﾊﾞﾘｱﾌﾘｰ設計のマンション。業界Ｎｏ．１０の物件・業界Ｎｏ．⑩。",
+                "auto_review": True,
+            },
+        ).json()["case"]
+        assert not [f for f in re_case["findings"] if f["rule_id"] == "RE-001"]
+
+        # B3: 2稿目再チェックで見つかった新規 High 指摘は承認ゲートで明示確認＆理由コメント必須になる
+        c = client.post(
+            "/api/workbench/cases",
+            json={
+                "domain_id": "proposal_review",
+                "title": "2稿目新規High承認ゲート",
+                "document": (
+                    "Azure AI Foundry を導入します。\n"
+                    "※2026-12 公開小売価格・Japan East 配備・最終判断は顧客承認者が実施します。"
+                ),
+                "auto_review": True,
+            },
+        ).json()["case"]
+        prop1 = next(f for f in c["findings"] if f["rule_id"] == "PROP-001")
+        c = client.patch(
+            f"/api/workbench/cases/{c['case_id']}/findings/{prop1['finding_id']}",
+            json={"decision": "accepted", "custom_replacement": "システム全体が完全閉域", "expected_revision": c["revision"]},
+        ).json()["case"]
+        c = client.post(f"/api/workbench/cases/{c['case_id']}/apply", json={"expected_revision": c["revision"]}).json()["case"]
+        c = client.post(
+            f"/api/workbench/cases/{c['case_id']}/review",
+            json={"expected_revision": c["revision"], "target_source": "revised"},
+        ).json()["case"]
+        assert c["recheck_summary"]["new_count"] >= 1
+        # 未確認のまま承認を試みると 400 拒否
+        bad_appr = client.post(
+            f"/api/workbench/cases/{c['case_id']}/approve",
+            json={"approver_name": "審査者", "approval_comment": "", "acknowledge_open_high": False, "expected_revision": c["revision"]},
+        )
+        assert bad_appr.status_code == 400
+        # 明示確認＋理由コメントがあれば承認可
+        ok_appr = client.post(
+            f"/api/workbench/cases/{c['case_id']}/approve",
+            json={"approver_name": "審査者", "approval_comment": "2稿目の閉域表現を確認済み", "acknowledge_open_high": True, "expected_revision": c["revision"]},
+        )
+        assert ok_appr.status_code == 200
+
+        # B1: 既存変更履歴 (<w:ins>) を含む段落は黙って上書き・赤入れせず unmapped として安全拒否
+        doc = DocxDocument()
+        p = doc.add_paragraph("Azure AI ")
+        ins_el = parse_xml(f'<w:ins {nsdecls("w")} w:id="1" w:author="prior"><w:r><w:t>v2 </w:t></w:r></w:ins>')
+        p._p.append(ins_el)
+        r_tail = OxmlElement("w:r")
+        t_tail = OxmlElement("w:t")
+        t_tail.text = "Foundry"
+        r_tail.append(t_tail)
+        p._p.append(r_tail)
+        raw_buf = io.BytesIO()
+        doc.save(raw_buf)
+        raw_bytes = raw_buf.getvalue()
+        extracted = workbench_office_patch.extract_docx_text_for_test if hasattr(workbench_office_patch, "extract_docx_text_for_test") else "Azure AI Foundry"
+        from src.workbench import ReviewFinding
+
+        finding = ReviewFinding(
+            finding_id="REV-001",
+            rule_id="PROP-001",
+            category="c",
+            severity="high",
+            title="t",
+            location="L1",
+            line_number=1,
+            match_start=0,
+            match_end=len("Azure AI Foundry"),
+            original_excerpt="Azure AI Foundry",
+            issue="i",
+            evidence_source="pack_rule",
+            evidence_citation="c",
+            evidence_state="deterministic",
+            suggested_replacement="Microsoft Foundry",
+            suggested_guidance="g",
+            decision="accepted",
+        )
+        red = workbench_office_patch.patch_docx_redline(raw_bytes, extracted, [finding])
+        assert red.patched_finding_ids == []
+        assert red.unmapped_finding_ids == ["REV-001"]
+
+        # B4: Cosmos DELETE は同一パーティション Transactional Batch で案件＋原本を原子削除する
+        batch_calls: list[list[tuple[str, tuple[str, ...]]]] = []
+
+        class _BatchCosmosContainer:
+            def __init__(self):
+                self.items = {
+                    "wb-case1": {"id": "wb-case1", "user_id": "owner-1", "doc_type": "workbench_case"},
+                    "wb-bin-case1": {"id": "wb-bin-case1", "user_id": "owner-1", "doc_type": "workbench_source_binary"},
+                }
+
+            def read_item(self, item, partition_key):
+                if item not in self.items or self.items[item]["user_id"] != partition_key:
+                    err = Exception("(404) not found")
+                    err.status_code = 404  # type: ignore[attr-defined]
+                    raise err
+                return self.items[item]
+
+            def execute_item_batch(self, batch_operations, partition_key):
+                batch_calls.append(list(batch_operations))
+                for op, (item_id,) in batch_operations:
+                    assert op == "delete"
+                    self.items.pop(item_id, None)
+
+        fake_cosmos = _BatchCosmosContainer()
+        monkeypatch.setenv("COSMOS_DB_ENDPOINT", "https://fake.documents.azure.com:443/")
+        monkeypatch.setenv("WORKBENCH_DISABLE_COSMOS", "0")
+        monkeypatch.setattr(workbench_store, "_get_cosmos_container", lambda: fake_cosmos)
+        c_del, b_del = workbench_binary_store.delete_case_and_binary_sync("case1", "owner-1")
+        assert (c_del, b_del) == (True, True)
+        assert len(batch_calls) == 1
+        assert batch_calls[0] == [("delete", ("wb-bin-case1",)), ("delete", ("wb-case1",))]
+        assert fake_cosmos.items == {}
