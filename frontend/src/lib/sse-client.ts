@@ -233,6 +233,20 @@ export async function connectSSE(
     }
     Object.assign(headers, delegatedAuth.headers)
     headers['X-User-Timezone'] = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+  } else {
+    // Work IQ が OFF でもサインイン済みユーザーならサイレントに委任トークンを付与し、
+    // Agent1 の Fabric Data Agent OBO が Work IQ トグルに引きずられて降格するのを防ぐ
+    try {
+      const silentAuth = await getDelegatedApiAuth({
+        interactive: false,
+        workIqRuntime: 'foundry_tool',
+      })
+      if (silentAuth.status === 'ok' && silentAuth.headers.Authorization) {
+        headers.Authorization = silentAuth.headers.Authorization
+      }
+    } catch {
+      // 匿名利用や未設定時はブロックせず続行
+    }
   }
 
   let response: Response
@@ -293,6 +307,15 @@ export async function sendApproval(
       return 'blocked'
     }
     Object.assign(headers, delegatedAuth.headers)
+  } else {
+    try {
+      const silentAuth = await getDelegatedApiAuth({ interactive: false, workIqRuntime: 'foundry_tool' })
+      if (silentAuth.status === 'ok' && silentAuth.headers.Authorization) {
+        headers.Authorization = silentAuth.headers.Authorization
+      }
+    } catch {
+      // 匿名利用や未設定時はブロックせず続行
+    }
   }
 
   const requestBody: Record<string, unknown> = { conversation_id: threadId, response }

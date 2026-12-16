@@ -72,6 +72,34 @@ resource conversationsContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDataba
   }
 }
 
+// 審査ワークベンチ専用コンテナ（TTL なし・updated_at / doc_type 索引付き）
+resource workbenchCasesContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2024-05-15' = {
+  parent: database
+  name: 'workbench_cases'
+  properties: {
+    resource: {
+      id: 'workbench_cases'
+      partitionKey: {
+        paths: ['/user_id']
+        kind: 'Hash'
+      }
+      indexingPolicy: {
+        indexingMode: 'consistent'
+        includedPaths: [
+          { path: '/doc_type/?' }
+          { path: '/updated_at/?' }
+          { path: '/status/?' }
+          { path: '/domain_id/?' }
+        ]
+        excludedPaths: [
+          { path: '/*' }
+        ]
+      }
+      defaultTtl: -1
+    }
+  }
+}
+
 // Private Endpoint
 resource privateEndpoint 'Microsoft.Network/privateEndpoints@2024-05-01' = if (!empty(privateEndpointsSubnetId)) {
   name: 'pep-${name}'

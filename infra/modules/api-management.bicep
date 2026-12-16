@@ -6,6 +6,8 @@
 param name string
 param location string
 param tags object = {}
+@allowed(['BasicV2', 'StandardV2', 'Developer'])
+param skuName string = 'BasicV2'
 param publisherEmail string = 'team-d@hackathon.local'
 param publisherName string = 'Team D Hackathon'
 param appInsightsId string
@@ -17,7 +19,7 @@ resource apim 'Microsoft.ApiManagement/service@2024-06-01-preview' = {
   location: location
   tags: tags
   sku: {
-    name: 'StandardV2'
+    name: skuName
     capacity: 1
   }
   identity: {

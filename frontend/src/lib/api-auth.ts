@@ -70,7 +70,7 @@ export interface DelegatedApiAuthResult {
 }
 
 export async function getDelegatedApiAuth(
-  options?: { interactive?: boolean; workIqRuntime?: 'graph_prefetch' | 'foundry_tool' },
+  options?: { interactive?: boolean; workIqRuntime?: 'graph_prefetch' | 'foundry_tool'; foundryOnly?: boolean },
 ): Promise<DelegatedApiAuthResult> {
   try {
     await bootstrapDelegatedApiAuth()
@@ -83,7 +83,7 @@ export async function getDelegatedApiAuth(
   }
 
   const runtime = options?.workIqRuntime === 'graph_prefetch' ? 'graph_prefetch' : 'foundry_tool'
-  if (runtime === 'graph_prefetch') {
+  if (runtime === 'graph_prefetch' && !options?.foundryOnly) {
     const result = await getWorkIqGraphAuth(config, options?.interactive === true)
     return {
       headers: result.token ? { Authorization: `Bearer ${result.token}` } : {},
@@ -99,6 +99,9 @@ export async function getDelegatedApiAuth(
     }
   }
   const headers: Record<string, string> = foundryResult.token ? { Authorization: `Bearer ${foundryResult.token}` } : {}
+  if (options?.foundryOnly) {
+    return { headers, status: 'ok' }
+  }
   try {
     const mcpResult = await getWorkIqMcpAuth(config, false)
     if (mcpResult.status === 'ok' && mcpResult.token) {

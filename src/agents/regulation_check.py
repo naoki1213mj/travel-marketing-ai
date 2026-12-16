@@ -3,7 +3,9 @@
 import asyncio
 import json
 import logging
+import re
 import urllib.request
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any
 
@@ -34,6 +36,7 @@ def _emit_regulation_evidence_event(
     provider: str,
     evidence: list[dict[str, object]],
     charts: list[dict[str, object]] | None = None,
+    fallback: str | None = None,
 ) -> None:
     """規制チェックで利用した根拠を追加の tool_event として送る。"""
     emit_tool_event(
@@ -45,6 +48,7 @@ def _emit_regulation_evidence_event(
             provider=provider,
             evidence=evidence,
             charts=charts,
+            fallback=fallback,
         )
     )
 
@@ -69,11 +73,13 @@ def _fallback_regulation_evidence(query: str) -> list[dict[str, object]]:
 
 
 def _reference_evidence(references: list[dict[str, Any]], *, source: str) -> list[dict[str, object]]:
+    top_k = _iq_top_k_var.get()
+    score_threshold = _iq_score_threshold_var.get()
     evidence: list[dict[str, object]] = []
-    for index, ref in enumerate(references[:_iq_top_k]):
+    for index, ref in enumerate(references[:top_k]):
         title = str(ref.get("title", "") or "規制ナレッジ").strip()
         score = float(ref.get("score") or ref.get("rerankerScore") or 0)
-        if score < _iq_score_threshold:
+        if score < score_threshold:
             continue
         item: dict[str, object] = {
             "id": f"{source}-reference-{index + 1}",
@@ -91,8 +97,9 @@ def _reference_evidence(references: list[dict[str, Any]], *, source: str) -> lis
 
 
 def _result_evidence(results: list[dict[str, Any]], *, source: str, query: str) -> list[dict[str, object]]:
+    top_k = _iq_top_k_var.get()
     evidence: list[dict[str, object]] = []
-    for index, result in enumerate(results[:_iq_top_k]):
+    for index, result in enumerate(results[:top_k]):
         content = result.get("content") or result.get("chunk") or ""
         title = result.get("title") or result.get("source") or "規制ナレッジ"
         evidence.append(
@@ -130,10 +137,10 @@ _search_endpoint: str | None = None
 _search_api_key: str | None = None
 _search_initialized: bool = False
 
-# Foundry IQ 検索パラメータ（UI から設定可能）
-_iq_top_k: int = 5
-_iq_score_threshold: float = 0.0
-_iq_reasoning_effort: str = "low"
+# Foundry IQ 検索パラメータ（リクエスト / タスク単位の ContextVar で分離し並行実行時の汚染を防止）
+_iq_top_k_var: ContextVar[int] = ContextVar("regulation_iq_top_k", default=5)
+_iq_score_threshold_var: ContextVar[float] = ContextVar("regulation_iq_score_threshold", default=0.0)
+_iq_reasoning_effort_var: ContextVar[str] = ContextVar("regulation_iq_reasoning_effort", default="low")
 
 
 def set_iq_search_params(
@@ -141,11 +148,10 @@ def set_iq_search_params(
     score_threshold: float = 0.0,
     reasoning_effort: str = "low",
 ) -> None:
-    """Foundry IQ 検索パラメータを設定する（エージェント作成時に呼ばれる）。"""
-    global _iq_top_k, _iq_score_threshold, _iq_reasoning_effort
-    _iq_top_k = top_k
-    _iq_score_threshold = score_threshold
-    _iq_reasoning_effort = reasoning_effort
+    """Foundry IQ 検索パラメータを現在の実行コンテキストに設定する。"""
+    _iq_top_k_var.set(top_k)
+    _iq_score_threshold_var.set(score_threshold)
+    _iq_reasoning_effort_var.set(reasoning_effort)
 
 
 def _get_search_credentials() -> tuple[str, str]:
@@ -248,13 +254,43 @@ def _get_fallback_regulations(query: str) -> str:
     )
 
 
-@tool
-async def search_knowledge_base(query: str) -> str:
-    """Foundry IQ ナレッジベースから規制・法令情報を検索する（Agentic Retrieval API）。
+def _is_allowed_knowledge_base(kb_name: str) -> bool:
+    """サーバー側の許可リスト（既定 KB + 登録済み Domain Pack の KB 名）に含まれるか検証する。"""
+    if kb_name == _KB_NAME:
+        return True
+    try:
+        from src.domain_packs import list_domain_packs
 
-    Args:
-        query: 検索クエリ（例: 「景品表示法 有利誤認」「旅行業法 広告規制」）
-    """
+        allowed = {_KB_NAME} | {p.knowledge_base_name for p in list_domain_packs()}
+        return kb_name in allowed
+    except Exception:
+        return False
+
+
+async def _guard_kb_payload(payload: str, query: str) -> str:
+    """外部 KB 応答にプロンプト注入パターンが含まれる場合はモデルへ渡さず拒否する。"""
+    from src.middleware import check_tool_response
+
+    shield = await check_tool_response(payload)
+    if not shield.is_safe:
+        logger.warning("Foundry IQ ツール応答に危険パターンを検知したため遮断しました: %s", shield.details)
+        return json.dumps(
+            {
+                "source": "blocked_by_guard",
+                "query": query,
+                "results": [],
+                "message": "外部ナレッジベース応答に指示上書きの疑いがあるため参照を遮断しました。",
+            },
+            ensure_ascii=False,
+        )
+    return payload
+
+
+async def search_knowledge_base_for_kb(query: str, *, knowledge_base_name: str | None = None) -> str:
+    """サーバー内部専用: 許可リスト検証付きで指定 Foundry IQ ナレッジベースを検索する。"""
+    kb_name = (knowledge_base_name or _KB_NAME).strip() or _KB_NAME
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", kb_name) or not _is_allowed_knowledge_base(kb_name):
+        raise ValueError(f"許可されていないナレッジベース名です: {kb_name}")
     async with trace_tool_invocation(
         "foundry_iq_search",
         agent_name="regulation-check-agent",
@@ -266,20 +302,21 @@ async def search_knowledge_base(query: str) -> str:
             logger.info("Search endpoint 未設定、フォールバック使用")
             _emit_regulation_evidence_event(
                 "foundry_iq_search",
-                source="foundry",
-                provider="foundry",
+                source="local-check",
+                provider="local",
                 evidence=_fallback_regulation_evidence(query),
                 charts=_local_check_chart(
                     [{"category": "NG expressions", "count": len(NG_EXPRESSIONS)}, {"category": "Travel law checks", "count": len(TRAVEL_LAW_CHECKLIST)}],
                     title="ローカル規制チェック項目",
                     source="local-check",
                 ),
+                fallback="local-regulation-rules",
             )
             return _get_fallback_regulations(query)
 
         try:
             # Agentic Retrieval API で Knowledge Base にクエリを送信
-            url = f"{search_endpoint}/knowledgebases/{_KB_NAME}/retrieve?api-version={_KB_API_VERSION}"
+            url = f"{search_endpoint}/knowledgebases/{kb_name}/retrieve?api-version={_KB_API_VERSION}"
             request_body = {
                 "messages": [
                     {
@@ -287,7 +324,7 @@ async def search_knowledge_base(query: str) -> str:
                         "content": [{"type": "text", "text": query}],
                     }
                 ],
-                "retrievalReasoningEffort": {"kind": _iq_reasoning_effort},
+                "retrievalReasoningEffort": {"kind": _iq_reasoning_effort_var.get()},
                 "includeActivity": True,
             }
 
@@ -329,21 +366,24 @@ async def search_knowledge_base(query: str) -> str:
                             results.append({"content": text[:2000], "source": "Foundry IQ Agentic Retrieval"})
 
             # 参照情報を追加（IQ パラメータでフィルタリング）
+            top_k = _iq_top_k_var.get()
+            score_threshold = _iq_score_threshold_var.get()
             references = data.get("references", [])
             ref_summaries = []
-            for ref in references[:_iq_top_k]:
+            for ref in references[:top_k]:
                 title = ref.get("title", "")
                 score = ref.get("rerankerScore", 0)
-                if title and score >= _iq_score_threshold:
+                if title and score >= score_threshold:
                     ref_summaries.append({"title": title, "score": score, "url": ref.get("url", "") or ref.get("sourceUrl", "")})
 
             if not results:
                 logger.info("Foundry IQ KB 検索結果なし、フォールバック使用")
                 _emit_regulation_evidence_event(
                     "foundry_iq_search",
-                    source="foundry",
-                    provider="foundry",
+                    source="local-check",
+                    provider="local",
                     evidence=_fallback_regulation_evidence(query),
+                    fallback="local-regulation-rules",
                 )
                 return _get_fallback_regulations(query)
 
@@ -361,38 +401,51 @@ async def search_knowledge_base(query: str) -> str:
                 if ref_summaries
                 else None,
             )
-            return json.dumps(
+            payload = json.dumps(
                 {
                     "source": "Foundry IQ Agentic Retrieval",
-                    "knowledge_base": _KB_NAME,
+                    "knowledge_base": kb_name,
                     "query": query,
                     "results": results,
                     "references": ref_summaries,
                 },
                 ensure_ascii=False,
             )
+            return await _guard_kb_payload(payload, query)
         except urllib.error.HTTPError as e:
             error_body = e.read().decode("utf-8", errors="replace")[:500]
             logger.warning("Foundry IQ KB 検索失敗 (HTTP %d): %s", e.code, error_body)
-            # KB が未作成 (404) の場合は直接 Index 検索にフォールバック
-            if e.code == 404:
-                return await _fallback_index_search(query, search_endpoint, api_key)
+            # KB が未作成 (404) の場合は直接 Index 検索にフォールバック（既定 KB のみ）
+            if e.code == 404 and kb_name == _KB_NAME:
+                return await _guard_kb_payload(await _fallback_index_search(query, search_endpoint, api_key), query)
             _emit_regulation_evidence_event(
                 "foundry_iq_search",
-                source="foundry",
-                provider="foundry",
+                source="local-check",
+                provider="local",
                 evidence=_fallback_regulation_evidence(query),
+                fallback="local-regulation-rules",
             )
             return _get_fallback_regulations(query)
         except Exception as e:
             logger.warning("Foundry IQ KB 検索失敗: %s", e)
             _emit_regulation_evidence_event(
                 "foundry_iq_search",
-                source="foundry",
-                provider="foundry",
+                source="local-check",
+                provider="local",
                 evidence=_fallback_regulation_evidence(query),
+                fallback="local-regulation-rules",
             )
             return _get_fallback_regulations(query)
+
+
+@tool
+async def search_knowledge_base(query: str) -> str:
+    """Foundry IQ ナレッジベースから規制・法令情報を検索する（Agentic Retrieval API）。
+
+    Args:
+        query: 検索クエリ（例: 「景品表示法 有利誤認」「旅行業法 広告規制」）
+    """
+    return await search_knowledge_base_for_kb(query, knowledge_base_name=_KB_NAME)
 
 
 async def _fallback_index_search(query: str, search_endpoint: str, api_key: str) -> str:
@@ -402,7 +455,7 @@ async def _fallback_index_search(query: str, search_endpoint: str, api_key: str)
     """
     try:
         url = f"{search_endpoint}/indexes/regulations-index/docs/search?api-version=2024-07-01"
-        body = json.dumps({"search": query, "top": _iq_top_k, "queryType": "simple"}).encode()
+        body = json.dumps({"search": query, "top": _iq_top_k_var.get(), "queryType": "simple"}).encode()
         headers: dict[str, str] = {"Content-Type": "application/json"}
         try:
             credential = DefaultAzureCredential()

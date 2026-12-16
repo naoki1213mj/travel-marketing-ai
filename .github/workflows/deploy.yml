@@ -82,6 +82,41 @@ jobs:
             --query 'properties.template.containers[0].image' -o tsv)
           echo "image=${PREV_IMAGE}" >> "$GITHUB_OUTPUT"
 
+      - name: Ensure Cosmos DB workbench_cases container
+        # image-only deploy の前に workbench_cases 専用コンテナ（TTL なし・updated_at 索引付き）を冪等に作成する
+        run: |
+          COSMOS_EP=$(az containerapp show \
+            --name ${{ vars.CONTAINER_APP_NAME }} \
+            --resource-group ${{ vars.RESOURCE_GROUP }} \
+            --query "properties.template.containers[0].env[?name=='COSMOS_DB_ENDPOINT'].value | [0]" -o tsv)
+          if [ -z "${COSMOS_EP}" ]; then
+            echo "COSMOS_DB_ENDPOINT is not configured; skipping workbench_cases container ensure."
+            exit 0
+          fi
+          COSMOS_ACCOUNT=$(echo "${COSMOS_EP}" | sed -E 's#https://([^./]+).*#\1#')
+          DB_NAME=$(az containerapp show \
+            --name ${{ vars.CONTAINER_APP_NAME }} \
+            --resource-group ${{ vars.RESOURCE_GROUP }} \
+            --query "properties.template.containers[0].env[?name=='COSMOS_DB_DATABASE'].value | [0]" -o tsv)
+          DB_NAME="${DB_NAME:-travel-marketing}"
+          EXISTS=$(az cosmosdb sql container exists \
+            --account-name "${COSMOS_ACCOUNT}" \
+            --resource-group ${{ vars.RESOURCE_GROUP }} \
+            --database-name "${DB_NAME}" \
+            --name workbench_cases \
+            --output tsv)
+          if [ "${EXISTS}" != "true" ]; then
+            IDX_POLICY='{"indexingMode":"consistent","includedPaths":[{"path":"/doc_type/?"},{"path":"/updated_at/?"},{"path":"/status/?"},{"path":"/domain_id/?"}],"excludedPaths":[{"path":"/*"}]}'
+            az cosmosdb sql container create \
+              --account-name "${COSMOS_ACCOUNT}" \
+              --resource-group ${{ vars.RESOURCE_GROUP }} \
+              --database-name "${DB_NAME}" \
+              --name workbench_cases \
+              --partition-key-path "/user_id" \
+              --ttl -1 \
+              --idx "${IDX_POLICY}"
+          fi
+
       - name: Deploy to Container Apps
         run: |
           az containerapp update \

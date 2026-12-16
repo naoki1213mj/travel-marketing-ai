@@ -53,6 +53,7 @@ from src.api.evaluate import router as evaluate_router  # noqa: E402
 from src.api.health import router as health_router  # noqa: E402
 from src.api.sources import router as sources_router  # noqa: E402
 from src.api.voice import router as voice_router  # noqa: E402
+from src.api.workbench import router as workbench_router  # noqa: E402
 from src.config import get_settings  # noqa: E402
 from src.foundry_tracing import get_app_insights_association_status  # noqa: E402
 
@@ -239,6 +240,7 @@ app.include_router(conversations_router)
 app.include_router(sources_router)
 app.include_router(voice_router)
 app.include_router(evaluate_router)
+app.include_router(workbench_router)
 
 
 @app.get("/auth-redirect.html", include_in_schema=False)
