@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ReviewWorkbench } from './ReviewWorkbench'
 
@@ -93,6 +93,59 @@ const SAMPLE_CASE = {
   apply_audit: null,
   created_at: '2026-12-16T00:00:00+00:00',
   updated_at: '2026-12-16T00:00:00+00:00',
+}
+
+const makePack = (id: string, shortName: string, audience: string) => ({
+  ...SAMPLE_DOMAINS.domains[1],
+  id,
+  name: shortName,
+  short_name: shortName,
+  audience,
+  description: `${shortName} の事前審査`,
+  sample_title: `${shortName} サンプル`,
+  sample_document: `${shortName} の審査対象原稿`,
+})
+
+const PHASE3_DOMAINS = {
+  default_domain_id: 'proposal_review',
+  domains: [
+    SAMPLE_DOMAINS.domains[0],
+    SAMPLE_DOMAINS.domains[1],
+    makePack('manufacturing', '製造・品質文書', '品質保証'),
+    makePack('travel', '旅行・観光販促', '旅行マーケ'),
+    makePack('insurance_fin', '保険・金融募集', '募集文書審査'),
+    makePack('real_estate', '不動産広告', '不動産広告審査'),
+  ],
+  review_models: [
+    { id: 'gpt-5-4-mini', role: 'standard', is_default: 'true' },
+    { id: 'gpt-5.4', role: 'deep_reasoning', is_default: 'false' },
+    { id: 'Microsoft-Decision-1.1', role: 'decision_specialist', is_default: 'false' },
+    { id: 'model-router', role: 'auto_router', is_default: 'false' },
+  ],
+}
+
+type FetchHandler = (url: string, init?: RequestInit) => Response | undefined
+
+const mockWorkbenchApi = (domains: unknown, handler?: FetchHandler) => {
+  mockFetch.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    const handled = handler?.(url, init)
+    if (handled) return handled
+    if (url.endsWith('/api/domains')) {
+      return new Response(JSON.stringify(domains), { status: 200 })
+    }
+    if (url.endsWith('/api/workbench/cases') && init?.method !== 'POST') {
+      return new Response(JSON.stringify({ cases: [] }), { status: 200 })
+    }
+    return new Response('{}', { status: 200 })
+  })
+}
+
+const findJsonBody = (suffix: string): Record<string, unknown> | undefined => {
+  const call = mockFetch.mock.calls.find(
+    (c) => String(c[0]).endsWith(suffix) && (c[1] as RequestInit | undefined)?.method === 'POST',
+  )
+  return call ? (JSON.parse(String((call[1] as RequestInit).body)) as Record<string, unknown>) : undefined
 }
 
 describe('ReviewWorkbench', () => {
@@ -340,5 +393,538 @@ describe('ReviewWorkbench', () => {
     const repInput = screen.getByLabelText('REV-001 replacement')
     fireEvent.change(repInput, { target: { value: '手動編集済み名称' } })
     expect(screen.queryByRole('button', { name: /workbench\.action\.accept_auto_fixable/ })).not.toBeInTheDocument()
+  })
+
+  it('renders all six Domain Packs and switches between them cleanly', async () => {
+    mockWorkbenchApi(PHASE3_DOMAINS, (url, init) =>
+      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+        ? new Response(JSON.stringify({ case: { ...SAMPLE_CASE, domain_id: 'real_estate' } }), { status: 201 })
+        : undefined,
+    )
+
+    render(<ReviewWorkbench t={t} />)
+    await waitFor(() => expect(screen.getAllByRole('tab')).toHaveLength(6))
+
+    for (const pack of PHASE3_DOMAINS.domains) {
+      const tab = screen.getByRole('tab', { name: pack.short_name })
+      fireEvent.click(tab)
+      expect(tab).toHaveAttribute('aria-selected', 'true')
+      expect(screen.getAllByRole('tab', { selected: true })).toHaveLength(1)
+      expect(screen.getByText(`${pack.audience} · v${pack.version}`)).toBeInTheDocument()
+      expect(screen.getByText(pack.description)).toBeInTheDocument()
+    }
+
+    // 最後に選んだ Pack (real_estate) で審査が送信されること
+    fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+    fireEvent.click(screen.getByText('workbench.action.run_review'))
+    await waitFor(() => expect(findJsonBody('/api/workbench/cases')?.domain_id).toBe('real_estate'))
+  })
+
+  it('offers format-preserving original export only for preserved Office binaries and summarizes X-Workbench headers', async () => {
+    const preservedCase = {
+      ...SAMPLE_CASE,
+      source_filename: 'deck.pptx',
+      has_preserved_source_binary: true,
+      source_binary_ext: 'pptx',
+      source_binary_sha256: 'e'.repeat(64),
+      source_binary_note: '',
+    }
+    const templates: Record<string, string> = {
+      'workbench.export.original_button': 'Preserve format (.{ext})',
+      'workbench.export.original_summary': 'Applied {n} directly',
+      'workbench.export.skipped_formula': '{n} formula cells skipped',
+      'workbench.export.unmapped': '{n} unmapped',
+      'workbench.export.conflicted': '{n} conflicted',
+      'workbench.export.appended_notes': '{n} notes appended',
+    }
+    const templatedT = (key: string) => templates[key] ?? key
+    const downloads: string[] = []
+    vi.stubGlobal('URL', { ...URL, createObjectURL: vi.fn(() => 'blob:original'), revokeObjectURL: vi.fn() })
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(function (this: HTMLAnchorElement) {
+        downloads.push(this.download)
+      })
+
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
+      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ case: preservedCase }), { status: 201 })
+      }
+      if (url.includes('/export?format=original')) {
+        return new Response(new Blob(['pptx-bytes']), {
+          status: 200,
+          headers: {
+            'Content-Disposition': 'attachment; filename="patched-deck.pptx"',
+            'X-Workbench-Patched-Count': '3',
+            'X-Workbench-Conflicted-Count': '1',
+            'X-Workbench-Skipped-Formula-Count': '2',
+            'X-Workbench-Unmapped-Count': '0',
+            'X-Workbench-Appended-Notes': '1',
+            'X-Workbench-Preserved-Format': 'pptx',
+          },
+        })
+      }
+      return undefined
+    })
+
+    try {
+      render(<ReviewWorkbench t={templatedT} />)
+      await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+
+      fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+      fireEvent.click(screen.getByText('workbench.action.run_review'))
+
+      const originalButton = await screen.findByRole('button', { name: 'Preserve format (.PPTX)' })
+      expect(screen.queryByRole('button', { name: /workbench\.export\.original_unavailable/ })).not.toBeInTheDocument()
+      fireEvent.click(originalButton)
+
+      const summary = await screen.findByRole('group', { name: 'workbench.export.summary_label' })
+      expect(summary).toHaveTextContent('Applied 3 directly')
+      expect(summary).toHaveTextContent('.PPTX')
+      expect(summary).toHaveTextContent('2 formula cells skipped')
+      expect(summary).toHaveTextContent('1 conflicted')
+      expect(summary).toHaveTextContent('1 notes appended')
+      expect(summary).not.toHaveTextContent('unmapped')
+      // 結果は集中ライブリージョン (role=status) からも読み上げられる
+      expect(screen.getByRole('status')).toHaveTextContent('Applied 3 directly')
+
+      const exportCall = mockFetch.mock.calls.find((c) => String(c[0]).includes('/export?format=original'))
+      expect((exportCall?.[1] as RequestInit)?.headers).toMatchObject({ Authorization: 'Bearer test-token' })
+      expect(downloads).toEqual(['patched-review-case-123.pptx'])
+
+      fireEvent.click(screen.getByRole('button', { name: 'workbench.export.dismiss' }))
+      expect(screen.queryByRole('group', { name: 'workbench.export.summary_label' })).not.toBeInTheDocument()
+    } finally {
+      clickSpy.mockRestore()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('hides original export and explains why when the source binary was not preserved', async () => {
+    const note = 'Cosmos モードでは 1.2 MB を超える原本 Office は保管されません'
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) =>
+      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+        ? new Response(
+            JSON.stringify({
+              case: { ...SAMPLE_CASE, has_preserved_source_binary: false, source_binary_ext: '', source_binary_note: note },
+            }),
+            { status: 201 },
+          )
+        : undefined,
+    )
+
+    render(<ReviewWorkbench t={t} />)
+    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+    fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+    fireEvent.click(screen.getByText('workbench.action.run_review'))
+
+    const noteToggle = await screen.findByRole('button', { name: /workbench\.export\.original_unavailable/ })
+    expect(screen.queryByRole('button', { name: /workbench\.export\.original_button/ })).not.toBeInTheDocument()
+    expect(noteToggle).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(noteToggle)
+    expect(noteToggle).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByText(note)).toBeInTheDocument()
+  })
+
+  it('reveals the Web IQ data-boundary notice and sends enable_web_iq on review submission', async () => {
+    mockWorkbenchApi(PHASE3_DOMAINS, (url, init) =>
+      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+        ? new Response(JSON.stringify({ case: SAMPLE_CASE }), { status: 201 })
+        : undefined,
+    )
+
+    render(<ReviewWorkbench t={t} />)
+    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+
+    const webIqToggle = screen.getByRole('button', { name: /workbench\.action\.web_iq_toggle/ })
+    expect(webIqToggle).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.queryByText('workbench.webiq.notice')).not.toBeInTheDocument()
+
+    fireEvent.click(webIqToggle)
+    expect(webIqToggle).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByText('workbench.webiq.notice')).toBeInTheDocument()
+
+    fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+    fireEvent.click(screen.getByText('workbench.action.run_review'))
+    await waitFor(() => expect(findJsonBody('/api/workbench/cases')).toBeTruthy())
+    const body = findJsonBody('/api/workbench/cases')
+    expect(body?.enable_web_iq).toBe(true)
+    expect(body?.enable_llm_review).toBe(false)
+    expect(body).not.toHaveProperty('review_model')
+  })
+
+  it('shows the verification model selector with AI context assist and passes the chosen review_model', async () => {
+    mockWorkbenchApi(PHASE3_DOMAINS, (url, init) => {
+      if (url.endsWith('/api/workbench/cases/upload')) {
+        return new Response(JSON.stringify({ case: SAMPLE_CASE }), { status: 201 })
+      }
+      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ case: SAMPLE_CASE }), { status: 201 })
+      }
+      return undefined
+    })
+
+    const { container } = render(<ReviewWorkbench t={t} />)
+    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+
+    expect(screen.queryByRole('combobox', { name: 'workbench.model.select_label' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /workbench\.action\.llm_toggle/ }))
+
+    const modelSelect = screen.getByRole('combobox', { name: 'workbench.model.select_label' })
+    expect(modelSelect).toHaveValue('gpt-5-4-mini')
+    expect(screen.getAllByRole('option')).toHaveLength(4)
+    expect(
+      screen.getByRole('option', { name: 'Microsoft-Decision-1.1 · workbench.model.role.decision_specialist' }),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('option', { name: 'gpt-5-4-mini · workbench.model.role.standard (workbench.model.default_suffix)' }),
+    ).toBeInTheDocument()
+
+    fireEvent.change(modelSelect, { target: { value: 'Microsoft-Decision-1.1' } })
+    fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+    fireEvent.click(screen.getByText('workbench.action.run_review'))
+
+    await waitFor(() => expect(findJsonBody('/api/workbench/cases')).toBeTruthy())
+    const body = findJsonBody('/api/workbench/cases')
+    expect(body?.review_model).toBe('Microsoft-Decision-1.1')
+    expect(body?.enable_llm_review).toBe(true)
+    expect(body?.enable_web_iq).toBe(false)
+
+    // ファイル取込経路でも同じモデル選択と Web IQ 指定が FormData に載ること
+    await waitFor(() => expect(screen.getByText('REV-001')).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: /workbench\.action\.web_iq_toggle/ }))
+    const docInput = container.querySelector('input[type="file"].hidden') as HTMLInputElement
+    fireEvent.change(docInput, { target: { files: [new File(['原稿'], 'draft.docx')] } })
+
+    await waitFor(() => {
+      const uploadCall = mockFetch.mock.calls.find((c) => String(c[0]).endsWith('/api/workbench/cases/upload'))
+      expect(uploadCall).toBeTruthy()
+      const fd = (uploadCall?.[1] as RequestInit)?.body as FormData
+      expect(fd.get('review_model')).toBe('Microsoft-Decision-1.1')
+      expect(fd.get('enable_web_iq')).toBe('true')
+      expect(fd.get('enable_llm_review')).toBe('true')
+    })
+  })
+})
+
+const PRESERVED_PPTX_CASE = {
+  ...SAMPLE_CASE,
+  source_filename: 'deck.pptx',
+  has_preserved_source_binary: true,
+  source_binary_ext: 'pptx',
+  source_binary_sha256: 'e'.repeat(64),
+  source_binary_note: '',
+}
+
+describe('ReviewWorkbench Phase 3 hardening', () => {
+  beforeEach(() => {
+    mockFetch.mockReset()
+  })
+
+  it('re-runs review on the same case (B4) so the preserved Office binary survives Web IQ / model changes', async () => {
+    const rereviewed = {
+      ...PRESERVED_PPTX_CASE,
+      revision: 3,
+      findings: [{ ...SAMPLE_CASE.findings[0], finding_id: 'REV-009' }],
+    }
+    mockWorkbenchApi(PHASE3_DOMAINS, (url, init) => {
+      if (url.endsWith('/api/workbench/cases/upload')) {
+        return new Response(JSON.stringify({ case: PRESERVED_PPTX_CASE }), { status: 201 })
+      }
+      if (url.endsWith('/api/workbench/cases/case-123/review') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ case: rereviewed }), { status: 200 })
+      }
+      return undefined
+    })
+
+    const { container } = render(<ReviewWorkbench t={t} />)
+    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+
+    const docInput = container.querySelector('input[type="file"].hidden') as HTMLInputElement
+    fireEvent.change(docInput, { target: { files: [new File(['pptx-bytes'], 'deck.pptx')] } })
+    await screen.findByText('REV-001')
+
+    fireEvent.click(screen.getByRole('button', { name: /workbench\.action\.web_iq_toggle/ }))
+    fireEvent.click(screen.getByRole('button', { name: /workbench\.action\.llm_toggle/ }))
+    fireEvent.change(screen.getByRole('combobox', { name: 'workbench.model.select_label' }), {
+      target: { value: 'gpt-5.4' },
+    })
+
+    // 案件表示中の主ボタンは新規作成ではなく再審査
+    expect(screen.queryByText('workbench.action.run_review')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /workbench\.action\.rerun_review/ }))
+    await screen.findByText('REV-009')
+
+    expect(findJsonBody('/api/workbench/cases/case-123/review')).toEqual({
+      expected_revision: 2,
+      enable_llm_review: true,
+      enable_web_iq: true,
+      review_model: 'gpt-5.4',
+    })
+    const createCalls = mockFetch.mock.calls.filter(
+      (c) => String(c[0]).endsWith('/api/workbench/cases') && (c[1] as RequestInit | undefined)?.method === 'POST',
+    )
+    expect(createCalls).toHaveLength(0)
+    expect(mockFetch.mock.calls.filter((c) => String(c[0]).endsWith('/api/workbench/cases/upload'))).toHaveLength(1)
+    expect(screen.getByRole('button', { name: /workbench\.export\.original_button/ })).toBeInTheDocument()
+
+    // 独自規程を変えた場合は、原稿を保持したまま再編集へ戻れる
+    fireEvent.click(screen.getByRole('button', { name: /workbench\.action\.custom_reg/ }))
+    fireEvent.change(screen.getByLabelText('workbench.custom_reg.label'), { target: { value: '割引は10%まで' } })
+    fireEvent.click(screen.getByRole('button', { name: /workbench\.action\.edit_original/ }))
+    expect(screen.getByLabelText('workbench.document.label')).toHaveValue(PRESERVED_PPTX_CASE.original_document)
+    expect(screen.getByText('workbench.action.run_review')).toBeInTheDocument()
+  })
+
+  it('binds exports to the viewed revision (B8): sends expected_revision, locks during mutation, hides stale summaries', async () => {
+    const acceptedCase = {
+      ...PRESERVED_PPTX_CASE,
+      revision: 3,
+      findings: [{ ...SAMPLE_CASE.findings[0], decision: 'accepted' }],
+    }
+    let releasePatch: () => void = () => undefined
+    vi.stubGlobal('URL', { ...URL, createObjectURL: vi.fn(() => 'blob:b8'), revokeObjectURL: vi.fn() })
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
+    mockFetch.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/api/domains')) return new Response(JSON.stringify(SAMPLE_DOMAINS), { status: 200 })
+      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ case: PRESERVED_PPTX_CASE }), { status: 201 })
+      }
+      if (url.endsWith('/api/workbench/cases')) return new Response(JSON.stringify({ cases: [] }), { status: 200 })
+      if (url.includes('/findings/REV-001')) {
+        await new Promise<void>((resolve) => {
+          releasePatch = resolve
+        })
+        return new Response(JSON.stringify({ case: acceptedCase }), { status: 200 })
+      }
+      if (url.includes('/export?format=')) {
+        return new Response(new Blob(['bytes']), {
+          status: 200,
+          headers: {
+            'X-Workbench-Patched-Count': '1',
+            'X-Workbench-Preserved-Format': 'pptx',
+            'X-Workbench-Case-Revision': '2',
+          },
+        })
+      }
+      return new Response('{}', { status: 200 })
+    })
+
+    try {
+      render(<ReviewWorkbench t={t} />)
+      await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+      fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+      fireEvent.click(screen.getByText('workbench.action.run_review'))
+
+      fireEvent.click(await screen.findByRole('button', { name: /workbench\.export\.original_button/ }))
+      expect(await screen.findByRole('group', { name: 'workbench.export.summary_label' })).toBeInTheDocument()
+      const originalCall = mockFetch.mock.calls.find((c) => String(c[0]).includes('/export?format=original'))
+      expect(String(originalCall?.[0])).toContain('expected_revision=2')
+
+      // 採否の更新中は全出力ボタンを無効化
+      fireEvent.click(screen.getByText('workbench.decision.accept'))
+      await waitFor(() => expect(mockFetch.mock.calls.some((c) => String(c[0]).includes('/findings/REV-001'))).toBe(true))
+      expect(screen.getByRole('button', { name: /Excel/ })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'MD' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: /workbench\.export\.original_button/ })).toBeDisabled()
+
+      // リビジョンが進んだら旧リビジョンの書式維持サマリは表示しない
+      releasePatch()
+      await waitFor(() => expect(screen.getByRole('button', { name: /Excel/ })).not.toBeDisabled())
+      expect(screen.queryByRole('group', { name: 'workbench.export.summary_label' })).not.toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole('button', { name: /Excel/ }))
+      await waitFor(() =>
+        expect(
+          mockFetch.mock.calls.some((c) => String(c[0]).includes('/export?format=xlsx&expected_revision=3')),
+        ).toBe(true),
+      )
+    } finally {
+      clickSpy.mockRestore()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('gates approval on Office exceptions inside a native <dialog> and sends acknowledge_office_exceptions (B1)', async () => {
+    const auditedCase = {
+      ...SAMPLE_CASE,
+      has_preserved_source_binary: true,
+      source_binary_ext: 'xlsx',
+      office_patch_audit: {
+        patched_finding_ids: [],
+        conflicted_finding_ids: [],
+        skipped_formula_finding_ids: ['REV-001'],
+        unmapped_finding_ids: ['REV-007'],
+        appended_notes: 0,
+        source_binary_sha256: 'f'.repeat(64),
+        checked_at: '2026-12-16T00:02:00+00:00',
+      },
+    }
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
+      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ case: auditedCase }), { status: 201 })
+      }
+      if (url.endsWith('/approve')) {
+        return new Response(JSON.stringify({ case: { ...auditedCase, revision: 3, status: 'approved' } }), { status: 200 })
+      }
+      return undefined
+    })
+
+    render(<ReviewWorkbench t={t} />)
+    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+    fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+    fireEvent.click(screen.getByText('workbench.action.run_review'))
+    const approveOpener = await screen.findByRole('button', { name: /workbench\.approval\.button/ })
+
+    const dialog = document.querySelector('dialog.wb-modal') as HTMLDialogElement
+    expect(dialog).not.toHaveAttribute('open')
+    expect(dialog).not.toHaveAttribute('role')
+    expect(dialog).not.toHaveAttribute('aria-modal')
+    expect(dialog).toHaveAttribute('closedby', 'any')
+
+    fireEvent.click(approveOpener)
+    expect(dialog).toHaveAttribute('open')
+    const modal = screen.getByRole('dialog', { name: 'workbench.approval.heading' })
+    expect(within(modal).getByRole('heading', { level: 1, name: 'workbench.approval.heading' })).toBeInTheDocument()
+    expect(within(modal).getByText('workbench.approval.office_warning_title')).toBeInTheDocument()
+    expect(within(modal).getByText('REV-001')).toBeInTheDocument()
+    expect(within(modal).getByText('REV-007')).toBeInTheDocument()
+
+    const confirm = within(modal).getByRole('button', { name: /workbench\.approval\.button/ })
+    expect(confirm).toBeDisabled()
+    fireEvent.click(within(modal).getByLabelText('workbench.approval.ack_office'))
+    expect(confirm).toBeEnabled()
+    fireEvent.change(within(modal).getByLabelText('workbench.approval.name_label'), { target: { value: '審査部長' } })
+    fireEvent.click(confirm)
+
+    await waitFor(() => expect(findJsonBody('/approve')).toBeTruthy())
+    expect(findJsonBody('/approve')).toMatchObject({
+      approver_name: '審査部長',
+      acknowledge_office_exceptions: true,
+      expected_revision: 2,
+    })
+    await waitFor(() => expect(dialog).not.toHaveAttribute('open'))
+  })
+
+  it('labels Web IQ grounded evidence as Web IQ (N7) and separates verdict sources from reference-only ones', async () => {
+    const groundedCase = {
+      ...SAMPLE_CASE,
+      evidence_sources: [
+        { source: 'foundry_iq', state: 'grounded', title: '社内規程 KB', excerpt: '規程本文', used_in_verdict: true },
+        { source: 'web_iq', state: 'grounded', title: '景表法 改正動向', excerpt: '外部検索', used_in_verdict: false },
+      ],
+      findings: [{ ...SAMPLE_CASE.findings[0], evidence_source: 'web_iq', evidence_state: 'grounded' }],
+    }
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) =>
+      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+        ? new Response(JSON.stringify({ case: groundedCase }), { status: 201 })
+        : undefined,
+    )
+
+    render(<ReviewWorkbench t={t} />)
+    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+    fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+    fireEvent.click(screen.getByText('workbench.action.run_review'))
+
+    const sources = await screen.findByRole('list', { name: 'workbench.evidence.sources_label' })
+    const webItem = within(sources).getByText('景表法 改正動向').closest('li') as HTMLElement
+    expect(webItem).toHaveTextContent('workbench.evidence.web_iq_grounded')
+    expect(webItem).not.toHaveTextContent('workbench.evidence.grounded')
+    expect(webItem).toHaveTextContent('workbench.evidence.reference_only')
+    const foundryItem = within(sources).getByText('社内規程 KB').closest('li') as HTMLElement
+    expect(foundryItem).toHaveTextContent('workbench.evidence.grounded')
+    expect(foundryItem).toHaveTextContent('workbench.evidence.used_in_verdict')
+
+    const card = screen.getByText('REV-001').closest('article') as HTMLElement
+    expect(card).toHaveTextContent('workbench.evidence.web_iq_grounded')
+  })
+
+  it('syncs finding cards with document lines and steps findings with j / k', async () => {
+    const twoFindingCase = {
+      ...SAMPLE_CASE,
+      findings: [
+        SAMPLE_CASE.findings[0],
+        { ...SAMPLE_CASE.findings[0], finding_id: 'REV-002', line_number: 2, location: 'L2', title: '契約条件の確認' },
+      ],
+    }
+    const templatedT = (key: string) =>
+      key === 'workbench.announce.finding_selected' ? '{index}/{total} {id}' : key
+    const scrollSpy = vi.fn()
+    const originalScrollIntoView = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = scrollSpy
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) =>
+      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+        ? new Response(JSON.stringify({ case: twoFindingCase }), { status: 201 })
+        : undefined,
+    )
+
+    try {
+      render(<ReviewWorkbench t={templatedT} />)
+      await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+      fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+      fireEvent.click(screen.getByText('workbench.action.run_review'))
+      await screen.findByText('REV-002')
+      const firstCard = document.getElementById('wb-finding-REV-001') as HTMLElement
+      const secondCard = document.getElementById('wb-finding-REV-002') as HTMLElement
+
+      // 指摘カード → 原稿の該当行を中央へスクロール
+      fireEvent.click(screen.getByText('旧製品名が残存'))
+      expect(firstCard).toHaveAttribute('aria-current', 'true')
+      expect(scrollSpy.mock.contexts.at(-1)).toBe(document.getElementById('wb-doc-line-1'))
+      expect(scrollSpy).toHaveBeenLastCalledWith(expect.objectContaining({ block: 'center' }))
+
+      // 原稿の行番号 → 対応する指摘カードを選択してスクロール
+      fireEvent.click(screen.getAllByRole('button', { name: 'workbench.doc.jump_to_finding' })[1])
+      expect(secondCard).toHaveAttribute('aria-current', 'true')
+      expect(firstCard).not.toHaveAttribute('aria-current')
+      expect(scrollSpy.mock.contexts.at(-1)).toBe(secondCard)
+
+      // WCAG 2.1.4 準拠: ペイン外の単一文字 k/j は反応せず、指摘ペイン内の j/k と全体 Alt+ArrowUp/Down が動作する
+      fireEvent.keyDown(document.body, { key: 'k' })
+      expect(secondCard).toHaveAttribute('aria-current', 'true')
+      fireEvent.keyDown(secondCard, { key: 'k' })
+      expect(firstCard).toHaveAttribute('aria-current', 'true')
+      fireEvent.keyDown(firstCard, { key: 'j' })
+      expect(secondCard).toHaveAttribute('aria-current', 'true')
+      expect(screen.getByRole('status')).toHaveTextContent('2/2 REV-002')
+      fireEvent.keyDown(document.body, { key: 'ArrowUp', altKey: true })
+      expect(firstCard).toHaveAttribute('aria-current', 'true')
+      fireEvent.keyDown(document.body, { key: 'ArrowDown', altKey: true })
+      expect(secondCard).toHaveAttribute('aria-current', 'true')
+      fireEvent.keyDown(screen.getByLabelText('REV-002 comment'), { key: 'k' })
+      expect(secondCard).toHaveAttribute('aria-current', 'true')
+    } finally {
+      Element.prototype.scrollIntoView = originalScrollIntoView
+    }
+  })
+
+  it('imports a dropped file from the intake pane and rejects unsupported types', async () => {
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url) =>
+      url.endsWith('/api/workbench/cases/upload')
+        ? new Response(JSON.stringify({ case: PRESERVED_PPTX_CASE }), { status: 201 })
+        : undefined,
+    )
+
+    render(<ReviewWorkbench t={t} />)
+    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+    const pane = screen.getByLabelText('workbench.document.label').closest('section') as HTMLElement
+    const transfer = (files: File[]) => ({ files, types: ['Files'], dropEffect: 'none' })
+
+    fireEvent.dragEnter(pane, { dataTransfer: transfer([]) })
+    expect(screen.getByText('workbench.intake.drop_active')).toBeInTheDocument()
+
+    // テキストのドロップはブラウザ既定動作（原稿欄への挿入）を妨げない
+    const textarea = screen.getByLabelText('workbench.document.label')
+    expect(fireEvent.drop(textarea, { dataTransfer: { files: [], types: ['text/plain'] } })).toBe(true)
+
+    fireEvent.drop(pane, { dataTransfer: transfer([new File(['x'], 'macro.exe')]) })
+    expect(screen.getByRole('alert')).toHaveTextContent('workbench.error.unsupported_file')
+    expect(screen.queryByText('workbench.intake.drop_active')).not.toBeInTheDocument()
+
+    fireEvent.drop(pane, { dataTransfer: transfer([new File(['pptx-bytes'], 'deck.pptx')]) })
+    await screen.findByText('REV-001')
+    const uploadCall = mockFetch.mock.calls.find((c) => String(c[0]).endsWith('/api/workbench/cases/upload'))
+    expect(((uploadCall?.[1] as RequestInit).body as FormData).get('file')).toHaveProperty('name', 'deck.pptx')
   })
 })

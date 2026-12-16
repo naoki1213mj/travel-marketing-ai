@@ -68,6 +68,9 @@ const MANAGER_EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
 const AVAILABLE_MODELS = [
   { value: 'gpt-5-4-mini', label: 'GPT-5.4 mini (default)' },
+  { value: 'gpt-6.3-astra', label: 'GPT-6.3 Astra (latest flagship)' },
+  { value: 'gpt-6.1-sol', label: 'GPT-6.1 Sol (reasoning)' },
+  { value: 'gpt-6-luna', label: 'GPT-6 Luna (fast GPT-6)' },
   { value: 'model-router', label: 'Model Router (configured deployment)' },
   { value: 'gpt-5.5', label: 'GPT-5.5 (configured deployment)' },
   { value: 'gpt-5.4', label: 'GPT-5.4' },

@@ -1,5 +1,5 @@
 import { SendHorizontal, Sparkles } from 'lucide-react'
-import { useState, type FormEvent } from 'react'
+import { useId, useState, type FormEvent, type KeyboardEvent } from 'react'
 
 const MAX_LENGTH = 5000
 const WARN_THRESHOLD = 4500
@@ -34,12 +34,35 @@ export function InputForm({
   const isOverLimit = message.length > MAX_LENGTH
   const isNearLimit = message.length > WARN_THRESHOLD
   const canSubmit = !disabled && message.trim().length > 0 && !isOverLimit
+  const fieldId = useId()
+  const textareaId = `${fieldId}-message`
+  const hintId = `${fieldId}-hint`
+  const countId = `${fieldId}-count`
+  const errorId = `${fieldId}-error`
+  const describedBy = [hintId, message.length > 0 ? countId : null, isOverLimit ? errorId : null]
+    .filter(Boolean)
+    .join(' ')
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault()
     if (!canSubmit) return
     onSubmit(message.trim())
     setMessage('')
+  }
+
+  // IME 変換確定の Enter で誤送信しない（isComposing + Safari WebKit 165004 向け keyCode 229）
+  const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key !== 'Enter' || e.shiftKey) return
+    e.preventDefault()
+    if (e.nativeEvent.isComposing || e.keyCode === 229) {
+      return
+    }
+    const form = e.currentTarget.form
+    if (form && typeof form.requestSubmit === 'function') {
+      form.requestSubmit()
+    } else {
+      handleSubmit(e)
+    }
   }
 
   return (
@@ -69,33 +92,30 @@ export function InputForm({
         </div>
       )}
       <div className="flex flex-col gap-3">
-        <label className="sr-only" htmlFor="input-form-message">{label}</label>
+        <label className="visually-hidden" htmlFor={textareaId}>{label}</label>
         <textarea
-          id="input-form-message"
+          id={textareaId}
           value={message}
           onChange={e => setMessage(e.target.value)}
           placeholder={placeholder}
           disabled={disabled}
           rows={5}
           maxLength={MAX_LENGTH + 100}
-          aria-label={label}
-          className="min-h-32 w-full resize-y rounded-[22px] border border-[var(--input-border)] bg-[var(--input-bg)] px-4 py-4
+          aria-invalid={isOverLimit ? 'true' : 'false'}
+          aria-describedby={describedBy}
+          className="wb-field-auto-textarea min-h-32 resize-none rounded-[22px] border border-[var(--input-border)] bg-[var(--input-bg)] px-4 py-4
                      text-base leading-7 text-[var(--text-primary)] shadow-inner shadow-slate-950/5 placeholder:text-[var(--text-muted)]
                      focus:border-[var(--accent)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-soft)]
                       disabled:opacity-50
           "
-          onKeyDown={e => {
-            if (e.key === 'Enter' && !e.shiftKey) {
-              e.preventDefault()
-              handleSubmit(e)
-            }
-          }}
+          onKeyDown={handleKeyDown}
         />
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-muted)]">
-            <span>{t('input.shortcuts')}</span>
+            <span id={hintId}>{t('input.shortcuts')}</span>
             {message.length > 0 && (
               <span
+                id={countId}
                 className={`${
                   isOverLimit
                     ? 'font-semibold text-red-500'
@@ -105,6 +125,11 @@ export function InputForm({
                 }`}
               >
                 {message.length} / {MAX_LENGTH}
+              </span>
+            )}
+            {isOverLimit && (
+              <span id={errorId} className="font-semibold text-red-500">
+                {t('input.over_limit').replace('{max}', String(MAX_LENGTH))}
               </span>
             )}
           </div>

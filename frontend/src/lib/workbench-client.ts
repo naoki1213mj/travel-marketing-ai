@@ -4,7 +4,46 @@ import { apiUrl } from './api-base'
 export type EvidenceState = 'deterministic' | 'custom_regulation' | 'grounded' | 'llm_contextual' | 'fallback'
 export type FindingDecision = 'pending' | 'accepted' | 'rejected'
 export type SeverityLevel = 'high' | 'medium' | 'low'
-export type ExportFormat = 'xlsx' | 'docx' | 'pptx' | 'md'
+export type ExportFormat = 'xlsx' | 'docx' | 'pptx' | 'md' | 'original'
+export type PreservedOfficeExt = 'docx' | 'pptx' | 'xlsx'
+
+const PRESERVED_OFFICE_EXTS: readonly PreservedOfficeExt[] = ['docx', 'pptx', 'xlsx']
+
+export interface ReviewModelOption {
+  id: string
+  role: string
+  is_default: string
+}
+
+export interface DomainPacksResponse {
+  domains: DomainPackSummary[]
+  default_domain_id: string
+  review_models?: ReviewModelOption[]
+}
+
+/** format='original' 時に X-Workbench-* レスポンスヘッダーから復元する書式維持反映サマリ */
+export interface ExportDownloadResult {
+  patchedCount: number
+  conflictedCount: number
+  skippedFormulaCount: number
+  unmappedCount: number
+  appendedNotes: number
+  preservedFormat: PreservedOfficeExt | ''
+  filename: string
+  /** X-Workbench-Case-Revision: サーバーが実際に出力した案件リビジョン */
+  caseRevision?: number
+}
+
+/** 原本書式維持パッチの監査サマリ（承認前の Office 適用可否ゲートに使用） */
+export interface OfficePatchAuditSummary {
+  patched_finding_ids: string[]
+  conflicted_finding_ids: string[]
+  skipped_formula_finding_ids: string[]
+  unmapped_finding_ids: string[]
+  appended_notes: number
+  source_binary_sha256: string
+  checked_at: string
+}
 
 export interface ApprovalRecord {
   approval_id: string
@@ -132,6 +171,11 @@ export interface ReviewCase {
   approval_chain_valid?: boolean
   approval_chain_message?: string
   storage_backend?: string
+  has_preserved_source_binary?: boolean
+  source_binary_ext?: PreservedOfficeExt | ''
+  source_binary_sha256?: string
+  source_binary_note?: string
+  office_patch_audit?: OfficePatchAuditSummary | null
   created_at: string
   updated_at: string
 }
@@ -234,7 +278,7 @@ async function parseJsonOrThrow<T>(response: Response, needsSignIn = false): Pro
   return (await response.json()) as T
 }
 
-export async function fetchDomainPacks(): Promise<{ domains: DomainPackSummary[]; default_domain_id: string }> {
+export async function fetchDomainPacks(): Promise<DomainPacksResponse> {
   const { headers, needsSignIn } = await buildAuthHeadersWithStatus()
   const response = await fetch(apiUrl('/api/domains'), { credentials: 'same-origin', headers })
   return parseJsonOrThrow(response, needsSignIn)
@@ -265,8 +309,11 @@ export async function createWorkbenchCase(input: {
   source_filename?: string
   auto_review?: boolean
   enable_llm_review?: boolean
+  enable_web_iq?: boolean
+  review_model?: string
 }): Promise<ReviewCase> {
   const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
+  const reviewModel = input.review_model?.trim()
   const response = await fetch(apiUrl('/api/workbench/cases'), {
     method: 'POST',
     credentials: 'same-origin',
@@ -275,6 +322,8 @@ export async function createWorkbenchCase(input: {
       ...input,
       auto_review: input.auto_review ?? true,
       enable_llm_review: input.enable_llm_review ?? false,
+      enable_web_iq: input.enable_web_iq ?? false,
+      review_model: reviewModel || undefined,
     }),
   })
   const data = await parseJsonOrThrow<{ case: ReviewCase }>(response, needsSignIn)
@@ -288,6 +337,8 @@ export async function uploadWorkbenchCase(input: {
   file: File
   regulationFile?: File | null
   enable_llm_review?: boolean
+  enable_web_iq?: boolean
+  review_model?: string
 }): Promise<ReviewCase> {
   const form = new FormData()
   form.append('domain_id', input.domain_id)
@@ -295,6 +346,11 @@ export async function uploadWorkbenchCase(input: {
   form.append('custom_regulations', input.custom_regulations || '')
   form.append('auto_review', 'true')
   form.append('enable_llm_review', input.enable_llm_review ? 'true' : 'false')
+  form.append('enable_web_iq', input.enable_web_iq ? 'true' : 'false')
+  const reviewModel = input.review_model?.trim()
+  if (reviewModel) {
+    form.append('review_model', reviewModel)
+  }
   form.append('file', input.file)
   if (input.regulationFile) {
     form.append('regulation_file', input.regulationFile)
@@ -306,6 +362,36 @@ export async function uploadWorkbenchCase(input: {
     credentials: 'same-origin',
     headers,
     body: form,
+  })
+  const data = await parseJsonOrThrow<{ case: ReviewCase }>(response, needsSignIn)
+  return data.case
+}
+
+/**
+ * 既存案件を同じ case_id のまま再審査する。
+ * 新規案件を作り直さないため、取込済み Office 原本バイナリ (has_preserved_source_binary) が維持される。
+ */
+export async function reRunWorkbenchReview(
+  caseId: string,
+  payload: {
+    expected_revision: number
+    enable_llm_review?: boolean
+    enable_web_iq?: boolean
+    review_model?: string
+  },
+): Promise<ReviewCase> {
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
+  const reviewModel = payload.review_model?.trim()
+  const response = await fetch(apiUrl(`/api/workbench/cases/${encodeURIComponent(caseId)}/review`), {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers,
+    body: JSON.stringify({
+      expected_revision: payload.expected_revision,
+      enable_llm_review: payload.enable_llm_review ?? false,
+      enable_web_iq: payload.enable_web_iq ?? false,
+      review_model: reviewModel || undefined,
+    }),
   })
   const data = await parseJsonOrThrow<{ case: ReviewCase }>(response, needsSignIn)
   return data.case
@@ -380,6 +466,8 @@ export async function approveWorkbenchCase(
     approver_name: string
     approval_comment?: string
     acknowledge_open_high?: boolean
+    /** office_patch_audit に未反映 (数式保護・位置不明・競合) がある場合の確認済み宣言 */
+    acknowledge_office_exceptions?: boolean
     expected_revision: number
   },
 ): Promise<ReviewCase> {
@@ -406,13 +494,41 @@ export async function runWorkbenchBenchmark(domainId: string): Promise<Benchmark
   return data.report
 }
 
-export function buildWorkbenchExportUrl(caseId: string, format: ExportFormat): string {
-  return apiUrl(`/api/workbench/cases/${encodeURIComponent(caseId)}/export?format=${format}`)
+export function buildWorkbenchExportUrl(caseId: string, format: ExportFormat, expectedRevision?: number): string {
+  const revisionQuery =
+    typeof expectedRevision === 'number' && Number.isInteger(expectedRevision) && expectedRevision > 0
+      ? `&expected_revision=${expectedRevision}`
+      : ''
+  return apiUrl(`/api/workbench/cases/${encodeURIComponent(caseId)}/export?format=${format}${revisionQuery}`)
 }
 
-export async function downloadWorkbenchExport(caseId: string, format: ExportFormat): Promise<void> {
+function parseCountHeader(response: Response, name: string): number {
+  const parsed = Number.parseInt(response.headers.get(name) ?? '', 10)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0
+}
+
+function parseRevisionHeader(response: Response): number | undefined {
+  const parsed = Number.parseInt(response.headers.get('X-Workbench-Case-Revision') ?? '', 10)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined
+}
+
+function normalizePreservedExt(value: string | null | undefined): PreservedOfficeExt | '' {
+  const cleaned = (value ?? '').trim().toLowerCase().replace(/^\./, '')
+  return (PRESERVED_OFFICE_EXTS as readonly string[]).includes(cleaned) ? (cleaned as PreservedOfficeExt) : ''
+}
+
+/**
+ * 監査用エクスポートをダウンロードする。
+ * expectedRevision を渡すと、画面で閲覧中のリビジョンと異なる場合にサーバーが 409 で拒否する（B8: リビジョン固定出力）。
+ */
+export async function downloadWorkbenchExport(
+  caseId: string,
+  format: ExportFormat,
+  expectedRevision?: number,
+  options?: { sourceBinaryExt?: string; shouldCommit?: () => boolean },
+): Promise<ExportDownloadResult | null> {
   const { headers, needsSignIn } = await buildAuthHeadersWithStatus()
-  const response = await fetch(buildWorkbenchExportUrl(caseId, format), {
+  const response = await fetch(buildWorkbenchExportUrl(caseId, format, expectedRevision), {
     credentials: 'same-origin',
     headers,
   })
@@ -426,16 +542,41 @@ export async function downloadWorkbenchExport(caseId: string, format: ExportForm
     }
     throw new WorkbenchApiError(detail, response.status, response.status === 401 || needsSignIn)
   }
+
+  let filename = `review-${caseId}.${format}`
+  let result: ExportDownloadResult | null = null
+  if (format === 'original') {
+    // 'original' は拡張子ではないため、実際に維持された Office 形式を拡張子に使う
+    const preservedFormat =
+      normalizePreservedExt(response.headers.get('X-Workbench-Preserved-Format')) ||
+      normalizePreservedExt(options?.sourceBinaryExt)
+    filename = `patched-review-${caseId}.${preservedFormat || 'bin'}`
+    result = {
+      patchedCount: parseCountHeader(response, 'X-Workbench-Patched-Count'),
+      conflictedCount: parseCountHeader(response, 'X-Workbench-Conflicted-Count'),
+      skippedFormulaCount: parseCountHeader(response, 'X-Workbench-Skipped-Formula-Count'),
+      unmappedCount: parseCountHeader(response, 'X-Workbench-Unmapped-Count'),
+      appendedNotes: parseCountHeader(response, 'X-Workbench-Appended-Notes'),
+      preservedFormat,
+      filename,
+      caseRevision: parseRevisionHeader(response),
+    }
+  }
+
   const blob = await response.blob()
+  if (options?.shouldCommit && !options.shouldCommit()) {
+    return null
+  }
   const objectUrl = URL.createObjectURL(blob)
   try {
     const a = document.createElement('a')
     a.href = objectUrl
-    a.download = `review-${caseId}.${format}`
+    a.download = filename
     document.body.appendChild(a)
     a.click()
     a.remove()
   } finally {
     URL.revokeObjectURL(objectUrl)
   }
+  return result
 }

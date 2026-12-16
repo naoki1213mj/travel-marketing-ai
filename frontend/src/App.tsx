@@ -1,5 +1,5 @@
 import { Download, PlusCircle } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type MouseEvent } from 'react'
 import { ApprovalBanner } from './components/ApprovalBanner'
 import { ArtifactTabs } from './components/ArtifactTabs'
 import { BrochurePreview } from './components/BrochurePreview'
@@ -91,6 +91,24 @@ function App() {
   const switchAppMode = (nextMode: 'pipeline' | 'workbench') => {
     if (nextMode === 'workbench') setWorkbenchMounted(true)
     setAppMode(nextMode)
+  }
+
+  // SPA のビュー切替・言語切替に合わせてタブタイトルを更新する (WCAG 2.4.2)
+  useEffect(() => {
+    const viewTitle = managerPortalRequest
+      ? t('approval.manager.portal.title')
+      : appMode === 'workbench'
+        ? t('mode.workbench')
+        : t('mode.pipeline')
+    document.title = `${viewTitle} | Travel Marketing AI`
+  }, [appMode, locale, managerPortalRequest, t])
+
+  // URL ハッシュ（承認ポータルの token を保持）を書き換えずにメイン領域へフォーカスを移す
+  const handleSkipToMain = (event: MouseEvent<HTMLAnchorElement>) => {
+    const target = document.getElementById('main-content')
+    if (!target) return
+    event.preventDefault()
+    target.focus()
   }
 
   // 音声入力テキスト — InputForm に挿入して確認後に送信
@@ -392,6 +410,13 @@ function App() {
   if (managerPortalRequest) {
     return (
       <div className="min-h-screen bg-[var(--app-bg)] text-[var(--text-primary)]">
+        <a
+          href="#main-content"
+          onClick={handleSkipToMain}
+          className="visually-hidden fixed left-4 top-3 z-50 rounded-full bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-[var(--accent-ink)] shadow-lg"
+        >
+          {t('a11y.skip_to_main')}
+        </a>
         <div className="mx-auto flex min-h-screen max-w-[1120px] flex-col px-4 py-4 sm:px-6 lg:px-8">
           <header className="relative z-20 rounded-full border border-[var(--panel-border)] bg-[var(--panel-bg)] px-6 py-3 shadow-[0_8px_30px_rgba(15,23,42,0.06)] backdrop-blur">
             <div className="flex items-center justify-between gap-4">
@@ -404,7 +429,7 @@ function App() {
               </div>
             </div>
           </header>
-          <main className="mt-4 flex-1">
+          <main id="main-content" tabIndex={-1} className="mt-4 flex-1 focus:outline-none">
             <ManagerApprovalPage
               conversationId={managerPortalRequest.conversationId}
               approvalToken={managerPortalRequest.approvalToken}
@@ -418,6 +443,13 @@ function App() {
 
   return (
     <div className="min-h-screen bg-[var(--app-bg)] text-[var(--text-primary)]">
+      <a
+        href="#main-content"
+        onClick={handleSkipToMain}
+        className="visually-hidden fixed left-4 top-3 z-50 rounded-full bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-[var(--accent-ink)] shadow-lg"
+      >
+        {t('a11y.skip_to_main')}
+      </a>
       <div className="mx-auto flex min-h-screen max-w-[1600px] flex-col px-4 py-4 sm:px-6 lg:px-8">
       <header className="relative z-20 rounded-[24px] border border-[var(--panel-border)] bg-[var(--panel-bg)] px-4 py-3 shadow-[0_8px_30px_rgba(15,23,42,0.06)] backdrop-blur sm:rounded-full sm:px-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -426,12 +458,13 @@ function App() {
               {appMode === 'workbench' ? t('app.workbench_title') : t('app.title')}
             </h1>
             <nav
-              aria-label="Workspace mode"
+              aria-label={t('mode.nav_label')}
               className="inline-flex items-center rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] p-0.5 text-xs"
             >
               <button
                 type="button"
                 onClick={() => switchAppMode('pipeline')}
+                aria-current={appMode === 'pipeline' ? 'page' : undefined}
                 className={`rounded-full px-3 py-1 font-semibold transition ${
                   appMode === 'pipeline'
                     ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
@@ -443,6 +476,7 @@ function App() {
               <button
                 type="button"
                 onClick={() => switchAppMode('workbench')}
+                aria-current={appMode === 'workbench' ? 'page' : undefined}
                 className={`rounded-full px-3 py-1 font-semibold transition ${
                   appMode === 'workbench'
                     ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
@@ -475,12 +509,13 @@ function App() {
         </div>
       </header>
 
+      <main id="main-content" tabIndex={-1} className="mt-4 flex flex-1 flex-col focus:outline-none">
       {workbenchMounted && (
         <div className={appMode === 'workbench' ? 'flex flex-1 flex-col' : 'hidden'}>
-          <ReviewWorkbench initialDomainId={initialWorkbenchDomain} t={t} />
+          <ReviewWorkbench initialDomainId={initialWorkbenchDomain} active={appMode === 'workbench'} t={t} />
         </div>
       )}
-      <main className={appMode === 'pipeline' ? 'mt-4 grid flex-1 gap-4 xl:grid-cols-[minmax(0,1.08fr)_minmax(360px,0.92fr)]' : 'hidden'}>
+      <div className={appMode === 'pipeline' ? 'grid flex-1 gap-4 xl:grid-cols-[minmax(0,1.08fr)_minmax(360px,0.92fr)]' : 'hidden'}>
         <section className="flex min-h-[0] flex-col rounded-[28px] border border-[var(--panel-border)] bg-[var(--panel-bg)] shadow-[0_18px_55px_rgba(15,23,42,0.06)] backdrop-blur">
           <div className="border-b border-[var(--panel-border)] px-5 py-4">
             <h2 className="text-sm font-semibold uppercase tracking-[0.2em] text-[var(--text-muted)]">{t('panel.workflow')}</h2>
@@ -839,6 +874,7 @@ function App() {
           )}
           </div>
         </section>
+      </div>
       </main>
       </div>
     </div>

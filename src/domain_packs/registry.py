@@ -18,7 +18,7 @@ from src.domain_packs._schema import DomainPack
 logger = logging.getLogger(__name__)
 
 _BUILTIN_PACKS_DIR = Path(__file__).resolve().parent / "packs"
-_PREFERRED_ORDER = ("proposal_review", "retail_cpg", "manufacturing", "travel")
+_PREFERRED_ORDER = ("proposal_review", "retail_cpg", "manufacturing", "travel", "insurance_fin", "real_estate")
 
 
 def _load_packs_from_dir(directory: Path, *, source_label: str) -> dict[str, DomainPack]:

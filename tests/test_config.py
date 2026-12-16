@@ -351,3 +351,60 @@ def test_get_missing_required_settings_accepts_azd_env(monkeypatch):
     missing = config_module.get_missing_required_settings()
 
     assert missing == []
+
+
+def test_gpt6_models_in_allowlist_and_sampling_parameter_compatibility(monkeypatch):
+    """GPT-6 系が既定 allowlist に含まれ、temperature/top_p 非対応モデルでは自動除外される。"""
+    from src.model_deployments import (
+        build_agent_default_options,
+        get_allowed_model_deployments,
+        get_workbench_review_models,
+        supports_sampling_parameters,
+    )
+
+    _disable_azd_env(monkeypatch)
+    allowed = get_allowed_model_deployments()
+    assert "gpt-6.3-astra" in allowed
+    assert "gpt-6.1-sol" in allowed
+    assert "gpt-6-luna" in allowed
+
+    review_ids = [m["id"] for m in get_workbench_review_models()]
+    assert "gpt-6.3-astra" in review_ids
+    assert "gpt-6.1-sol" in review_ids
+    assert "gpt-6-luna" in review_ids
+
+    assert supports_sampling_parameters("gpt-6.3-astra") is True
+    assert supports_sampling_parameters("gpt-5-4-mini") is True
+    assert supports_sampling_parameters("model-router-1") is True
+    assert supports_sampling_parameters("gpt-6.1-sol") is False
+    assert supports_sampling_parameters("gpt-6-luna") is False
+    assert supports_sampling_parameters("gpt-5.5") is False
+
+    opts_astra = build_agent_default_options(
+        {"model": "gpt-6.3-astra", "temperature": 0.7, "top_p": 0.9, "max_tokens": 4096},
+        default_max_output_tokens=16384,
+    )
+    assert opts_astra == {"max_output_tokens": 4096, "temperature": 0.7, "top_p": 0.9}
+
+    opts_sol = build_agent_default_options(
+        {"model": "gpt-6.1-sol", "temperature": 0.7, "top_p": 0.9, "max_tokens": 4096},
+        default_max_output_tokens=16384,
+    )
+    assert opts_sol == {"max_output_tokens": 4096}
+
+    # model 省略時は既定 MODEL_NAME から解決して判定し、カスタム deployment エイリアスも正しく除外する
+    monkeypatch.setenv("MODEL_NAME", "gpt-6.1-sol")
+    opts_inherited = build_agent_default_options(
+        {"temperature": 0.7, "top_p": 0.9, "max_tokens": 2048},
+        default_max_output_tokens=16384,
+    )
+    assert opts_inherited == {"max_output_tokens": 2048}
+
+    monkeypatch.setenv("AZURE_AI_PROJECT_ENDPOINT", "https://example.services.ai.azure.com/api/projects/p1")
+    monkeypatch.setenv("ENABLE_GPT_55", "true")
+    monkeypatch.setenv("GPT_55_DEPLOYMENT_NAME", "my-custom-alias")
+    opts_aliased = build_agent_default_options(
+        {"model": "gpt-5.5", "temperature": 0.7, "top_p": 0.9, "max_tokens": 2048},
+    )
+    assert opts_aliased == {"max_output_tokens": 2048}
+

@@ -55,14 +55,8 @@ def create_plan_revision_agent(model_settings: dict | None = None):
         "instructions": INSTRUCTIONS,
         "tools": [],
     }
+    from src.model_deployments import build_agent_default_options
+
     # 修正版企画書は完全出力が必要
-    default_opts: dict = {"max_output_tokens": 8192}
-    if model_settings:
-        if "temperature" in model_settings:
-            default_opts["temperature"] = model_settings["temperature"]
-        if "max_tokens" in model_settings:
-            default_opts["max_output_tokens"] = model_settings["max_tokens"]
-        if "top_p" in model_settings:
-            default_opts["top_p"] = model_settings["top_p"]
-    agent_kwargs["default_options"] = default_opts
+    agent_kwargs["default_options"] = build_agent_default_options(model_settings, default_max_output_tokens=8192)
     return client.as_agent(**agent_kwargs)

@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from src.workbench import ReviewCase
 
 MAX_EXCEL_CELL_CHARS = 30_000
+_PPTX_EVIDENCE_INLINE_MAX = 6
+_PPTX_EVIDENCE_PER_PAGE = 12
 _XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0c\x0e-\x1f\x7f\ufffe\uffff]")
 
 _DECISION_LABELS = {"pending": "未対応", "accepted": "採用", "rejected": "却下"}
@@ -81,6 +83,32 @@ def _chunk_text_lines(text: str, max_chars: int = MAX_EXCEL_CELL_CHARS) -> list[
     return chunks or [""]
 
 
+def _office_patch_audit_text(case: ReviewCase) -> str | None:
+    """原本 Office への反映検証結果の 1 行要約（原本を保管していない案件は None）。"""
+    if not case.has_preserved_source_binary:
+        return None
+    audit = case.office_patch_audit
+    if audit is None:
+        return "未検証（局所適用の実行時に原本 Office への反映可否を検証します）"
+    exceptions = audit.exception_finding_ids
+    summary = (
+        f"反映 {len(audit.patched_finding_ids)} 件 / 数式セル未反映 {len(audit.skipped_formula_finding_ids)} 件 / "
+        f"対応付け不能 {len(audit.unmapped_finding_ids)} 件 / 衝突 {len(audit.conflicted_finding_ids)} 件"
+    )
+    if exceptions:
+        summary += f"（原本未反映: {', '.join(exceptions[:8])}{' ほか' if len(exceptions) > 8 else ''}）"
+    if audit.note:
+        summary += f" / {audit.note}"
+    return summary
+
+
+def _evidence_line(src: object) -> str:
+    """根拠ソース 1 件の要約（判定反映の有無を必ず明示する）。"""
+    state = getattr(src, "state", "")
+    used = "判定に反映" if getattr(src, "used_in_verdict", False) else "参考のみ（判定に未反映）"
+    return f"• [{_STATE_LABELS.get(state, state)}] {str(getattr(src, 'title', ''))[:64]} — {used}"
+
+
 def export_case_xlsx(case: ReviewCase, pack: DomainPack | None) -> bytes:
     """指摘対応表・修正原稿・承認監査ハッシュを含む Excel (.xlsx) を生成する。"""
     from openpyxl import Workbook
@@ -137,6 +165,9 @@ def export_case_xlsx(case: ReviewCase, pack: DomainPack | None) -> bytes:
                 f"追記 {case.apply_audit.appended_notes}",
             )
         )
+    office_audit_text = _office_patch_audit_text(case)
+    if office_audit_text:
+        summary_rows.append(("原本 Office 反映検証", office_audit_text))
 
     for r_idx, (k, v) in enumerate(summary_rows, 1):
         ws_sum.cell(row=r_idx, column=1, value=_safe_excel_text(k))
@@ -302,8 +333,6 @@ def export_case_docx(case: ReviewCase, pack: DomainPack | None) -> bytes:
     doc.add_heading(_clean_xml(f"審査記録・修正版原稿: {case.title}"), level=0)
 
     chain_ok, chain_msg = verify_approval_chain(case)
-    meta_table = doc.add_table(rows=6, cols=2)
-    meta_table.style = "Table Grid"
     meta_rows = [
         ("案件ID / リビジョン", f"{case.case_id} (rev.{case.revision})"),
         ("Domain Pack", f"{pack.name} ({case.domain_id} v{case.pack_version})" if pack else case.domain_id),
@@ -312,6 +341,11 @@ def export_case_docx(case: ReviewCase, pack: DomainPack | None) -> bytes:
         ("指摘件数 / 採用件数", f"{len(case.findings)} 件 / {sum(1 for f in case.findings if f.decision == 'accepted')} 件"),
         ("整合性ハッシュ検証", f"{'OK' if chain_ok else 'NG'} ({chain_msg})"),
     ]
+    office_audit_text = _office_patch_audit_text(case)
+    if office_audit_text:
+        meta_rows.append(("原本 Office 反映検証", office_audit_text))
+    meta_table = doc.add_table(rows=len(meta_rows), cols=2)
+    meta_table.style = "Table Grid"
     for i, (k, v) in enumerate(meta_rows):
         meta_table.rows[i].cells[0].text = _clean_xml(k)
         meta_table.rows[i].cells[1].text = _clean_xml(v)
@@ -356,8 +390,9 @@ def export_case_docx(case: ReviewCase, pack: DomainPack | None) -> bytes:
 
     doc.add_heading("3. 判定前に参照した根拠ソース", level=1)
     for src in case.evidence_sources:
+        used = "判定に反映" if src.used_in_verdict else "参考のみ（判定に未反映）"
         doc.add_paragraph(
-            _clean_xml(f"[{_STATE_LABELS.get(src.state, src.state)}] {src.title}: {src.excerpt[:200]}"),
+            _clean_xml(f"[{_STATE_LABELS.get(src.state, src.state)}・{used}] {src.title}: {src.excerpt[:200]}"),
             style="List Bullet",
         )
 
@@ -382,7 +417,7 @@ def export_case_docx(case: ReviewCase, pack: DomainPack | None) -> bytes:
 
 
 def export_case_pptx(case: ReviewCase, pack: DomainPack | None) -> bytes:
-    """稟議・審査報告用の PowerPoint (.pptx) スライドデッキ（4枚構成）を生成する。"""
+    """稟議・審査報告用の PowerPoint (.pptx) スライドデッキ（4枚 + 根拠ソース超過時の続きスライド）を生成する。"""
     from pptx import Presentation
     from pptx.dml.color import RGBColor
     from pptx.util import Inches, Pt
@@ -473,11 +508,26 @@ def export_case_pptx(case: ReviewCase, pack: DomainPack | None) -> bytes:
     p.font.size = Pt(16)
     p.font.bold = True
     p.font.color.rgb = navy
-    for src in case.evidence_sources[:4]:
+    # 根拠ソースは 6 件まで本スライドへ全件記載し、超過分は黙って省略せず続きスライドへ送る
+    evidence = list(case.evidence_sources)
+    inline_evidence = evidence if len(evidence) <= _PPTX_EVIDENCE_INLINE_MAX else evidence[: _PPTX_EVIDENCE_INLINE_MAX - 1]
+    overflow_evidence = evidence[len(inline_evidence) :]
+    for src in inline_evidence:
         sp = tf.add_paragraph()
-        sp.text = _clean_xml(f"• [{_STATE_LABELS.get(src.state, src.state)}] {src.title[:70]}")
-        sp.font.size = Pt(14)
+        sp.text = _clean_xml(_evidence_line(src))
+        sp.font.size = Pt(12)
         sp.font.color.rgb = ink
+    if overflow_evidence:
+        op = tf.add_paragraph()
+        op.text = f"• ほか {len(overflow_evidence)} 件の根拠ソースは「参照根拠ソース一覧（続き）」スライドに記載"
+        op.font.size = Pt(12)
+        op.font.color.rgb = muted
+    office_audit_text = _office_patch_audit_text(case)
+    if office_audit_text:
+        op2 = tf.add_paragraph()
+        op2.text = _clean_xml(f"• 原本 Office 反映検証: {office_audit_text}")[:180]
+        op2.font.size = Pt(12)
+        op2.font.color.rgb = rose if case.office_patch_audit and case.office_patch_audit.exception_finding_ids else ink
     ap = tf.add_paragraph()
     active_appr = next((a for a in reversed(case.approval_history) if a.valid), None)
     ap.text = _clean_xml(
@@ -581,6 +631,24 @@ def export_case_pptx(case: ReviewCase, pack: DomainPack | None) -> bytes:
         up.font.bold = True
         up.font.color.rgb = rose
 
+    # --- 続きスライド: 本スライドに収まらなかった根拠ソース（1 枚 12 件で改ページ） ---
+    for page_start in range(0, len(overflow_evidence), _PPTX_EVIDENCE_PER_PAGE):
+        page = overflow_evidence[page_start : page_start + _PPTX_EVIDENCE_PER_PAGE]
+        sx = prs.slides.add_slide(blank)
+        _add_header(
+            sx,
+            "参照根拠ソース一覧（続き）",
+            f"全 {len(evidence)} 件中 {len(inline_evidence) + page_start + 1}〜{len(inline_evidence) + page_start + len(page)} 件目（判定反映の有無を併記）",
+        )
+        ebox = sx.shapes.add_textbox(Inches(0.6), Inches(1.5), Inches(12.1), Inches(5.3))
+        etf = ebox.text_frame
+        etf.word_wrap = True
+        for i, src in enumerate(page):
+            ep = etf.paragraphs[0] if i == 0 else etf.add_paragraph()
+            ep.text = _clean_xml(_evidence_line(src))
+            ep.font.size = Pt(13)
+            ep.font.color.rgb = ink
+
     buf = io.BytesIO()
     prs.save(buf)
     return buf.getvalue()
@@ -600,12 +668,19 @@ def export_case_markdown(case: ReviewCase, pack: DomainPack | None) -> str:
         f"- **ステータス**: {case.status}",
         f"- **整合性ハッシュ検証**: {'OK' if chain_ok else 'NG'} ({_clean_xml(chain_msg)})",
         f"- **更新日時 (UTC)**: {case.updated_at}",
-        "",
-        "## 1. 審査指摘・採否一覧",
-        "",
-        "| ID | 重大度 | 対象箇所 | 指摘タイトル | 根拠・条項 | 参照状態 | 採否 | コメント |",
-        "|---|---|---|---|---|---|---|---|",
     ]
+    office_audit_text = _office_patch_audit_text(case)
+    if office_audit_text:
+        lines.append(f"- **原本 Office 反映検証**: {_clean_xml(office_audit_text)}")
+    lines.extend(
+        [
+            "",
+            "## 1. 審査指摘・採否一覧",
+            "",
+            "| ID | 重大度 | 対象箇所 | 指摘タイトル | 根拠・条項 | 参照状態 | 採否 | コメント |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
+    )
     for f in case.findings:
         lines.append(
             f"| {_escape_md_cell(f.finding_id)} | {_escape_md_cell(_SEVERITY_LABELS.get(f.severity, f.severity))} | "
