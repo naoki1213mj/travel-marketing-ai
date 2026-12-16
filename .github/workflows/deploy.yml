@@ -322,17 +322,15 @@ jobs:
         env:
           PREV_IMAGE: ${{ steps.prev-revision.outputs.image }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            if [ "${{ inputs.deploy_mcp_function }}" = "true" ]; then
-              echo "should_deploy=true" >> "$GITHUB_OUTPUT"
-              echo "Manual dispatch requested improvement-mcp Function deployment."
-            else
-              echo "should_deploy=false" >> "$GITHUB_OUTPUT"
-              echo "Skipping improvement-mcp Function deployment (pass deploy_mcp_function=true to force)."
-            fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.deploy_mcp_function }}" = "true" ]; then
+            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+            echo "Manual dispatch requested improvement-mcp Function deployment."
             exit 0
           fi
 
+          # Note: scripts/postprovision.py mixes unrelated provisioning routines (Fabric/Cosmos/Foundry),
+          # so only mcp_server/ and scripts/deploy_improvement_mcp.py trigger automatic Function deploys.
+          # Use workflow_dispatch with deploy_mcp_function=true when forcing a provisioning-only redeploy.
           PREV_TAG="${PREV_IMAGE##*:}"
           if [ -n "${PREV_TAG}" ] && [ "${PREV_TAG}" != "${PREV_IMAGE}" ] && git cat-file -e "${PREV_TAG}^{commit}" 2>/dev/null; then
             echo "Comparing MCP changes across deployed range ${PREV_TAG}..HEAD"
