@@ -11,6 +11,8 @@
   段落スタイル・配置・画像・図形・グラフ・スライドマスター・非対象 run には触れない。
 - Excel は openpyxl で読込→保存すると図形・スパークライン・数式キャッシュ値などを失うため、
   OOXML パッケージを直接編集し、対象セル・共有文字列・書式以外のパーツをバイト単位で保持する。
+- Word 変更履歴（Redline）出力は同じ対応付け・衝突判定で、採用指摘を w:del / w:ins の改訂マークアップと
+  根拠コメント（word/comments.xml）として書き込む。原本 .docx がない案件は原文から Word 文書を生成する。
 """
 
 from __future__ import annotations
@@ -22,10 +24,11 @@ import posixpath
 import re
 import zipfile
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
-    from src.workbench import ReviewFinding
+    from src.workbench import ReviewCase, ReviewFinding
 
 logger = logging.getLogger(__name__)
 
@@ -365,8 +368,16 @@ class _DocxParagraphTarget(_PatchTarget):
     def __init__(self, p_elem: Any) -> None:
         self.p_elem = p_elem
 
+    def _has_existing_tracked_changes(self) -> bool:
+        # 未承認の w:ins / w:del を含む段落は、抽出テキストと最終表示テキストが乖離するため黙って上書き・二重赤入れしない (B1)
+        return bool(self.p_elem.xpath(".//w:ins | .//w:del"))
+
     def classify(self, start: int, end: int) -> _TargetStatus:
-        if self.broken or _plan_atom_splice(_docx_atoms(self.p_elem), start, end, "x") is None:
+        if (
+            self.broken
+            or self._has_existing_tracked_changes()
+            or _plan_atom_splice(_docx_atoms(self.p_elem), start, end, "x") is None
+        ):
             return "unmapped"
         return "ok"
 
@@ -1025,22 +1036,60 @@ class _OfficeSession:
         raise NotImplementedError
 
 
-class _DocxSession(_OfficeSession):
+class _DocxDocumentSession(_OfficeSession):
+    """python-docx の Document を保持し、追記・保存を共通化する Word セッション。"""
+
+    ext = ".docx"
+
+    def __init__(self, document: Any) -> None:
+        super().__init__()
+        self._doc = document
+
+    @property
+    def document(self) -> Any:
+        return self._doc
+
+    def append_notes(self, notes: list[tuple[str, str]]) -> int:
+        heading = _inline_xml_text(DOC_LEVEL_HEADING)
+        if self._has_style("Heading 2"):
+            self._doc.add_heading(heading, level=2)
+        else:
+            self._doc.add_paragraph().add_run(heading).bold = True
+        use_bullet = self._has_style("List Bullet")
+        for finding_id, note in notes:
+            body = _block_xml_text(f"[{finding_id}] {note}")
+            if use_bullet:
+                self._doc.add_paragraph(body, style="List Bullet")
+            else:
+                self._doc.add_paragraph(f"- {body}")
+        return len(notes)
+
+    def _has_style(self, name: str) -> bool:
+        try:
+            self._doc.styles[name]
+        except KeyError:
+            return False
+        return True
+
+    def save(self) -> bytes:
+        buffer = io.BytesIO()
+        self._doc.save(buffer)
+        return buffer.getvalue()
+
+
+class _DocxSession(_DocxDocumentSession):
     """`_extract_docx_text` と同じ本文順（段落 → 表 `[表 N]` + 行）で再構築する。
 
     `dedupe_merged_cells=False` は結合セルを論理グリッド位置ごとに重複出力していた旧抽出器の再現で、
     旧形式で作成済みの案件原文と行を対応付けるためだけに使う（重複出現は別名参照として衝突判定する）。
     """
 
-    ext = ".docx"
-
     def __init__(self, raw: bytes, *, dedupe_merged_cells: bool = True) -> None:
-        super().__init__()
         from docx import Document
         from docx.table import Table
         from docx.text.paragraph import Paragraph
 
-        self._doc = Document(io.BytesIO(raw))
+        super().__init__(Document(io.BytesIO(raw)))
         self._paragraph_index: dict[Any, int] = {}
         extractor_lines: list[list[_PChar]] = []
         table_count = 0
@@ -1084,32 +1133,29 @@ class _DocxSession(_OfficeSession):
             joined = _pchars(cell_text, None)
         return _preplace(_pstrip(joined), "\n", " ")
 
-    def append_notes(self, notes: list[tuple[str, str]]) -> int:
-        heading = _inline_xml_text(DOC_LEVEL_HEADING)
-        if self._has_style("Heading 2"):
-            self._doc.add_heading(heading, level=2)
-        else:
-            self._doc.add_paragraph().add_run(heading).bold = True
-        use_bullet = self._has_style("List Bullet")
-        for finding_id, note in notes:
-            body = _block_xml_text(f"[{finding_id}] {note}")
-            if use_bullet:
-                self._doc.add_paragraph(body, style="List Bullet")
-            else:
-                self._doc.add_paragraph(f"- {body}")
-        return len(notes)
 
-    def _has_style(self, name: str) -> bool:
-        try:
-            self._doc.styles[name]
-        except KeyError:
-            return False
-        return True
+class _TextDocxSession(_DocxDocumentSession):
+    """案件原文テキストから 1 行 = 1 段落の Word 文書を生成するセッション（行・文字位置は原文と構造的に一致）。
 
-    def save(self) -> bytes:
-        buffer = io.BytesIO()
-        self._doc.save(buffer)
-        return buffer.getvalue()
+    Office 原本を持たない案件（テキスト・PDF・.pptx・.xlsx）でも、同じ対応付け・衝突判定で Word 変更履歴を出力する。
+    XML に書き込めない文字を含む行は対応付け不能（unmapped）として扱い、位置ずれによる誤適用を防ぐ。
+    """
+
+    def __init__(self, original_document: str, *, title: str, subtitle: str = "") -> None:
+        from docx import Document
+
+        super().__init__(Document())
+        self._doc.add_heading(_inline_xml_text(title) or "審査対象原稿", level=1)
+        if subtitle:
+            self._doc.add_paragraph(_inline_xml_text(subtitle))
+        for line in original_document.splitlines():
+            paragraph = self._doc.add_paragraph()
+            safe_line = _inline_xml_text(line)
+            if safe_line:
+                paragraph.add_run(safe_line)
+            target = _DocxParagraphTarget(paragraph._p)
+            target.broken = safe_line != line
+            self.lines.append(_pchars(line, self._add_target(target)))
 
 
 class _PptxSession(_OfficeSession):
@@ -1416,11 +1462,26 @@ def _is_aliased_rendering(counts: dict[tuple[int, int], int], target: int, start
     return any(counts.get((target, offset), 0) > 1 for offset in offsets)
 
 
-def _run_patch(
+@dataclass(slots=True)
+class _PatchPlan:
+    """採用指摘を原本要素へ対応付けた適用計画（衝突・数式・対応付け不能は適用前に確定）。
+
+    `edits_by_target` の各リストは右から左（対象内の開始位置の降順）に並び、範囲は互いに重ならない。
+    """
+
+    edits_by_target: dict[int, list[_PlannedEdit]] = field(default_factory=dict)
+    conflicted_ids: list[str] = field(default_factory=list)
+    skipped_formula_ids: list[str] = field(default_factory=list)
+    unmapped_ids: list[str] = field(default_factory=list)
+    notes: list[tuple[str, str]] = field(default_factory=list)
+    findings_by_id: dict[str, ReviewFinding] = field(default_factory=dict)
+
+
+def _plan_patch(
     session: _OfficeSession,
     original_document: str,
     findings: list[ReviewFinding],
-) -> tuple[list[str], list[str], list[str], list[str], int]:
+) -> _PatchPlan:
     orig_lines = original_document.splitlines()
     rebuilt_lines = ["".join(ch for ch, _ in line) for line in session.lines]
     aligned = rebuilt_lines == orig_lines
@@ -1431,10 +1492,10 @@ def _run_patch(
             len(rebuilt_lines),
         )
 
-    patched_ids: list[str] = []
-    conflicted_ids: list[str] = []
-    skipped_formula_ids: list[str] = []
-    unmapped_ids: list[str] = []
+    plan = _PatchPlan(findings_by_id={f.finding_id: f for f in findings})
+    conflicted_ids = plan.conflicted_ids
+    skipped_formula_ids = plan.skipped_formula_ids
+    unmapped_ids = plan.unmapped_ids
     line_grouped: dict[int, list[ReviewFinding]] = {}
     doc_level: list[ReviewFinding] = []
     # 却下・未対応の指摘も物理要素へ写像し、採用指摘が同じ物理範囲を別の論理位置から書き換えないようにする
@@ -1542,23 +1603,36 @@ def _run_patch(
                 logger.warning("Excel セルの修正後文字数 %d が上限 %d を超えるため書き込みません", final_length, limit)
                 unmapped_ids.extend(edit.finding_id for edit in planned)
                 continue
+        if planned:
+            plan.edits_by_target[target_index] = planned
 
-        for edit in planned:
+    for finding in doc_level:
+        note_text = _effective_replacement(finding) or finding.suggested_guidance
+        plan.notes.append((finding.finding_id, note_text))
+    return plan
+
+
+def _run_patch(
+    session: _OfficeSession,
+    original_document: str,
+    findings: list[ReviewFinding],
+) -> tuple[list[str], list[str], list[str], list[str], int]:
+    plan = _plan_patch(session, original_document, findings)
+    patched_ids: list[str] = []
+    for target_index, edits in plan.edits_by_target.items():
+        target = session.targets[target_index]
+        for edit in edits:
             target.apply(edit.op_start, edit.op_end, edit.text)
             patched_ids.append(edit.finding_id)
 
-    notes: list[tuple[str, str]] = []
-    for finding in doc_level:
-        note_text = _effective_replacement(finding) or finding.suggested_guidance
-        notes.append((finding.finding_id, note_text))
-        patched_ids.append(finding.finding_id)
-    appended = session.append_notes(notes) if notes else 0
+    patched_ids.extend(finding_id for finding_id, _ in plan.notes)
+    appended = session.append_notes(plan.notes) if plan.notes else 0
 
     return (
         sorted(patched_ids),
-        sorted(conflicted_ids),
-        sorted(skipped_formula_ids),
-        sorted(unmapped_ids),
+        sorted(plan.conflicted_ids),
+        sorted(plan.skipped_formula_ids),
+        sorted(plan.unmapped_ids),
         appended,
     )
 
@@ -1567,16 +1641,8 @@ def _session_matches(session: _OfficeSession, original_document: str) -> bool:
     return ["".join(ch for ch, _ in line) for line in session.lines] == original_document.splitlines()
 
 
-def patch_office_binary(
-    raw_bytes: bytes,
-    ext: str,
-    original_document: str,
-    findings: list[ReviewFinding],
-) -> OfficePatchResult:
-    """採用済み指摘だけを Office 原本へ書式保持のまま局所適用し、修正版バイナリを返す。
-
-    ブロッキング処理のため、非同期コンテキストからは asyncio.to_thread で呼び出すこと。
-    """
+def _validate_office_input(raw_bytes: bytes, ext: str) -> tuple[str, str]:
+    """書式保持パッチ対象の Office 原本を検証し、(正規化済み拡張子, MIME タイプ) を返す。"""
     normalized_ext = (ext or "").strip().lower()
     if normalized_ext and not normalized_ext.startswith("."):
         normalized_ext = f".{normalized_ext}"
@@ -1589,14 +1655,36 @@ def patch_office_binary(
     if len(raw_bytes) > MAX_PATCH_INPUT_BYTES:
         raise ValueError(f"Office 原本が上限（{MAX_PATCH_INPUT_BYTES // (1024 * 1024)}MB）を超えています。")
     _check_ooxml_zip_safety(raw_bytes)
+    return normalized_ext, media_type
+
+
+def _open_aligned_docx_session(raw_bytes: bytes, original_document: str) -> _DocxSession:
+    """案件原文と対応付く Word セッションを開く（結合セルを重複出力していた旧抽出器の案件は旧走査で対応付ける）。"""
+    session = _DocxSession(raw_bytes)
+    if not _session_matches(session, original_document):
+        legacy_session = _DocxSession(raw_bytes, dedupe_merged_cells=False)
+        if _session_matches(legacy_session, original_document):
+            return legacy_session
+    return session
+
+
+def patch_office_binary(
+    raw_bytes: bytes,
+    ext: str,
+    original_document: str,
+    findings: list[ReviewFinding],
+) -> OfficePatchResult:
+    """採用済み指摘だけを Office 原本へ書式保持のまま局所適用し、修正版バイナリを返す。
+
+    ブロッキング処理のため、非同期コンテキストからは asyncio.to_thread で呼び出すこと。
+    """
+    normalized_ext, media_type = _validate_office_input(raw_bytes, ext)
 
     try:
-        session = _open_session(normalized_ext, raw_bytes)
-        if normalized_ext == ".docx" and not _session_matches(session, original_document):
-            # 結合セルを重複出力していた旧抽出器で作成された案件は旧走査で対応付け、重複出現は別名参照として衝突判定する
-            legacy_session = _DocxSession(raw_bytes, dedupe_merged_cells=False)
-            if _session_matches(legacy_session, original_document):
-                session = legacy_session
+        if normalized_ext == ".docx":
+            session: _OfficeSession = _open_aligned_docx_session(raw_bytes, original_document)
+        else:
+            session = _open_session(normalized_ext, raw_bytes)
         patched, conflicted, skipped_formula, unmapped, appended = _run_patch(session, original_document, findings)
         patched_bytes = session.save()
     except ValueError:
@@ -1615,3 +1703,490 @@ def patch_office_binary(
         unmapped_finding_ids=unmapped,
         appended_notes=appended,
     )
+
+
+# ---------------------------------------------------------------------------
+# Word 変更履歴（Redline）出力: 採用指摘を w:del / w:ins の改訂マークアップと根拠コメントで表現する
+#   書式保持パッチと同じ対応付け・別名参照・衝突判定（_plan_patch）を使い、run を黙って書き換える代わりに
+#   削除箇所を w:del（w:delText）、置換・追記を w:ins として段落内へ挿入する。前後の run は w:rPr ごと保持する。
+# ---------------------------------------------------------------------------
+
+DEFAULT_REDLINE_AUTHOR = "Review Workbench"
+_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+
+def _w(tag: str) -> str:
+    return f"{{{_W_NS}}}{tag}"
+
+
+_W_RUN = _w("r")
+_W_RPR = _w("rPr")
+_W_TEXT = _w("t")
+_W_ID = _w("id")
+# python-docx の段落テキストへ寄与する run 子要素（_DOCX_RUN_TEXT_XPATH と同一）
+_W_TEXTUAL_TAGS = frozenset(_w(tag) for tag in ("br", "cr", "noBreakHyphen", "ptab", "t", "tab"))
+# 文字を持たないが削除範囲へ含めても内容を失わない run 子要素（図・フィールド・脚注参照などは含めない）
+_W_REDLINE_SAFE_TAGS = frozenset({_W_RPR, _w("lastRenderedPageBreak"), _w("softHyphen")})
+
+
+@dataclass(slots=True)
+class _RunSpan:
+    run: Any
+    start: int
+    end: int
+
+
+def _docx_child_text(child: Any) -> str:
+    return str(child) if child.tag in _W_TEXTUAL_TAGS else ""
+
+
+def _docx_runs(p_elem: Any) -> list[_RunSpan]:
+    """`_docx_atoms` と同じ走査順（段落直下の w:r と w:hyperlink 内の w:r）で run と段落内文字範囲を列挙する。
+
+    w:del / w:ins の内側へ移した run は段落テキストに寄与しないため走査対象外となり、右から左へ順に
+    改訂を加えても左側の文字位置は変わらない。
+    """
+    spans: list[_RunSpan] = []
+    position = 0
+    for inner in p_elem.xpath("w:r | w:hyperlink"):
+        runs = [inner] if inner.tag == _W_RUN else list(inner.xpath("w:r"))
+        for run in runs:
+            length = sum(len(_docx_child_text(child)) for child in run)
+            spans.append(_RunSpan(run, position, position + length))
+            position += length
+    return spans
+
+
+def _iter_run_children(run_span: _RunSpan) -> list[tuple[Any, int, int]]:
+    """run の子要素と段落内文字範囲（文字を持たない要素は幅 0）を返す。"""
+    children: list[tuple[Any, int, int]] = []
+    position = run_span.start
+    for child in run_span.run:
+        length = len(_docx_child_text(child))
+        children.append((child, position, position + length))
+        position += length
+    return children
+
+
+def _redline_span_is_safe(p_elem: Any, start: int, end: int) -> bool:
+    """[start, end) を w:del で包んでも図・フィールド・脚注参照などの非テキスト要素を巻き込まないかを判定する。
+
+    範囲の境界ちょうどにある幅 0 の要素は分割時に範囲外へ残すため対象外とする。
+    """
+    for run_span in _docx_runs(p_elem):
+        for child, c_start, c_end in _iter_run_children(run_span):
+            if c_end > c_start or child.tag in _W_REDLINE_SAFE_TAGS:
+                continue
+            if start < c_start < end:
+                return False
+    return True
+
+
+class _RedlineWriter:
+    """改訂 ID（w:id）の採番・作成者/日時・Word コメントの追加を一元管理する。
+
+    改訂 ID は文書内の全パーツの既存 w:id と、これから追加するコメント ID の範囲より大きい値から採番し、
+    既存の変更履歴・コメント・ブックマークと衝突させない。
+    """
+
+    def __init__(self, document: Any, *, author: str, timestamp: str, reserved_comments: int) -> None:
+        self._document = document
+        self.author = _inline_xml_text(author).strip()[:120] or DEFAULT_REDLINE_AUTHOR
+        self.timestamp = timestamp
+        self.initials = "".join(word[0] for word in self.author.split()[:3]).upper()[:8] or "RW"
+        highest_comment_id, highest_id = self._existing_ids()
+        self._next_revision_id = max(highest_id, highest_comment_id + reserved_comments) + 1
+
+    def _existing_ids(self) -> tuple[int, int]:
+        from docx.opc.constants import RELATIONSHIP_TYPE as RT
+        from lxml import etree
+
+        find_ids = etree.XPath("//@w:id", namespaces={"w": _W_NS})
+        highest = -1
+        for part in self._document.part.package.iter_parts():
+            element = getattr(part, "element", None)
+            if element is None:
+                continue
+            for value in find_ids(element):
+                try:
+                    highest = max(highest, int(value))
+                except ValueError:
+                    continue
+        highest_comment = -1
+        try:
+            comments_part = self._document.part.part_related_by(RT.COMMENTS)
+        except KeyError:
+            comments_part = None
+        if comments_part is not None:
+            for value in comments_part.element.xpath("./w:comment/@w:id"):
+                try:
+                    highest_comment = max(highest_comment, int(value))
+                except ValueError:
+                    continue
+        return highest_comment, highest
+
+    def revision(self, tag: Literal["w:del", "w:ins"]) -> Any:
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+
+        element = OxmlElement(
+            tag,
+            attrs={qn("w:id"): str(self._next_revision_id), qn("w:author"): self.author, qn("w:date"): self.timestamp},
+        )
+        self._next_revision_id += 1
+        return element
+
+    def renumber_revision_marks(self, run: Any) -> None:
+        """分割で複製された run の書式変更履歴（w:rPrChange 等）へ新しい ID を振り、ID 重複を防ぐ。"""
+        r_pr = run.find(_W_RPR)
+        if r_pr is None:
+            return
+        for element in r_pr.iter():
+            if element.get(_W_ID) is not None:
+                element.set(_W_ID, str(self._next_revision_id))
+                self._next_revision_id += 1
+
+    def add_comment(self, finding: ReviewFinding) -> int:
+        parts = [f"[{finding.finding_id}] {finding.title}", f"根拠: {finding.evidence_citation}"]
+        if finding.reviewer_comment.strip():
+            parts.append(f"コメント: {finding.reviewer_comment.strip()}")
+        text = _inline_xml_text(" / ".join(parts))[:1000]
+        comment = self._document.comments.add_comment(text=text, author=self.author, initials=self.initials)
+        # python-docx は作成時刻を設定するため、変更履歴（w:del / w:ins）と同じ日時へ揃える
+        comment.paragraphs[0]._p.getparent().set(_w("date"), self.timestamp)
+        return int(comment.comment_id)
+
+    @staticmethod
+    def comment_markers(comment_id: int) -> tuple[Any, Any, Any]:
+        """コメント範囲の開始・終了マーカーと、本文側のコメント参照 run を返す。"""
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+
+        attrs = {qn("w:id"): str(comment_id)}
+        range_start = OxmlElement("w:commentRangeStart", attrs=attrs)
+        range_end = OxmlElement("w:commentRangeEnd", attrs=attrs)
+        reference_run = OxmlElement("w:r")
+        r_pr = OxmlElement("w:rPr")
+        r_pr.append(OxmlElement("w:rStyle", attrs={qn("w:val"): "CommentReference"}))
+        reference_run.append(r_pr)
+        reference_run.append(OxmlElement("w:commentReference", attrs=attrs))
+        return range_start, range_end, reference_run
+
+
+def _redline_timestamp(timestamp_iso: str) -> str:
+    """変更履歴の w:date 用 UTC 日時（xsd:dateTime・秒精度・Z 表記）を返す。"""
+    moment = datetime.now(timezone.utc)
+    if timestamp_iso:
+        try:
+            moment = datetime.fromisoformat(timestamp_iso)
+        except ValueError:
+            logger.warning("変更履歴の日時を解釈できないため現在時刻を使用します: %s", timestamp_iso)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _has_run_content(run: Any) -> bool:
+    return any(child.tag != _W_RPR for child in run)
+
+
+def _split_docx_run(run: Any, offset: int, *, zero_width_left: bool) -> tuple[Any | None, Any | None]:
+    """run を run 内の文字オフセットで左右 2 つに分割する（w:rPr は両側へ複製、空になった側は None）。
+
+    境界ちょうどにある幅 0 の要素は `zero_width_left` の側へ置き、削除範囲の外へ残す。
+    """
+    left, right = copy.deepcopy(run), copy.deepcopy(run)
+    left_children, right_children = list(left), list(right)
+    drop_left: list[int] = []
+    drop_right: list[int] = []
+    position = 0
+    for index, child in enumerate(run):
+        if child.tag == _W_RPR:
+            continue
+        length = len(_docx_child_text(child))
+        if length == 0:
+            goes_left = position < offset or (position == offset and zero_width_left)
+            (drop_right if goes_left else drop_left).append(index)
+        elif position + length <= offset:
+            drop_right.append(index)
+        elif position >= offset:
+            drop_left.append(index)
+        else:
+            cut = offset - position
+            text = left_children[index].text or ""
+            _set_docx_text(left_children[index], text[:cut])
+            _set_docx_text(right_children[index], text[cut:])
+        position += length
+    for index in reversed(drop_left):
+        left.remove(left_children[index])
+    for index in reversed(drop_right):
+        right.remove(right_children[index])
+    return (left if _has_run_content(left) else None, right if _has_run_content(right) else None)
+
+
+def _needs_split(run_span: _RunSpan, boundary: int, *, zero_width_left: bool) -> bool:
+    if run_span.start == run_span.end:
+        return False
+    if run_span.start < boundary < run_span.end:
+        return True
+    edge = run_span.start if zero_width_left else run_span.end
+    if boundary != edge:
+        return False
+    return any(
+        c_start == c_end == boundary and child.tag != _W_RPR for child, c_start, c_end in _iter_run_children(run_span)
+    )
+
+
+def _isolate_docx_span(writer: _RedlineWriter, p_elem: Any, start: int, end: int) -> None:
+    """[start, end) の境界で run を分割し、範囲内の文字が run 単位で丸ごと含まれる状態にする。"""
+    for boundary, zero_width_left in ((start, True), (end, False)):
+        for run_span in _docx_runs(p_elem):
+            if not _needs_split(run_span, boundary, zero_width_left=zero_width_left):
+                continue
+            left, right = _split_docx_run(run_span.run, boundary - run_span.start, zero_width_left=zero_width_left)
+            if right is not None and left is not None:
+                writer.renumber_revision_marks(right)
+            for piece in (left, right):
+                if piece is not None:
+                    run_span.run.addprevious(piece)
+            run_span.run.getparent().remove(run_span.run)
+
+
+def _runs_within(p_elem: Any, start: int, end: int) -> list[Any]:
+    """分割済みの段落で [start, end) に含まれる run（範囲内部の幅 0 の run を含む）を文書順に返す。"""
+    return [
+        run_span.run
+        for run_span in _docx_runs(p_elem)
+        if (run_span.end > run_span.start and start <= run_span.start and run_span.end <= end)
+        or (run_span.end == run_span.start and start < run_span.start < end)
+    ]
+
+
+def _wrap_runs(writer: _RedlineWriter, runs: list[Any], tag: Literal["w:del", "w:ins"]) -> list[Any]:
+    """隣接する run をまとめて w:del / w:ins で包む（w:del 内の w:t は w:delText へ変換）。"""
+    wrappers: list[Any] = []
+    current: Any | None = None
+    for run in runs:
+        if current is None or run.getprevious() is not current:
+            current = writer.revision(tag)
+            run.addprevious(current)
+            wrappers.append(current)
+        current.append(run)
+        if tag == "w:del":
+            for t_elem in run.findall(_W_TEXT):
+                t_elem.tag = _w("delText")
+    return wrappers
+
+
+def _inserted_run(writer: _RedlineWriter, template_run: Any | None, text: str) -> Any:
+    """隣接 run の書式（w:rPr、書式変更履歴は除く）を引き継いだ w:ins 付きの新規 run を作る。"""
+    from docx.oxml import OxmlElement
+
+    run = OxmlElement("w:r")
+    template_rpr = template_run.find(_W_RPR) if template_run is not None else None
+    if template_rpr is not None:
+        r_pr = copy.deepcopy(template_rpr)
+        for change in r_pr.findall(_w("rPrChange")):
+            r_pr.remove(change)
+        run.append(r_pr)
+    t_elem = OxmlElement("w:t")
+    _set_docx_text(t_elem, text)
+    run.append(t_elem)
+    insertion = writer.revision("w:ins")
+    insertion.append(run)
+    return insertion
+
+
+def _redline_docx_edit(writer: _RedlineWriter, p_elem: Any, edit: _PlannedEdit, finding: ReviewFinding) -> bool:
+    """1 件の採用指摘を段落へ変更履歴（削除・挿入）+ 根拠コメントとして書き込む（巻き込み不能なら False）。
+
+    削除は指摘範囲の run を w:del で包み、置換文字列・根拠確認マーカーは範囲直後へ w:ins として挿入する。
+    コメント範囲は削除・挿入の全体（マーカーの場合は原文 + マーカー）を覆う。
+    """
+    start, end = edit.claim_start, edit.claim_end
+    deleting = edit.op_end > edit.op_start
+    if not _redline_span_is_safe(p_elem, start, end):
+        return False
+    _isolate_docx_span(writer, p_elem, start, end)
+    span_runs = _runs_within(p_elem, start, end)
+    if deleting and not span_runs:
+        return False
+
+    # 範囲内に run がない点挿入・点コメントは、境界で終わる run の直後（なければ境界から始まる run の直前）へ置く
+    place_after: Any | None = span_runs[-1] if span_runs else None
+    place_before: Any | None = None
+    if place_after is None:
+        runs = _docx_runs(p_elem)
+        place_after = next((rs.run for rs in reversed(runs) if rs.end == start and rs.end > rs.start), None)
+        if place_after is None:
+            place_before = next((rs.run for rs in runs if rs.start == start and rs.end > rs.start), None)
+        if place_after is None and place_before is None:
+            return False
+
+    def _place(element: Any) -> None:
+        if place_after is not None:
+            place_after.addnext(element)
+        else:
+            place_before.addprevious(element)
+
+    template = next(
+        (run for run in span_runs if run.find(_W_TEXT) is not None),
+        place_after if place_after is not None else place_before,
+    )
+    marked = _wrap_runs(writer, span_runs, "w:del") if deleting else list(span_runs)
+    if edit.text:
+        insertion = _inserted_run(writer, template, edit.text)
+        if marked:
+            marked[-1].addnext(insertion)
+        else:
+            _place(insertion)
+        marked.append(insertion)
+
+    range_start, range_end, reference_run = writer.comment_markers(writer.add_comment(finding))
+    if marked:
+        marked[0].addprevious(range_start)
+        marked[-1].addnext(range_end)
+    else:
+        _place(range_start)
+        range_start.addnext(range_end)
+    range_end.addnext(reference_run)
+    return True
+
+
+def _mark_paragraph_inserted(writer: _RedlineWriter, p_elem: Any) -> Any | None:
+    """追記段落の run と段落記号を挿入として記録し、run を包んだ w:ins（run がなければ None）を返す。"""
+    from docx.oxml import OxmlElement
+
+    wrappers = _wrap_runs(writer, list(p_elem.xpath("w:r")), "w:ins")
+    p_pr = p_elem.get_or_add_pPr()
+    para_rpr = p_pr.find(_W_RPR)
+    if para_rpr is None:
+        para_rpr = OxmlElement("w:rPr")
+        successor = next((child for child in p_pr if child.tag in {_w("sectPr"), _w("pPrChange")}), None)
+        if successor is not None:
+            successor.addprevious(para_rpr)
+        else:
+            p_pr.append(para_rpr)
+    para_rpr.insert(0, writer.revision("w:ins"))
+    return wrappers[-1] if wrappers else None
+
+
+def _append_redline_notes(writer: _RedlineWriter, session: _DocxDocumentSession, plan: _PatchPlan) -> int:
+    """文書全体の採用指摘（必須記載の追記等）を、挿入として記録した追記段落 + 根拠コメントで末尾へ加える。"""
+    body = session.document.element.body
+    existing = len(body.xpath("w:p"))
+    appended = session.append_notes(plan.notes)
+    new_paragraphs = body.xpath("w:p")[existing:]
+    insertions = [_mark_paragraph_inserted(writer, p_elem) for p_elem in new_paragraphs]
+    # 先頭は見出し段落。以降の各段落が notes の 1 件ずつに対応する
+    for (finding_id, _), insertion in zip(plan.notes, insertions[1:], strict=True):
+        finding = plan.findings_by_id.get(finding_id)
+        if finding is None or insertion is None:
+            continue
+        range_start, range_end, reference_run = writer.comment_markers(writer.add_comment(finding))
+        insertion.insert(0, range_start)
+        insertion.append(range_end)
+        insertion.append(reference_run)
+    return appended
+
+
+def _redline_session(
+    session: _DocxDocumentSession,
+    original_document: str,
+    findings: list[ReviewFinding],
+    *,
+    author: str,
+    timestamp_iso: str,
+) -> OfficePatchResult:
+    plan = _plan_patch(session, original_document, findings)
+    reserved_comments = sum(len(edits) for edits in plan.edits_by_target.values()) + len(plan.notes)
+    writer = _RedlineWriter(
+        session.document,
+        author=author,
+        timestamp=_redline_timestamp(timestamp_iso),
+        reserved_comments=reserved_comments,
+    )
+    patched_ids: list[str] = []
+    unmapped_ids = list(plan.unmapped_ids)
+    for target_index, edits in plan.edits_by_target.items():
+        target = session.targets[target_index]
+        for edit in edits:
+            finding = plan.findings_by_id[edit.finding_id]
+            if isinstance(target, _DocxParagraphTarget) and _redline_docx_edit(writer, target.p_elem, edit, finding):
+                patched_ids.append(edit.finding_id)
+            else:
+                unmapped_ids.append(edit.finding_id)
+
+    appended = _append_redline_notes(writer, session, plan) if plan.notes else 0
+    patched_ids.extend(finding_id for finding_id, _ in plan.notes)
+    return OfficePatchResult(
+        patched_bytes=session.save(),
+        ext=".docx",
+        media_type=OFFICE_MEDIA_TYPES[".docx"],
+        patched_finding_ids=sorted(patched_ids),
+        conflicted_finding_ids=sorted(plan.conflicted_ids),
+        skipped_formula_finding_ids=sorted(plan.skipped_formula_ids),
+        unmapped_finding_ids=sorted(unmapped_ids),
+        appended_notes=appended,
+    )
+
+
+def patch_docx_redline(
+    raw_bytes: bytes,
+    original_document: str,
+    findings: list[ReviewFinding],
+    *,
+    author: str = DEFAULT_REDLINE_AUTHOR,
+    timestamp_iso: str = "",
+) -> OfficePatchResult:
+    """採用済み指摘を Word 原本へ変更履歴（w:del / w:ins）と根拠コメント付きで書き込んだ .docx を返す。
+
+    `patch_office_binary` と同じ対応付け・別名参照・衝突判定を使い、段落スタイル・非対象 run・既存コメントを保持する。
+    ブロッキング処理のため、非同期コンテキストからは asyncio.to_thread で呼び出すこと。
+    """
+    _validate_office_input(raw_bytes, ".docx")
+    try:
+        session = _open_aligned_docx_session(raw_bytes, original_document)
+        return _redline_session(session, original_document, findings, author=author, timestamp_iso=timestamp_iso)
+    except ValueError:
+        raise
+    except Exception as exc:
+        logger.warning("Word 変更履歴の出力に失敗しました: %s", exc)
+        raise ValueError(f"Word 変更履歴の出力に失敗しました: {exc}") from exc
+
+
+def build_text_docx_redline_result(
+    case: ReviewCase,
+    *,
+    author: str = DEFAULT_REDLINE_AUTHOR,
+    timestamp_iso: str = "",
+) -> OfficePatchResult:
+    """原本 .docx を持たない案件の原文から Word 文書を生成し、採用済み指摘を変更履歴 + コメントで書き込む。"""
+    try:
+        session = _TextDocxSession(
+            case.original_document,
+            title=f"{case.title}（Word 変更履歴付き修正案）",
+            subtitle=f"案件 ID: {case.case_id} / Domain Pack: {case.domain_id} v{case.pack_version} / リビジョン: {case.revision}",
+        )
+        return _redline_session(
+            session,
+            case.original_document,
+            case.findings,
+            author=author,
+            timestamp_iso=timestamp_iso,
+        )
+    except ValueError:
+        raise
+    except Exception as exc:
+        logger.warning("Word 変更履歴（テキスト原稿）の生成に失敗しました: %s", exc)
+        raise ValueError(f"Word 変更履歴の生成に失敗しました: {exc}") from exc
+
+
+def build_text_docx_redline(
+    case: ReviewCase,
+    *,
+    author: str = DEFAULT_REDLINE_AUTHOR,
+    timestamp_iso: str = "",
+) -> bytes:
+    """原文テキストから変更履歴 + コメント付き .docx のバイト列を生成する。"""
+    return build_text_docx_redline_result(case, author=author, timestamp_iso=timestamp_iso).patched_bytes

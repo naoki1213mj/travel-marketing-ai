@@ -410,3 +410,41 @@ def test_golden_benchmark_is_perfect_for_every_pack(domain_id: str) -> None:
     assert report.recall == 1.0
     assert report.precision == 1.0
     assert report.false_positive_rate == 0.0
+
+
+class TestPhase35FalsePositivesAndNormalization:
+    """不動産 RE-001 の施設用語誤検出防止と、全角・互換文字の正規化照合。"""
+
+    @pytest.mark.parametrize(
+        "document",
+        ["モデルルームは完全予約制です。", "共用部は完全分煙・完全禁煙のラウンジ、完全バリアフリー設計。", "完全週休2日制の管理体制"],
+    )
+    def test_re001_ignores_ordinary_facility_terms(self, document: str) -> None:
+        assert "RE-001" not in _detected_rule_ids("real_estate", document)
+
+    def test_re001_still_flags_unsupported_superlatives(self) -> None:
+        pack = get_domain_pack("real_estate")
+        assert pack is not None
+        findings, _ = evaluate_document_deterministic(pack, "駅近の完全な住環境、完全保証付き。完全予約制の見学会。")
+        assert [f.original_excerpt for f in findings if f.rule_id == "RE-001"] == ["完全", "完全"]
+
+    def test_expanded_compatibility_characters_map_back_to_exact_original_span(self) -> None:
+        pack = get_domain_pack("real_estate")
+        assert pack is not None
+        line = "地域で業界№1・業界Ｎｏ．１の特選住戸"
+        findings, _ = evaluate_document_deterministic(pack, line)
+        re001 = [f for f in findings if f.rule_id == "RE-001"]
+        assert [f.original_excerpt for f in re001] == ["業界№1", "業界Ｎｏ．１", "特選"]
+        assert all(line[f.match_start : f.match_end] == f.original_excerpt for f in re001)
+
+    def test_halfwidth_voiced_kana_maps_composed_char_to_both_original_chars(self) -> None:
+        from src.workbench import map_normalized_span, normalize_for_match_with_map
+
+        norm, starts, ends = normalize_for_match_with_map("ｶﾞｲﾄﾞ")
+        assert norm == "ガイド"
+        assert map_normalized_span(starts, ends, 0, 1) == (0, 2)
+        assert map_normalized_span(starts, ends, 2, 3) == (3, 5)
+
+    def test_fullwidth_creation_date_satisfies_required_item(self) -> None:
+        document = _INS_COMPLETE.replace("（2026年12月作成）", "（作成日：２０２６／１２／０１）")
+        assert _required_issue("insurance_fin", document, "INS-REQ-001") is None

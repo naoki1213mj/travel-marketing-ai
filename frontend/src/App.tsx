@@ -1,7 +1,8 @@
-import { Download, PlusCircle } from 'lucide-react'
-import { useEffect, useState, type MouseEvent } from 'react'
+import { Download, Network, PlusCircle } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react'
 import { ApprovalBanner } from './components/ApprovalBanner'
 import { ArtifactTabs } from './components/ArtifactTabs'
+import { AzureArchitectureModal, type ArchitectureSummary } from './components/AzureArchitectureModal'
 import { BrochurePreview } from './components/BrochurePreview'
 import { ConversationHistory } from './components/ConversationHistory'
 import { EvaluationPanel } from './components/EvaluationPanel'
@@ -32,6 +33,7 @@ import { fetchCapabilities, isCapabilityAvailable } from './lib/capabilities'
 import { exportAllAsJson, exportBrochureHtml, exportPlanMarkdown } from './lib/export'
 import { buildPlanVersions } from './lib/plan-versions'
 import { classifyVideoWorkflowStatus, extractVideoStatusMessage, extractVideoUrl } from './lib/video-status'
+import { fetchArchitectureSummary, type ReviewCase } from './lib/workbench-client'
 
 
 const AGENT_STEP_KEY: Record<string, string> = {
@@ -93,6 +95,25 @@ function App() {
     setAppMode(nextMode)
   }
 
+  // Azure 構成図モーダル: ?arch=open で初期表示（デモ・動画共有用）。構成サマリは初回表示時に 1 度だけ取得する
+  const [architectureOpen, setArchitectureOpen] = useState(
+    () => new URLSearchParams(window.location.search).get('arch')?.trim().toLowerCase() === 'open',
+  )
+  const [architectureSummary, setArchitectureSummary] = useState<ArchitectureSummary | null>(null)
+  const [activeWorkbenchCase, setActiveWorkbenchCase] = useState<ReviewCase | null>(null)
+  const architectureSummaryRequestRef = useRef<Promise<void> | null>(null)
+  const openArchitecture = useCallback(() => setArchitectureOpen(true), [])
+  const closeArchitecture = useCallback(() => setArchitectureOpen(false), [])
+
+  useEffect(() => {
+    if (!architectureOpen || managerPortalRequest || architectureSummaryRequestRef.current) return
+    architectureSummaryRequestRef.current = fetchArchitectureSummary().then((summary) => {
+      setArchitectureSummary(summary)
+      // 取得できなかった場合は次回表示時に再試行する
+      if (!summary) architectureSummaryRequestRef.current = null
+    })
+  }, [architectureOpen, managerPortalRequest])
+
   // SPA のビュー切替・言語切替に合わせてタブタイトルを更新する (WCAG 2.4.2)
   useEffect(() => {
     const viewTitle = managerPortalRequest
@@ -121,9 +142,10 @@ function App() {
   } | null>(null)
   const [draftSourceConversationId, setDraftSourceConversationId] = useState<string | null>(null)
 
-  // Esc キーでリセット
+  // Esc キーでリセット（モーダルを閉じる Esc では会話をリセットしない）
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      if (document.querySelector('dialog[open]')) return
       if (e.key === 'Escape' && state.status === 'completed') reset()
     }
     window.addEventListener('keydown', handler)
@@ -503,6 +525,16 @@ function App() {
                 <span>{t('action.new_conversation')}</span>
               </button>
             )}
+            <button
+              type="button"
+              aria-haspopup="dialog"
+              onClick={openArchitecture}
+              title={t('app.architecture.open_hint')}
+              className="inline-flex items-center gap-2 rounded-full border border-[var(--panel-border)] bg-[var(--panel-bg)] px-3 py-2 text-xs font-medium text-[var(--text-secondary)] transition hover:border-[var(--accent)]/40 hover:bg-[var(--panel-strong)] hover:text-[var(--text-primary)]"
+            >
+              <Network className="h-4 w-4" aria-hidden="true" />
+              <span>{t('app.architecture.open')}</span>
+            </button>
             <LanguageSwitcher locale={locale} onChange={setLocale} t={t} />
             <ThemeToggle theme={theme} onChange={setTheme} t={t} />
           </div>
@@ -512,7 +544,13 @@ function App() {
       <main id="main-content" tabIndex={-1} className="mt-4 flex flex-1 flex-col focus:outline-none">
       {workbenchMounted && (
         <div className={appMode === 'workbench' ? 'flex flex-1 flex-col' : 'hidden'}>
-          <ReviewWorkbench initialDomainId={initialWorkbenchDomain} active={appMode === 'workbench'} t={t} />
+          <ReviewWorkbench
+            initialDomainId={initialWorkbenchDomain}
+            active={appMode === 'workbench'}
+            t={t}
+            onActiveCaseChange={setActiveWorkbenchCase}
+            onOpenArchitecture={openArchitecture}
+          />
         </div>
       )}
       <div className={appMode === 'pipeline' ? 'grid flex-1 gap-4 xl:grid-cols-[minmax(0,1.08fr)_minmax(360px,0.92fr)]' : 'hidden'}>
@@ -877,6 +915,14 @@ function App() {
       </div>
       </main>
       </div>
+      <AzureArchitectureModal
+        open={architectureOpen}
+        onClose={closeArchitecture}
+        appMode={appMode}
+        activeCase={appMode === 'workbench' ? activeWorkbenchCase : null}
+        architectureSummary={architectureSummary}
+        locale={locale}
+      />
     </div>
   )
 }

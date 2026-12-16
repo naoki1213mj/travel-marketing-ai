@@ -2,11 +2,13 @@ import { fireEvent, render, screen, within } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
+import type { ReviewCase } from './lib/workbench-client'
 
 const mockUseSSE = vi.fn()
 const mockVoiceInputProps = vi.fn()
 const mockVideoPreviewProps = vi.fn()
 const mockRefineChatProps = vi.fn()
+const mockFetchArchitectureSummary = vi.fn(async (): Promise<Record<string, unknown> | null> => null)
 
 vi.mock('./hooks/useSSE', () => ({
   useSSE: () => mockUseSSE(),
@@ -197,10 +199,53 @@ vi.mock('./components/VoiceInput', () => ({
 }))
 vi.mock('./components/WorkflowAccordion', () => ({ WorkflowAccordion: () => null }))
 vi.mock('./components/ReviewWorkbench', () => ({
-  ReviewWorkbench: ({ active }: { active?: boolean }) => (
-    <div data-testid="review-workbench" data-active={String(active)} />
+  ReviewWorkbench: ({
+    active,
+    onActiveCaseChange,
+    onOpenArchitecture,
+  }: {
+    active?: boolean
+    onActiveCaseChange?: (activeCase: ReviewCase | null) => void
+    onOpenArchitecture?: () => void
+  }) => (
+    <div data-testid="review-workbench" data-active={String(active)}>
+      <button type="button" onClick={() => onActiveCaseChange?.(mockWorkbenchCase)}>
+        mock-open-case
+      </button>
+      <button type="button" onClick={onOpenArchitecture}>
+        mock-open-architecture
+      </button>
+    </div>
   ),
 }))
+vi.mock('./lib/workbench-client', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./lib/workbench-client')>()),
+  fetchArchitectureSummary: () => mockFetchArchitectureSummary(),
+}))
+
+const mockWorkbenchCase: ReviewCase = {
+  case_id: 'case-arch',
+  domain_id: 'travel',
+  pack_version: '1.0.0',
+  revision: 3,
+  title: '春の沖縄キャンペーン',
+  source_filename: 'plan.docx',
+  original_document: '本文',
+  revised_document: '',
+  custom_regulations: '',
+  status: 'reviewed',
+  evidence_sources: [
+    { source: 'pack_rule', state: 'deterministic', title: '旅行 Pack ルールセット v1.0.0', excerpt: '', used_in_verdict: true },
+  ],
+  findings: [],
+  last_diff: '',
+  apply_audit: null,
+  storage_backend: 'cosmos',
+  has_preserved_source_binary: true,
+  source_binary_ext: 'docx',
+  created_at: '2026-12-16T00:00:00+00:00',
+  updated_at: '2026-12-16T00:00:00+00:00',
+}
 
 function buildState(overrides: Record<string, unknown>) {
   return {
@@ -248,6 +293,74 @@ describe('App', () => {
     mockVoiceInputProps.mockClear()
     mockVideoPreviewProps.mockClear()
     mockRefineChatProps.mockClear()
+    mockFetchArchitectureSummary.mockClear()
+  })
+
+  it('opens the Azure architecture modal from the header in both modes and highlights the live workbench case path', async () => {
+    mockUseSSE.mockReturnValue({
+      state: buildState({}),
+      sendMessage: vi.fn(),
+      approve: vi.fn(),
+      reset: vi.fn(),
+      restoreVersion: vi.fn(),
+      updateSettings: vi.fn(),
+      restoreConversation: vi.fn(),
+      saveEvaluation: vi.fn(),
+    })
+    mockFetchArchitectureSummary.mockResolvedValueOnce({ storage_backend: 'cosmos', default_model: 'arch-test-model' })
+
+    render(<App />)
+    const dialog = document.querySelector('dialog.arch-modal') as HTMLDialogElement
+    const openButton = screen.getByRole('button', { name: 'app.architecture.open' })
+    expect(dialog).not.toHaveAttribute('open')
+    // 構成サマリはモーダルを開くまで取得しない
+    expect(mockFetchArchitectureSummary).not.toHaveBeenCalled()
+
+    fireEvent.click(openButton)
+    expect(dialog).toHaveAttribute('open')
+    const modal = screen.getByRole('dialog', { name: 'Azure 構成と処理の流れ' })
+    expect(await within(modal).findByText('arch-test-model')).toBeInTheDocument()
+    expect(within(modal).queryByText('今回の審査で実際に使った経路')).not.toBeInTheDocument()
+    fireEvent.click(within(modal).getByRole('button', { name: 'アーキテクチャ図を閉じる' }))
+    expect(dialog).not.toHaveAttribute('open')
+
+    // ワークベンチで案件を開いた状態では、今回の案件の実経路を示す
+    fireEvent.click(within(screen.getByRole('navigation', { name: 'mode.nav_label' })).getByRole('button', { name: 'mode.workbench' }))
+    fireEvent.click(screen.getByRole('button', { name: 'mock-open-case' }))
+    fireEvent.click(screen.getByRole('button', { name: 'app.architecture.open' }))
+    expect(dialog).toHaveAttribute('open')
+    const liveModal = screen.getByRole('dialog', { name: 'Azure 構成と処理の流れ' })
+    expect(within(liveModal).getByText('今回の審査で実際に使った経路')).toBeInTheDocument()
+    expect(within(liveModal).getByText('案件「春の沖縄キャンペーン」 rev.3')).toBeInTheDocument()
+    fireEvent.click(within(liveModal).getByRole('button', { name: 'アーキテクチャ図を閉じる' }))
+
+    // 根拠ソース欄（ワークベンチ）からも同じモーダルを開ける
+    fireEvent.click(screen.getByRole('button', { name: 'mock-open-architecture' }))
+    expect(dialog).toHaveAttribute('open')
+    expect(mockFetchArchitectureSummary).toHaveBeenCalledTimes(1)
+  })
+
+  it('auto-opens the architecture modal from the ?arch=open query parameter', () => {
+    mockUseSSE.mockReturnValue({
+      state: buildState({}),
+      sendMessage: vi.fn(),
+      approve: vi.fn(),
+      reset: vi.fn(),
+      restoreVersion: vi.fn(),
+      updateSettings: vi.fn(),
+      restoreConversation: vi.fn(),
+      saveEvaluation: vi.fn(),
+    })
+    const originalUrl = window.location.href
+    window.history.replaceState({}, '', '/?arch=open')
+    try {
+      render(<App />)
+      expect(document.querySelector('dialog.arch-modal')).toHaveAttribute('open')
+      expect(screen.getByRole('dialog', { name: 'Azure 構成と処理の流れ' })).toBeInTheDocument()
+      expect(mockFetchArchitectureSummary).toHaveBeenCalledTimes(1)
+    } finally {
+      window.history.replaceState({}, '', originalUrl)
+    }
   })
 
   it('provides a skip link, a single main landmark, aria-current mode navigation, and per-view titles', () => {

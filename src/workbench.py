@@ -1,10 +1,11 @@
 """既存資料持ち込み型「根拠付き審査・差分修正ワークベンチ」のコアエンジン。
 
-- 多形式ファイル抽出 (.txt / .md / .docx / .pptx / .xlsx / .pdf)
+- 多形式ファイル抽出 (.txt / .md / .docx / .pptx / .xlsx / .pdf) と審査カバレッジの明示
 - 判定前グラウンディング（Pack 規程 + 顧客独自規程 + 任意で Foundry IQ）
+- 全角・互換文字の NFKC 正規化照合（原文オフセットへ写像して局所パッチの精度を維持）
 - 構造化指摘 (ReviewFinding) の生成と 1 件単位の採否管理
-- 全文再生成を行わない決定的・局所差分パッチ適用
-- 実務向け Office 出力 (指摘対応表 .xlsx / 修正版＆審査記録 .docx / .md)
+- 全文再生成を行わない決定的・局所差分パッチ適用と修正版の非破壊再検査
+- 実務向け Office 出力 (指摘対応表 .xlsx / 修正版＆審査記録 .docx / Word 変更履歴 .docx / .md)
 """
 
 from __future__ import annotations
@@ -17,11 +18,14 @@ import json
 import logging
 import re
 import time
+import unicodedata
 import uuid
 import zipfile
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -31,6 +35,7 @@ from src.workbench_binary_store import (
     PreparedSourceBinary,
     apply_binary_result_to_case,
     clear_sqlite_binaries_sync,
+    delete_case_and_binary_sync,
     load_source_binary_sync,
     prepare_source_binary,
     safe_source_filename,
@@ -42,7 +47,15 @@ from src.workbench_export import (
     export_case_pptx,
     export_case_xlsx,
 )
-from src.workbench_office_patch import OfficePatchResult, iter_docx_physical_cells, patch_office_binary
+from src.workbench_office_patch import (
+    DEFAULT_REDLINE_AUTHOR,
+    OfficePatchResult,
+    build_text_docx_redline,
+    build_text_docx_redline_result,
+    iter_docx_physical_cells,
+    patch_docx_redline,
+    patch_office_binary,
+)
 from src.workbench_store import (
     ItemTooLargeError,
     StorageUnavailableError,
@@ -67,6 +80,7 @@ MAX_EXCEL_COLS = 100
 MAX_EXCEL_TOTAL_CELLS = 200_000
 MAX_FINDINGS = 500
 MAX_HITS_PER_RULE = 50
+MAX_UNVERIFIED_CUSTOM_RULES = 500
 SUPPORTED_EXTENSIONS = {".txt", ".md", ".markdown", ".docx", ".pptx", ".xlsx", ".pdf"}
 
 _XML_ILLEGAL_CONTROL_RE = re.compile(r"[\x00-\x08\x0c\x0e-\x1f\x7f\ufffe\uffff]")
@@ -196,6 +210,43 @@ class OfficePatchAuditSummary(BaseModel):
         )
 
 
+class ReviewCoverageSummary(BaseModel):
+    """審査で実際に読めた範囲・読めなかった範囲（画像のみのページ等）と持ち込み規程の自動判定率を正直に示す。"""
+
+    source_format: str = "text"  # docx | pptx | xlsx | pdf | md | txt | text
+    source_size_bytes: int = 0
+    total_chars: int = 0
+    total_lines: int = 0
+    unit_label: str = "行"
+    total_units: int = 0
+    extracted_units: int = 0
+    empty_or_image_only_units: int = 0
+    preserved_original_available: bool = False
+    preserved_original_reason: str = ""
+    custom_rule_total: int = 0
+    custom_rule_auto_evaluated: int = 0
+    custom_rule_manual_count: int = 0
+    exclusions: list[str] = Field(default_factory=list)
+
+
+class RecheckSummary(BaseModel):
+    """修正版（第 2 稿）を決定的ルールで再検査した結果と、前回指摘との突合（解消・残存・新規）。
+
+    AI 文脈審査（llm_contextual）の指摘は決定的再検査で再現しないため突合対象から除外し、件数だけを記録する。
+    """
+
+    target_source: Literal["original", "revised"]
+    previous_finding_count: int
+    resolved_count: int
+    remaining_count: int
+    new_count: int
+    resolved_finding_ids: list[str] = Field(default_factory=list)
+    remaining_finding_ids: list[str] = Field(default_factory=list)
+    new_finding_ids: list[str] = Field(default_factory=list)
+    excluded_llm_finding_count: int = 0
+    checked_at: str
+
+
 class ReviewCase(BaseModel):
     """案件中心の審査・修正ケース。"""
 
@@ -221,6 +272,9 @@ class ReviewCase(BaseModel):
     apply_audit: ApplyAuditSummary | None = None
     office_patch_audit: OfficePatchAuditSummary | None = None
     approval_history: list[ApprovalRecord] = Field(default_factory=list)
+    coverage: ReviewCoverageSummary | None = None
+    recheck_summary: RecheckSummary | None = None
+    revised_recheck_findings: list[ReviewFinding] = Field(default_factory=list)
     created_at: str
     updated_at: str
 
@@ -255,8 +309,11 @@ def _check_ooxml_zip_safety(raw: bytes) -> None:
         raise ValueError("ファイルの展開後サイズが安全上限（50MB）を超えています。")
 
 
-def _extract_docx_text(raw: bytes) -> str:
-    """Word 文書の段落・表を文書内の出現順序そのままに抽出する。"""
+def _extract_docx_text(raw: bytes) -> tuple[str, int, int]:
+    """Word 文書の段落・表を文書内の出現順序そのままに抽出する。
+
+    戻り値: (抽出テキスト, 本文の段落・表の総数, テキストを抽出できた段落・表の数)
+    """
     from docx import Document
     from docx.table import Table
     from docx.text.paragraph import Paragraph
@@ -265,17 +322,22 @@ def _extract_docx_text(raw: bytes) -> str:
     doc = Document(io.BytesIO(raw))
     lines: list[str] = []
     table_count = 0
+    total_units = 0
+    extracted_units = 0
     body = doc.element.body
     if body is None:
-        return ""
+        return "", 0, 0
 
     for child in body.iterchildren():
         tag = child.tag.rsplit("}", 1)[-1]
         if tag == "p":
+            total_units += 1
             text = Paragraph(child, doc).text.strip()
             if text:
                 lines.append(text)
+                extracted_units += 1
         elif tag == "tbl":
+            total_units += 1
             table = Table(child, doc)
             table_rows: list[str] = []
             for row in table.rows:
@@ -285,9 +347,10 @@ def _extract_docx_text(raw: bytes) -> str:
                     table_rows.append(" | ".join(cells))
             if table_rows:
                 table_count += 1
+                extracted_units += 1
                 lines.append(f"[表 {table_count}]")
                 lines.extend(table_rows)
-    return "\n".join(lines)
+    return "\n".join(lines), total_units, extracted_units
 
 
 def _extract_pptx_shape(shape: object, lines: list[str]) -> None:
@@ -308,31 +371,39 @@ def _extract_pptx_shape(shape: object, lines: list[str]) -> None:
             _extract_pptx_shape(child_shape, lines)
 
 
-def _extract_pptx_text(raw: bytes) -> str:
+def _extract_pptx_text(raw: bytes) -> tuple[str, int, int]:
+    """戻り値: (抽出テキスト, スライド総数, テキストを抽出できたスライド数)。"""
     from pptx import Presentation
 
     _check_ooxml_zip_safety(raw)
     prs = Presentation(io.BytesIO(raw))
     lines: list[str] = []
+    total_units = 0
+    extracted_units = 0
     for s_idx, slide in enumerate(prs.slides, 1):
+        total_units += 1
         slide_lines: list[str] = []
         for shape in slide.shapes:
             _extract_pptx_shape(shape, slide_lines)
         if slide_lines:
+            extracted_units += 1
             lines.append(f"## [スライド {s_idx}]")
             lines.extend(slide_lines)
             lines.append("")
-    return "\n".join(lines).strip()
+    return "\n".join(lines).strip(), total_units, extracted_units
 
 
-def _extract_xlsx_text(raw: bytes) -> str:
+def _extract_xlsx_text(raw: bytes) -> tuple[str, int, int]:
+    """戻り値: (抽出テキスト, シート総数, テキストを抽出できたシート数)。"""
     from openpyxl import load_workbook
 
     _check_ooxml_zip_safety(raw)
     wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
     lines: list[str] = []
     total_visited_cells = 0
+    extracted_units = 0
     try:
+        total_units = len(wb.sheetnames)
         for sheet_name in wb.sheetnames:
             ws = wb[sheet_name]
             decl_rows = ws.max_row or 0
@@ -375,30 +446,112 @@ def _extract_xlsx_text(raw: bytes) -> str:
                         )
                     sheet_lines.append(" | ".join(cells))
             if sheet_lines:
+                extracted_units += 1
                 lines.append(f"## [シート: {sheet_name}]")
                 lines.extend(sheet_lines)
                 lines.append("")
     finally:
         wb.close()
-    return "\n".join(lines).strip()
+    return "\n".join(lines).strip(), total_units, extracted_units
 
 
-def _extract_pdf_text(raw: bytes) -> str:
+def _extract_pdf_text(raw: bytes) -> tuple[str, int, int]:
+    """戻り値: (抽出テキスト, ページ総数, テキストを抽出できたページ数)。スキャン画像のみのページは抽出できない。"""
     from pypdf import PdfReader
 
     reader = PdfReader(io.BytesIO(raw))
     lines: list[str] = []
+    total_units = 0
+    extracted_units = 0
     for p_idx, page in enumerate(reader.pages, 1):
+        total_units += 1
         text = (page.extract_text() or "").strip()
         if text:
+            extracted_units += 1
             lines.append(f"## [ページ {p_idx}]")
             lines.append(text)
             lines.append("")
-    return "\n".join(lines).strip()
+    return "\n".join(lines).strip(), total_units, extracted_units
 
 
-def extract_text_from_bytes(filename: str, raw: bytes, *, max_chars: int = MAX_DOCUMENT_CHARS) -> str:
-    """アップロードされたファイルからプレーンテキストを安全に抽出する（切り捨てず超過は拒否）。"""
+def _decode_text_upload(raw: bytes) -> str:
+    """UTF-8（BOM 付き含む）→ Shift_JIS (cp932) の順に厳密デコードし、両方失敗した場合だけ置換デコードする。"""
+    for encoding in ("utf-8-sig", "cp932"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+_TEXT_COVERAGE_EXCLUSION = (
+    "テキスト入力のため Office 原本書式維持出力は対象外です（Word 変更履歴・監査 Excel/Word/PPTX 出力は利用可）"
+)
+# source_format → (審査単位の表示名, 自動抽出・自動修正の対象外範囲)
+_COVERAGE_PROFILES: dict[str, tuple[str, str]] = {
+    "docx": ("段落・表", "Word のヘッダー・フッター・脚注・図形/画像内テキストは自動抽出および自動修正の対象外です"),
+    "pptx": ("スライド", "スライド内の画像に埋め込まれた文字・一部 SmartArt / グラフ注記は自動抽出の対象外です"),
+    "xlsx": (
+        "シート",
+        "数式セルは計算ロジック保護のため自動書き換えを行いません（警告として報告）。図形・画像内テキストは対象外です",
+    ),
+    "pdf": ("ページ", "スキャン画像のみのページは OCR 未実行のため審査対象外です。PDF 原本への直接書き戻しは非対応です"),
+}
+_EXT_TO_SOURCE_FORMAT = {
+    ".txt": "txt",
+    ".md": "md",
+    ".markdown": "md",
+    ".docx": "docx",
+    ".pptx": "pptx",
+    ".xlsx": "xlsx",
+    ".pdf": "pdf",
+}
+_OFFICE_EXTRACTORS = {
+    ".docx": _extract_docx_text,
+    ".pptx": _extract_pptx_text,
+    ".xlsx": _extract_xlsx_text,
+    ".pdf": _extract_pdf_text,
+}
+
+
+def _source_format_for_filename(filename: str) -> str:
+    return _EXT_TO_SOURCE_FORMAT.get(Path(filename or "").suffix.lower(), "text")
+
+
+def _build_coverage(
+    source_format: str,
+    text: str,
+    *,
+    source_size_bytes: int,
+    units: tuple[int, int] | None = None,
+) -> ReviewCoverageSummary:
+    """抽出結果から審査カバレッジを組み立てる（units 未指定のテキスト系は 1 行 = 1 単位）。"""
+    lines = text.splitlines()
+    unit_label, exclusion = _COVERAGE_PROFILES.get(source_format, ("行", _TEXT_COVERAGE_EXCLUSION))
+    if units is None:
+        total_units, extracted_units = len(lines), sum(1 for line in lines if line.strip())
+    else:
+        total_units, extracted_units = units
+    return ReviewCoverageSummary(
+        source_format=source_format,
+        source_size_bytes=source_size_bytes,
+        total_chars=len(text),
+        total_lines=len(lines),
+        unit_label=unit_label,
+        total_units=total_units,
+        extracted_units=extracted_units,
+        empty_or_image_only_units=max(0, total_units - extracted_units),
+        exclusions=[exclusion],
+    )
+
+
+def extract_text_and_coverage_from_bytes(
+    filename: str,
+    raw: bytes,
+    *,
+    max_chars: int = MAX_DOCUMENT_CHARS,
+) -> tuple[str, ReviewCoverageSummary]:
+    """アップロードファイルからプレーンテキストと審査カバレッジを安全に抽出する（切り捨てず超過は拒否）。"""
     if len(raw) > MAX_UPLOAD_BYTES:
         raise ValueError(f"ファイルサイズが上限（{MAX_UPLOAD_BYTES // (1024 * 1024)}MB）を超えています。")
 
@@ -407,19 +560,13 @@ def extract_text_from_bytes(filename: str, raw: bytes, *, max_chars: int = MAX_D
         allowed = ", ".join(sorted(SUPPORTED_EXTENSIONS))
         raise ValueError(f"未対応のファイル形式です（{ext or '拡張子なし'}）。対応形式: {allowed}")
 
+    units: tuple[int, int] | None = None
     try:
         if ext in {".txt", ".md", ".markdown"}:
-            text = raw.decode("utf-8", errors="replace")
-        elif ext == ".docx":
-            text = _extract_docx_text(raw)
-        elif ext == ".pptx":
-            text = _extract_pptx_text(raw)
-        elif ext == ".xlsx":
-            text = _extract_xlsx_text(raw)
-        elif ext == ".pdf":
-            text = _extract_pdf_text(raw)
+            text = _decode_text_upload(raw)
         else:
-            raise ValueError(f"未対応のファイル形式です: {ext}")
+            text, total_units, extracted_units = _OFFICE_EXTRACTORS[ext](raw)
+            units = (total_units, extracted_units)
     except ValueError:
         raise
     except Exception as exc:
@@ -433,20 +580,123 @@ def extract_text_from_bytes(filename: str, raw: bytes, *, max_chars: int = MAX_D
             f"抽出テキストが上限（{max_chars:,}文字）を超えています（{len(cleaned):,}文字）。"
             "一部を切り捨てて審査することはできないため、資料を分割して取り込んでください。"
         )
-    return cleaned
+    coverage = _build_coverage(_EXT_TO_SOURCE_FORMAT[ext], cleaned, source_size_bytes=len(raw), units=units)
+    return cleaned, coverage
+
+
+def extract_text_from_bytes(filename: str, raw: bytes, *, max_chars: int = MAX_DOCUMENT_CHARS) -> str:
+    """アップロードされたファイルからプレーンテキストを安全に抽出する（切り捨てず超過は拒否）。"""
+    text, _ = extract_text_and_coverage_from_bytes(filename, raw, max_chars=max_chars)
+    return text
+
+
+async def extract_upload_with_coverage(
+    filename: str,
+    raw_bytes: bytes,
+    *,
+    max_chars: int = MAX_DOCUMENT_CHARS,
+) -> tuple[str, ReviewCoverageSummary]:
+    """抽出テキストと審査カバレッジを返す非同期ラッパー（ワーカースレッドへオフロード）。"""
+    return await asyncio.to_thread(extract_text_and_coverage_from_bytes, filename, raw_bytes, max_chars=max_chars)
 
 
 async def extract_text_from_upload(filename: str, raw: bytes, *, max_chars: int = MAX_DOCUMENT_CHARS) -> str:
     """非同期ラッパー（ワーカースレッドへオフロード）。"""
-    return await asyncio.to_thread(extract_text_from_bytes, filename, raw, max_chars=max_chars)
+    text, _ = await extract_upload_with_coverage(filename, raw, max_chars=max_chars)
+    return text
+
+
+# ---------------------------------------------------------------------------
+# 全角・互換文字の NFKC 正規化照合（原文オフセットへの写像）
+# ---------------------------------------------------------------------------
+
+
+def normalize_for_match_with_map(text: str) -> tuple[str, list[int], list[int]]:
+    """NFKC 正規化した照合用テキストと、正規化後の各文字が由来する原文範囲 [開始, 終了) の表を返す。
+
+    1 文字ずつ正規化するため「№」→「No」・「㈱」→「(株)」のように展開された文字はすべて同じ原文 1 文字へ対応する。
+    半角カナの濁点など直前の文字と結合して 1 文字になる結合文字は、結合後の文字を結合元 2 文字分の範囲へ対応付ける。
+    """
+    if text.isascii():
+        return text, list(range(len(text))), list(range(1, len(text) + 1))
+    chars: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    for orig_idx, ch in enumerate(text):
+        for norm_ch in unicodedata.normalize("NFKC", ch):
+            if chars and unicodedata.combining(norm_ch):
+                composed = unicodedata.normalize("NFC", chars[-1] + norm_ch)
+                if len(composed) == 1:
+                    chars[-1] = composed
+                    ends[-1] = orig_idx + 1
+                    continue
+            chars.append(norm_ch)
+            starts.append(orig_idx)
+            ends.append(orig_idx + 1)
+    return "".join(chars), starts, ends
+
+
+def map_normalized_span(starts: list[int], ends: list[int], norm_start: int, norm_end: int) -> tuple[int, int]:
+    """正規化テキスト上の範囲 [norm_start, norm_end) を原文上の範囲へ写像する（空範囲は直前文字の直後）。"""
+    if norm_start < norm_end:
+        return starts[norm_start], ends[norm_end - 1]
+    if 0 < norm_start <= len(ends):
+        return ends[norm_start - 1], ends[norm_start - 1]
+    position = starts[0] if starts else 0
+    return position, position
+
+
+@dataclass(frozen=True, slots=True)
+class _MatchLine:
+    """原文 1 行と、その NFKC 照合用テキスト・原文オフセット表。"""
+
+    text: str
+    norm: str
+    starts: list[int]
+    ends: list[int]
+
+    @classmethod
+    def of(cls, text: str) -> _MatchLine:
+        norm, starts, ends = normalize_for_match_with_map(text)
+        return cls(text, norm, starts, ends)
+
+    def span(self, norm_start: int, norm_end: int) -> tuple[int, int]:
+        return map_normalized_span(self.starts, self.ends, norm_start, norm_end)
+
+
+def _spans_intersect(first: tuple[int, int], second: tuple[int, int]) -> bool:
+    return first == second or (first[0] < second[1] and second[0] < first[1])
+
+
+def _splits_normalized_expansion(starts: list[int], ends: list[int], norm_start: int, norm_end: int) -> bool:
+    """正規化で 1 文字から複数文字へ展開された境界（例: ⑩→10 の 1 のみ）を途中で切っていないかを判定する。"""
+    if norm_start >= norm_end:
+        return False
+    if norm_start > 0 and starts[norm_start - 1] == starts[norm_start] and ends[norm_start - 1] == ends[norm_start]:
+        return True
+    if norm_end < len(starts) and starts[norm_end - 1] == starts[norm_end] and ends[norm_end - 1] == ends[norm_end]:
+        return True
+    return False
+
+
+def _pattern_spans(pattern: re.Pattern[str], line: _MatchLine) -> list[tuple[int, int]]:
+    """Pack ルールの一致範囲を原文オフセットで返す（NFKC 正規化を正とし、部分展開カットを除外）。"""
+    spans: list[tuple[int, int]] = []
+    for m in pattern.finditer(line.norm):
+        if _splits_normalized_expansion(line.starts, line.ends, m.start(), m.end()):
+            continue
+        span = line.span(m.start(), m.end())
+        if not spans or span[0] >= spans[-1][1]:
+            spans.append(span)
+    return spans
 
 
 # ---------------------------------------------------------------------------
 # 顧客独自規程（5分 BYOD）の決定的チェック
 # ---------------------------------------------------------------------------
 
-_DISCOUNT_LIMIT_RE = re.compile(r"割引(?:は|上限)?\s*(?<!\d)(\d{1,3})\s*%\s*(?:まで|以内|上限)")
-_DOC_DISCOUNT_RE = re.compile(r"(?<!\d)(\d{1,3})\s*%\s*(?:OFF|オフ|割引|引き)", re.IGNORECASE)
+_DISCOUNT_LIMIT_RE = re.compile(r"割引(?:は|上限)?\s*(?<![\d.])(\d{1,3}(?:\.\d{1,2})?)\s*%\s*(?:まで|以内|上限)")
+_DOC_DISCOUNT_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,2})?)\s*%\s*(?:OFF|オフ|割引|引き)", re.IGNORECASE)
 _PRICE_ARROW_RE = re.compile(
     r"(?:→|⇒|->|から)\s*(?:改定後|新価格|新)?[^\n。]{0,12}?"
     r"(?:[¥￥]\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,9})(?![年月日件名版])"
@@ -522,311 +772,321 @@ def _is_heading_or_comment_line(line: str) -> bool:
     )
 
 
+@dataclass(slots=True)
+class _CustomRegulationOutcome:
+    """持ち込み規程の決定的チェック結果（指摘・手動確認チェックリスト・条項数）。"""
+
+    findings: list[ReviewFinding]
+    unverified_rules: list[str]
+    clause_total: int = 0
+    manual_count: int = 0
+
+
+def _iter_custom_regulation_clauses(custom_regulations: str) -> list[tuple[str, str]]:
+    """持ち込み規程を評価単位の条項（原文, NFKC 正規化文）へ分割し、正規化後に重複する条項を除いて返す。
+
+    1 行に複数条項がある場合も独立した条項として返し、見出し・コメント行は除外する。
+    """
+    clauses: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw_line in custom_regulations.splitlines():
+        reg_line = raw_line.strip()
+        if _is_heading_or_comment_line(reg_line):
+            continue
+        for part in _CLAUSE_SPLIT_RE.split(reg_line):
+            clause = part.strip(" -*・\t")
+            if not clause or _is_heading_or_comment_line(clause):
+                continue
+            norm_clause = unicodedata.normalize("NFKC", clause)
+            if norm_clause not in seen:
+                seen.add(norm_clause)
+                clauses.append((clause, norm_clause))
+    return clauses
+
+
+def count_custom_regulation_clauses(custom_regulations: str) -> int:
+    """審査対象となる持ち込み規程の条項数（正規化後の重複を除く）を返す。"""
+    return len(_iter_custom_regulation_clauses(custom_regulations))
+
+
+def _manual_check_summary_finding(seq: int, unverified_rules: list[str]) -> ReviewFinding:
+    """自動判定外の持ち込み規程を 1 件の手動確認チェックリスト指摘へ集約する（条項ごとの指摘で実指摘を埋もれさせない）。"""
+    total = len(unverified_rules)
+    preview = " / ".join(rule[:120] for rule in unverified_rules[:3])
+    remainder = f" ほか {total - 3} 条" if total > 3 else ""
+    issue = (
+        f"持ち込み規程のうち {total} 条は自動パターンで適否を確定できませんでした（言い換えの可能性がある禁止項目を含む）。"
+        f"手動確認チェックリストで原稿全体との適合を確認してください: {preview}{remainder}"
+    )
+    return ReviewFinding(
+        finding_id=f"REV-{seq:03d}",
+        rule_id="BYOD-MANUAL-CHECK",
+        category="顧客独自規程（手動確認チェックリスト）",
+        severity="low",
+        title=f"自動判定外の持ち込み規程 {total} 条（手動確認チェックリストを確認）",
+        location="文書全体（持ち込み規程・手動確認チェックリスト）",
+        line_number=None,
+        original_excerpt="",
+        issue=issue[:480],
+        evidence_source="custom_regulation",
+        evidence_citation=f"持ち込み規程: 自動判定外 {total} 条（全件を手動確認チェックリストに記録）",
+        evidence_state="custom_regulation",
+        requires_evidence=True,
+        suggested_replacement=None,
+        suggested_guidance=(
+            "手動確認チェックリストの各条を原稿全体と照合し、問題がなければ確認済みコメントを記入して却下、"
+            "修正が必要なら該当箇所を修正してください。"
+        ),
+    )
+
+
+def _cap_unverified_rules(unverified_rules: list[str]) -> list[str]:
+    """手動確認チェックリストを記録上限件数へ収める（省略した条項数を末尾に明記し、黙って切り捨てない）。"""
+    if len(unverified_rules) <= MAX_UNVERIFIED_CUSTOM_RULES:
+        return unverified_rules
+    kept = unverified_rules[: MAX_UNVERIFIED_CUSTOM_RULES - 1]
+    omitted = len(unverified_rules) - len(kept)
+    return [
+        *kept,
+        f"（ほか {omitted} 条は記録上限 {MAX_UNVERIFIED_CUSTOM_RULES} 件のため省略。持ち込み規程の原文で確認してください）",
+    ]
+
+
 def _evaluate_custom_regulations(
     document: str,
     custom_regulations: str,
     start_seq: int,
     existing_findings: list[ReviewFinding] | None = None,
-) -> tuple[list[ReviewFinding], list[str]]:
+    *,
+    match_lines: list[_MatchLine] | None = None,
+) -> _CustomRegulationOutcome:
     """顧客が持ち込んだ独自規程・方針メモに対する決定的矛盾検出。
 
-    - 重複する規程行は 1 回のみ評価して DoS/増幅を防ぐ
+    - 規程・原稿とも NFKC 正規化して照合し（「割引は３０％まで」「５０％ＯＦＦ」等）、指摘は原文の文字範囲で記録する
+    - 正規化後に重複する条項は 1 回のみ評価して DoS/増幅を防ぐ
     - 1 行に複数条項がある場合も独立して評価し、見落としを防ぐ
-    - 戻り値: (検出した指摘一覧, 自動判定できず手動確認が必要な規程行一覧)
+    - 自動判定できない条項は手動確認チェックリスト（unverified_rules）へ全件記録し、指摘は 1 件の要約へ集約する
     """
-    if not custom_regulations.strip():
-        return [], []
+    clauses = _iter_custom_regulation_clauses(custom_regulations)
+    if not clauses:
+        return _CustomRegulationOutcome(findings=[], unverified_rules=[])
 
     findings: list[ReviewFinding] = []
     unverified_rules: list[str] = []
     doc_lines = document.splitlines()
-    raw_lines = [line.strip() for line in custom_regulations.splitlines() if line.strip()]
+    lines = match_lines if match_lines is not None else [_MatchLine.of(line) for line in doc_lines]
+    norm_document = unicodedata.normalize("NFKC", document)
     seq = start_seq
     base_count = len(existing_findings or [])
 
-    def _append_finding(item: ReviewFinding, _rule_hits: int = 0) -> None:
+    def _ensure_capacity() -> None:
         if base_count + len(findings) >= MAX_FINDINGS:
             raise ValueError(
                 f"検出指摘総数が安全上限（{MAX_FINDINGS}件）を超えました。"
                 "切り捨てによる見落としを防ぐため、原稿または持ち込み規程を分割して投入してください。"
             )
-        findings.append(item)
 
-    seen_clauses: set[str] = set()
-    for reg_line in raw_lines:
-        if _is_heading_or_comment_line(reg_line):
-            continue
-        clauses = [c.strip(" -*・\t") for c in _CLAUSE_SPLIT_RE.split(reg_line) if c.strip(" -*・\t")]
-        for clause in clauses:
-            if clause in seen_clauses or _is_heading_or_comment_line(clause):
-                continue
-            seen_clauses.add(clause)
-            evaluated = False
+    def _add(clause: str, **fields: Any) -> None:
+        nonlocal seq
+        _ensure_capacity()
+        findings.append(
+            ReviewFinding(
+                finding_id=f"REV-{seq:03d}",
+                evidence_source="custom_regulation",
+                evidence_citation=f"持ち込み規程: {clause[:120]}",
+                evidence_state="custom_regulation",
+                **fields,
+            )
+        )
+        seq += 1
 
-            # 1. 割引上限チェック
-            m_limit = _DISCOUNT_LIMIT_RE.search(clause)
-            if m_limit:
-                evaluated = True
-                limit_pct = int(m_limit.group(1))
-                hits = 0
-                for idx, doc_line in enumerate(doc_lines):
-                    for m_doc in _DOC_DISCOUNT_RE.finditer(doc_line):
-                        doc_pct = int(m_doc.group(1))
-                        if doc_pct > limit_pct:
-                            hits += 1
-                            _append_finding(
-                                ReviewFinding(
-                                    finding_id=f"REV-{seq:03d}",
-                                    rule_id="BYOD-DISCOUNT",
-                                    category="顧客独自規程（割引上限違反）",
-                                    severity="high",
-                                    title=f"割引率 {doc_pct}% が社内上限（{limit_pct}%）を超過",
-                                    location=_extract_section_context(doc_lines, idx),
-                                    line_number=idx + 1,
-                                    match_start=m_doc.start(),
-                                    match_end=m_doc.end(),
-                                    original_excerpt=m_doc.group(0),
-                                    issue=f"原稿内の「{m_doc.group(0)}」が、顧客規程の上限（{limit_pct}% まで）を超過しています。",
-                                    evidence_source="custom_regulation",
-                                    evidence_citation=f"持ち込み規程: {clause[:120]}",
-                                    evidence_state="custom_regulation",
-                                    requires_evidence=False,
-                                    suggested_replacement=f"{limit_pct}%OFF",
-                                    suggested_guidance=f"社内粗利方針に従い、割引率を {limit_pct}% 以内へ修正してください。",
-                                ),
-                                hits,
-                            )
-                            seq += 1
+    def _at(idx: int, start: int, end: int) -> dict[str, Any]:
+        return {
+            "location": _extract_section_context(doc_lines, idx),
+            "line_number": idx + 1,
+            "match_start": start,
+            "match_end": end,
+            "original_excerpt": lines[idx].text[start:end],
+        }
 
-            # 2. 改定価格との不一致チェック（誤置換防止のため requires_evidence=True）
-            expected_price = _extract_expected_price_from_clause(clause)
-            if expected_price:
-                evaluated = True
-                expected_val = int(expected_price.replace(",", ""))
-                hits = 0
-                for idx, doc_line in enumerate(doc_lines):
-                    for m_doc in _DOC_PRICE_RE.finditer(doc_line):
-                        raw_doc_price = m_doc.group(1) or m_doc.group(2)
-                        if not raw_doc_price:
-                            continue
-                        doc_val = int(raw_doc_price.replace(",", ""))
-                        doc_price_fmt = f"{doc_val:,}"
-                        if doc_val != expected_val and abs(doc_val - expected_val) <= max(expected_val // 2, 10000):
-                            hits += 1
-                            _append_finding(
-                                ReviewFinding(
-                                    finding_id=f"REV-{seq:03d}",
-                                    rule_id="BYOD-PRICE",
-                                    category="顧客独自規程（価格マスター不一致）",
-                                    severity="high",
-                                    title=f"記載価格（{doc_price_fmt}円）が最新基準価格（{expected_price}円）と不一致",
-                                    location=_extract_section_context(doc_lines, idx),
-                                    line_number=idx + 1,
-                                    match_start=m_doc.start(),
-                                    match_end=m_doc.end(),
-                                    original_excerpt=m_doc.group(0),
-                                    issue=f"原稿の価格「{m_doc.group(0)}」は、持ち込み改定メモの最新価格「{expected_price}円」と食い違っています。",
-                                    evidence_source="custom_regulation",
-                                    evidence_citation=f"持ち込み規程: {clause[:120]}",
-                                    evidence_state="custom_regulation",
-                                    requires_evidence=True,
-                                    suggested_replacement=f"{expected_price}円",
-                                    suggested_guidance=f"該当箇所が改定対象商品の価格であることを確認のうえ「{expected_price}円」へ更新してください（通常価格やオプション価格の場合は却下）。",
-                                ),
-                                hits,
-                            )
-                            seq += 1
+    for clause, norm_clause in clauses:
+        evaluated = False
 
-            # 3. 税込表示必須ルール vs 税抜/税別表記（金額を変えずに税込置換する景表法リスクを防ぐため自動置換なし）
-            if _TAX_INCL_RULE_RE.search(clause):
-                evaluated = True
-                found_tax_excl = False
-                hits = 0
-                for idx, doc_line in enumerate(doc_lines):
-                    for m_excl in _DOC_TAX_EXCL_RE.finditer(doc_line):
-                        found_tax_excl = True
-                        hits += 1
-                        _append_finding(
-                            ReviewFinding(
-                                finding_id=f"REV-{seq:03d}",
-                                rule_id="BYOD-TAX-INCL",
-                                category="顧客独自規程（税込表示義務違反）",
-                                severity="high",
-                                title=f"税込表示ルールに対し「{m_excl.group(0)}」表記を検出",
-                                location=_extract_section_context(doc_lines, idx),
-                                line_number=idx + 1,
-                                match_start=m_excl.start(),
-                                match_end=m_excl.end(),
-                                original_excerpt=m_excl.group(0),
-                                issue=f"持ち込み規程で税込表示が求められていますが、原稿に「{m_excl.group(0)}」が含まれています。金額の再計算なしに「税込」へ置換すると不当表示になります。",
-                                evidence_source="custom_regulation",
-                                evidence_citation=f"持ち込み規程: {clause[:120]}",
-                                evidence_state="custom_regulation",
-                                requires_evidence=True,
-                                suggested_replacement=None,
-                                suggested_guidance="消費税を含めた正確な税込総額を計算し、金額と「税込」表記の両方を担当者入力で更新してください。",
-                            ),
-                            hits,
-                        )
-                        seq += 1
-                if not found_tax_excl and "税込" not in document and "総額" not in document:
-                    _append_finding(
-                        ReviewFinding(
-                            finding_id=f"REV-{seq:03d}",
-                            rule_id="BYOD-TAX-MISSING",
-                            category="顧客独自規程（税込表示確認）",
-                            severity="medium",
-                            title="持ち込み規程の税込表示が見当たりません",
-                            location="文書全体（持ち込み規程チェック）",
-                            line_number=None,
-                            original_excerpt="",
-                            issue="持ち込み規程で税込表示が必須とされていますが、文書内に「税込」表記が見つかりません。",
-                            evidence_source="custom_regulation",
-                            evidence_citation=f"持ち込み規程: {clause[:120]}",
-                            evidence_state="custom_regulation",
-                            requires_evidence=True,
-                            suggested_replacement="※表示価格はすべて税込です。",
-                            suggested_guidance="税込総額を確認のうえ追記してください。",
-                        ),
-                        1,
+        # 1. 割引上限チェック（小数割引 29.99%OFF / 50.25%OFF も Decimal で厳密比較）
+        m_limit = _DISCOUNT_LIMIT_RE.search(norm_clause)
+        if m_limit:
+            evaluated = True
+            limit_raw = m_limit.group(1)
+            try:
+                limit_pct = Decimal(limit_raw)
+            except InvalidOperation:
+                limit_pct = Decimal(0)
+            for idx, line in enumerate(lines):
+                for m_doc in _DOC_DISCOUNT_RE.finditer(line.norm):
+                    doc_raw = m_doc.group(1)
+                    try:
+                        doc_pct = Decimal(doc_raw)
+                    except InvalidOperation:
+                        continue
+                    if doc_pct <= limit_pct:
+                        continue
+                    start, end = line.span(m_doc.start(), m_doc.end())
+                    _add(
+                        clause,
+                        **_at(idx, start, end),
+                        rule_id="BYOD-DISCOUNT",
+                        category="顧客独自規程（割引上限違反）",
+                        severity="high",
+                        title=f"割引率 {doc_raw}% が社内上限（{limit_raw}%）を超過",
+                        issue=f"原稿内の「{line.text[start:end]}」が、顧客規程の上限（{limit_raw}% まで）を超過しています。",
+                        requires_evidence=False,
+                        suggested_replacement=f"{limit_raw}%OFF",
+                        suggested_guidance=f"社内粗利方針に従い、割引率を {limit_raw}% 以内へ修正してください。",
                     )
-                    seq += 1
 
-            # 4. 明示禁止トピック（カギ括弧優先 + 自由表記。原稿に直接一致が 0 件なら言い換え見落とし防止のため手動確認へ残す）
-            prohibited_topics: list[str] = []
-            for m_q in _PROHIBITED_QUOTED_RE.finditer(clause):
-                t = m_q.group(1).strip()
-                if len(t) >= 2:
-                    prohibited_topics.append(t)
-            if not prohibited_topics:
-                for m_proh in _PROHIBITED_TOPIC_RE.finditer(clause):
-                    t = _PROHIBITED_SUFFIX_RE.sub("", m_proh.group(1).strip()).strip()
-                    if len(t) >= 2 and t not in {"こと", "もの", "場合", "表現", "記載"}:
-                        prohibited_topics.append(t)
+        # 2. 改定価格との不一致チェック（誤置換防止のため requires_evidence=True）
+        expected_price = _extract_expected_price_from_clause(norm_clause)
+        if expected_price:
+            evaluated = True
+            expected_val = int(expected_price.replace(",", ""))
+            for idx, line in enumerate(lines):
+                for m_doc in _DOC_PRICE_RE.finditer(line.norm):
+                    raw_doc_price = m_doc.group(1) or m_doc.group(2)
+                    if not raw_doc_price:
+                        continue
+                    doc_val = int(raw_doc_price.replace(",", ""))
+                    if doc_val == expected_val or abs(doc_val - expected_val) > max(expected_val // 2, 10000):
+                        continue
+                    start, end = line.span(m_doc.start(), m_doc.end())
+                    _add(
+                        clause,
+                        **_at(idx, start, end),
+                        rule_id="BYOD-PRICE",
+                        category="顧客独自規程（価格マスター不一致）",
+                        severity="high",
+                        title=f"記載価格（{doc_val:,}円）が最新基準価格（{expected_price}円）と不一致",
+                        issue=f"原稿の価格「{line.text[start:end]}」は、持ち込み改定メモの最新価格「{expected_price}円」と食い違っています。",
+                        requires_evidence=True,
+                        suggested_replacement=f"{expected_price}円",
+                        suggested_guidance=f"該当箇所が改定対象商品の価格であることを確認のうえ「{expected_price}円」へ更新してください（通常価格やオプション価格の場合は却下）。",
+                    )
 
-            unmatched_prohibitions: list[str] = []
-            for topic in prohibited_topics:
-                compact_topic = re.sub(r"\s+", "", topic)
-                topic_hits = 0
-                for idx, doc_line in enumerate(doc_lines):
-                    pos = doc_line.find(topic)
-                    matched_len = len(topic)
-                    if pos == -1 and compact_topic != topic:
-                        # 空白揺れ（「10 年連続」vs「10年連続」）を許容
-                        flex_re = re.compile(r"\s*".join(re.escape(ch) for ch in compact_topic))
-                        m_flex = flex_re.search(doc_line)
-                        if m_flex:
-                            pos = m_flex.start()
-                            matched_len = m_flex.end() - m_flex.start()
-                    if pos != -1:
-                        evaluated = True
-                        topic_hits += 1
-                        _append_finding(
-                            ReviewFinding(
-                                finding_id=f"REV-{seq:03d}",
-                                rule_id="BYOD-PROHIBITED",
-                                category="顧客独自規程（禁止事項抵触）",
-                                severity="high",
-                                title=f"持ち込み規程の禁止項目「{topic}」に該当する記載",
-                                location=_extract_section_context(doc_lines, idx),
-                                line_number=idx + 1,
-                                match_start=pos,
-                                match_end=pos + matched_len,
-                                original_excerpt=doc_line[pos : pos + matched_len],
-                                issue=f"持ち込み規程で禁止されている「{topic}」に関連する記載が原稿に含まれています。",
-                                evidence_source="custom_regulation",
-                                evidence_citation=f"持ち込み規程: {clause[:120]}",
-                                evidence_state="custom_regulation",
-                                requires_evidence=True,
-                                suggested_replacement=None,
-                                suggested_guidance=f"持ち込み規程（{clause[:80]}）に従い、該当記載を削除または関係部門へ確認してください。",
-                            ),
-                            topic_hits,
-                        )
-                        seq += 1
-                if topic_hits == 0:
-                    unmatched_prohibitions.append(topic)
-
-            # 5. 明示必須キーワード（他パターンと同一行にあっても独立して必ず検査する）
-            for m_req in _REQUIRED_TERM_RE.finditer(clause):
-                term = (m_req.group(1) or "").strip()
-                if len(term) >= 2 and term not in {"こと", "もの", "場合", "以下", "上記", "全て", "すべて"}:
-                    evaluated = True
-                    if term not in document:
-                        _append_finding(
-                            ReviewFinding(
-                                finding_id=f"REV-{seq:03d}",
-                                rule_id="BYOD-REQUIRED-TERM",
-                                category="顧客独自規程（必須記載不足）",
-                                severity="medium",
-                                title=f"持ち込み規程の必須記載「{term}」が未検出",
-                                location="文書全体（持ち込み規程チェック）",
-                                line_number=None,
-                                original_excerpt="",
-                                issue=f"持ち込み規程で求められている「{term}」の記載が原稿内に見当たりません。",
-                                evidence_source="custom_regulation",
-                                evidence_citation=f"持ち込み規程: {clause[:120]}",
-                                evidence_state="custom_regulation",
-                                requires_evidence=True,
-                                suggested_replacement=None,
-                                suggested_guidance=f"持ち込み規程（{clause[:100]}）の記載要否を確認し追記してください。",
-                            ),
-                            1,
-                        )
-                        seq += 1
-
-            # 禁止トピックが文字どおり一致しなかった場合（言い換えの可能性）は他条件の成否に関係なく手動確認へ残す
-            if unmatched_prohibitions and evaluated:
-                topics_str = "・".join(unmatched_prohibitions)
-                unverified_rules.append(f"禁止項目（言い換え確認）: {topics_str} / {clause[:160]}")
-                _append_finding(
-                    ReviewFinding(
-                        finding_id=f"REV-{seq:03d}",
-                        rule_id="BYOD-MANUAL-CHECK",
-                        category="顧客独自規程（禁止表現の手動確認）",
-                        severity="low",
-                        title=f"禁止項目「{topics_str}」の言い換え有無を手動確認",
-                        location="文書全体（持ち込み規程・手動確認）",
-                        line_number=None,
-                        original_excerpt="",
-                        issue=f"持ち込み規程の禁止項目「{topics_str}」は文字どおりの一致がありませんでしたが、言い換え表現が含まれていないか確認してください: {clause[:140]}",
-                        evidence_source="custom_regulation",
-                        evidence_citation=f"持ち込み規程: {clause[:120]}",
-                        evidence_state="custom_regulation",
+        # 3. 税込表示必須ルール vs 税抜/税別表記（金額を変えずに税込置換する景表法リスクを防ぐため自動置換なし）
+        if _TAX_INCL_RULE_RE.search(norm_clause):
+            evaluated = True
+            found_tax_excl = False
+            for idx, line in enumerate(lines):
+                for m_excl in _DOC_TAX_EXCL_RE.finditer(line.norm):
+                    found_tax_excl = True
+                    start, end = line.span(m_excl.start(), m_excl.end())
+                    excerpt = line.text[start:end]
+                    _add(
+                        clause,
+                        **_at(idx, start, end),
+                        rule_id="BYOD-TAX-INCL",
+                        category="顧客独自規程（税込表示義務違反）",
+                        severity="high",
+                        title=f"税込表示ルールに対し「{excerpt}」表記を検出",
+                        issue=f"持ち込み規程で税込表示が求められていますが、原稿に「{excerpt}」が含まれています。金額の再計算なしに「税込」へ置換すると不当表示になります。",
                         requires_evidence=True,
                         suggested_replacement=None,
-                        suggested_guidance="原稿全体に言い換え・類似表現がないことを確認のうえ却下（確認済みコメント記入）または修正してください。",
-                    ),
-                    1,
+                        suggested_guidance="消費税を含めた正確な税込総額を計算し、金額と「税込」表記の両方を担当者入力で更新してください。",
+                    )
+            if not found_tax_excl and "税込" not in norm_document and "総額" not in norm_document:
+                _add(
+                    clause,
+                    rule_id="BYOD-TAX-MISSING",
+                    category="顧客独自規程（税込表示確認）",
+                    severity="medium",
+                    title="持ち込み規程の税込表示が見当たりません",
+                    location="文書全体（持ち込み規程チェック）",
+                    line_number=None,
+                    original_excerpt="",
+                    issue="持ち込み規程で税込表示が必須とされていますが、文書内に「税込」表記が見つかりません。",
+                    requires_evidence=True,
+                    suggested_replacement="※表示価格はすべて税込です。",
+                    suggested_guidance="税込総額を確認のうえ追記してください。",
                 )
-                seq += 1
 
-            # 自動判定対象外または禁止トピックが言い換え等で見つからなかった規程は黙殺せず手動確認へ明示する
-            if not evaluated:
-                unverified_rules.append(clause[:200])
-                _append_finding(
-                    ReviewFinding(
-                        finding_id=f"REV-{seq:03d}",
-                        rule_id="BYOD-MANUAL-CHECK",
-                        category="顧客独自規程（手動確認必須）",
-                        severity="low",
-                        title="自動ルール未確定の持ち込み規程（担当者による適合確認が必要）",
-                        location="文書全体（持ち込み規程・手動確認）",
-                        line_number=None,
-                        original_excerpt="",
-                        issue=f"次の持ち込み規程は自動パターンで確定できなかったため、言い換えを含め担当者が直接確認してください: {clause[:160]}",
-                        evidence_source="custom_regulation",
-                        evidence_citation=f"持ち込み規程: {clause[:120]}",
-                        evidence_state="custom_regulation",
-                        requires_evidence=True,
-                        suggested_replacement=None,
-                        suggested_guidance="原稿全体が本規程を満たしているか確認し、問題なければ却下（確認済みコメント記入）、修正が必要なら修正文を記入してください。",
-                    ),
-                    1,
+        # 4. 明示禁止トピック（カギ括弧優先 + 自由表記。原稿に直接一致が 0 件なら言い換え見落とし防止のため手動確認へ残す）
+        prohibited_topics = [
+            topic for topic in (m.group(1).strip() for m in _PROHIBITED_QUOTED_RE.finditer(norm_clause)) if len(topic) >= 2
+        ]
+        if not prohibited_topics:
+            for m_proh in _PROHIBITED_TOPIC_RE.finditer(norm_clause):
+                topic = _PROHIBITED_SUFFIX_RE.sub("", m_proh.group(1).strip()).strip()
+                if len(topic) >= 2 and topic not in {"こと", "もの", "場合", "表現", "記載"}:
+                    prohibited_topics.append(topic)
+
+        unmatched_prohibitions: list[str] = []
+        for topic in prohibited_topics:
+            compact_topic = re.sub(r"\s+", "", topic)
+            # 空白揺れ（「10 年連続」vs「10年連続」）を許容する
+            flex_re = re.compile(r"\s*".join(re.escape(ch) for ch in compact_topic)) if compact_topic != topic else None
+            topic_hits = 0
+            for idx, line in enumerate(lines):
+                norm_start = line.norm.find(topic)
+                norm_end = norm_start + len(topic)
+                if norm_start == -1 and flex_re is not None and (m_flex := flex_re.search(line.norm)):
+                    norm_start, norm_end = m_flex.start(), m_flex.end()
+                if norm_start == -1:
+                    continue
+                evaluated = True
+                topic_hits += 1
+                start, end = line.span(norm_start, norm_end)
+                _add(
+                    clause,
+                    **_at(idx, start, end),
+                    rule_id="BYOD-PROHIBITED",
+                    category="顧客独自規程（禁止事項抵触）",
+                    severity="high",
+                    title=f"持ち込み規程の禁止項目「{topic}」に該当する記載",
+                    issue=f"持ち込み規程で禁止されている「{topic}」に関連する記載が原稿に含まれています。",
+                    requires_evidence=True,
+                    suggested_replacement=None,
+                    suggested_guidance=f"持ち込み規程（{clause[:80]}）に従い、該当記載を削除または関係部門へ確認してください。",
                 )
-                seq += 1
+            if topic_hits == 0:
+                unmatched_prohibitions.append(topic)
 
-    return findings, unverified_rules
+        # 5. 明示必須キーワード（他パターンと同一行にあっても独立して必ず検査する）
+        for m_req in _REQUIRED_TERM_RE.finditer(norm_clause):
+            term = (m_req.group(1) or "").strip()
+            if len(term) < 2 or term in {"こと", "もの", "場合", "以下", "上記", "全て", "すべて"}:
+                continue
+            evaluated = True
+            if term not in norm_document:
+                _add(
+                    clause,
+                    rule_id="BYOD-REQUIRED-TERM",
+                    category="顧客独自規程（必須記載不足）",
+                    severity="medium",
+                    title=f"持ち込み規程の必須記載「{term}」が未検出",
+                    location="文書全体（持ち込み規程チェック）",
+                    line_number=None,
+                    original_excerpt="",
+                    issue=f"持ち込み規程で求められている「{term}」の記載が原稿内に見当たりません。",
+                    requires_evidence=True,
+                    suggested_replacement=None,
+                    suggested_guidance=f"持ち込み規程（{clause[:100]}）の記載要否を確認し追記してください。",
+                )
+
+        # 禁止トピックが文字どおり一致しなかった条項（言い換えの可能性）と自動判定対象外の条項は切り捨てず全件記録する (B5)
+        if unmatched_prohibitions and evaluated:
+            unverified_rules.append(f"禁止項目（言い換え確認）: {'・'.join(unmatched_prohibitions)} / {clause}")
+        elif not evaluated:
+            unverified_rules.append(clause)
+
+    manual_count = len(unverified_rules)
+    if unverified_rules:
+        _ensure_capacity()
+        findings.append(_manual_check_summary_finding(seq, unverified_rules))
+    return _CustomRegulationOutcome(
+        findings=findings,
+        unverified_rules=unverified_rules,
+        clause_total=len(clauses),
+        manual_count=manual_count,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -895,28 +1155,48 @@ async def _prefetch_foundry_iq_for_pack(pack: DomainPack, document: str) -> Evid
         )
 
 
-def evaluate_document_deterministic(
+@dataclass(frozen=True, slots=True)
+class DeterministicReviewResult:
+    """決定的審査の結果（指摘・手動確認チェックリスト・持ち込み規程の条項数）。"""
+
+    findings: list[ReviewFinding]
+    unverified_rules: list[str]
+    custom_rule_total: int = 0
+    custom_rule_manual_count: int = 0
+
+    @property
+    def custom_rule_auto_evaluated(self) -> int:
+        return max(0, self.custom_rule_total - self.custom_rule_manual_count)
+
+
+def evaluate_document_deterministic_detailed(
     pack: DomainPack,
     document: str,
     custom_regulations: str = "",
     *,
     foundry_iq_record: EvidenceSourceRecord | None = None,
-) -> tuple[list[ReviewFinding], list[str]]:
-    """Pack ルール・必須確認項目・顧客独自規程に対して決定的な構造化指摘を生成する。"""
+) -> DeterministicReviewResult:
+    """Pack ルール・必須確認項目・顧客独自規程に対して決定的な構造化指摘を生成し、規程条項の判定内訳も返す。
+
+    ルール照合は NFKC 正規化テキストで行い（全角英数・記号の表記揺れを検出）、一致範囲は原文の文字範囲へ
+    写像するため `original_excerpt == 原文行[match_start:match_end]` が常に成り立つ。
+    """
     del foundry_iq_record  # 決定的正規表現指摘を部分一致だけで Foundry IQ 根拠済みに偽装しない
     findings: list[ReviewFinding] = []
     doc_lines = document.splitlines()
+    match_lines = [_MatchLine.of(line) for line in doc_lines]
+    norm_document = unicodedata.normalize("NFKC", document)
     seq = 1
 
     # 1. 行単位のルール検査（正確な文字オフセット match_start / match_end を記録）
     for rule in pack.rules:
         compiled = re.compile(rule.pattern)
         rule_hits = 0
-        for idx, line in enumerate(doc_lines):
-            for match in compiled.finditer(line):
+        for idx, line in enumerate(match_lines):
+            for start, end in _pattern_spans(compiled, line):
                 rule_hits += 1
                 _ensure_finding_capacity(findings, rule_hits)
-                matched_text = match.group(0)
+                matched_text = line.text[start:end]
                 findings.append(
                     ReviewFinding(
                         finding_id=f"REV-{seq:03d}",
@@ -926,8 +1206,8 @@ def evaluate_document_deterministic(
                         title=rule.title,
                         location=_extract_section_context(doc_lines, idx),
                         line_number=idx + 1,
-                        match_start=match.start(),
-                        match_end=match.end(),
+                        match_start=start,
+                        match_end=end,
                         original_excerpt=matched_text,
                         issue=rule.issue_template.format(match=matched_text),
                         evidence_source="pack_rule",
@@ -970,23 +1250,27 @@ def evaluate_document_deterministic(
         seq += 1
 
     # 2. 顧客持ち込み独自規程チェック（未対応規程も明示返却）
-    byod_findings, unverified_rules = _evaluate_custom_regulations(
+    byod = _evaluate_custom_regulations(
         document,
         custom_regulations,
         start_seq=seq,
         existing_findings=findings,
+        match_lines=match_lines,
     )
-    findings.extend(byod_findings)
-    seq += len(byod_findings)
+    findings.extend(byod.findings)
+    seq += len(byod.findings)
 
-    # 3. 必須確認チェックリスト（複数グループ条件がある場合は欠落項目を個別に明示）
+    # 3. 必須確認チェックリスト（原文・NFKC 正規化文のどちらかで記載を確認できれば記載ありとする）
     for req in pack.required_items:
         missing_groups: list[str] = []
         if req.required_groups or req.required_group_patterns:
             missing_groups = req.missing_group_labels(document)
+            if missing_groups and norm_document != document:
+                missing_in_normalized = set(req.missing_group_labels(norm_document))
+                missing_groups = [label for label in missing_groups if label in missing_in_normalized]
             is_missing = bool(missing_groups)
         else:
-            is_missing = not any(kw in document for kw in req.any_keywords)
+            is_missing = not any(kw in document or kw in norm_document for kw in req.any_keywords)
 
         if is_missing:
             _ensure_finding_capacity(findings, 1)
@@ -1025,7 +1309,29 @@ def evaluate_document_deterministic(
     )
     for i, item in enumerate(findings, 1):
         item.finding_id = f"REV-{i:03d}"
-    return findings, unverified_rules
+    return DeterministicReviewResult(
+        findings=findings,
+        unverified_rules=byod.unverified_rules,
+        custom_rule_total=byod.clause_total,
+        custom_rule_manual_count=byod.manual_count,
+    )
+
+
+def evaluate_document_deterministic(
+    pack: DomainPack,
+    document: str,
+    custom_regulations: str = "",
+    *,
+    foundry_iq_record: EvidenceSourceRecord | None = None,
+) -> tuple[list[ReviewFinding], list[str]]:
+    """Pack ルール・必須確認項目・顧客独自規程に対して決定的な構造化指摘を生成する。"""
+    result = evaluate_document_deterministic_detailed(
+        pack,
+        document,
+        custom_regulations,
+        foundry_iq_record=foundry_iq_record,
+    )
+    return result.findings, result.unverified_rules
 
 
 # ---------------------------------------------------------------------------
@@ -1726,6 +2032,63 @@ def _save_case_atomic(
         raise RevisionConflictError(str(exc)) from exc
 
 
+def _text_source_format(filename: str) -> str:
+    """テキスト入力（Office ファイルを解析していない）案件の source_format を返す。"""
+    source_format = _source_format_for_filename(filename)
+    return source_format if source_format in {"md", "txt"} else "text"
+
+
+def _preserved_original_reason(case: ReviewCase, source_format: str) -> str:
+    """原本書式維持出力を利用できる理由・できない理由（保管済み・保管スキップ理由・形式上の非対応）を返す。"""
+    if case.has_preserved_source_binary:
+        outputs = "書式維持出力・Word 変更履歴出力" if case.source_binary_ext == "docx" else "書式維持出力"
+        return f"原本 .{case.source_binary_ext} を SHA-256 付きで保管済みです（{outputs}に利用）。"
+    if case.source_binary_note:
+        return case.source_binary_note
+    if source_format == "pdf":
+        return "PDF は原本への直接書き戻しに対応していないため原本は保管していません（Word 変更履歴・監査出力は利用可）。"
+    if source_format in _COVERAGE_PROFILES:
+        return "原本 Office ファイルが保管されていないため書式維持出力は利用できません（Word 変更履歴・監査出力は利用可）。"
+    return "テキスト入力のため原本 Office ファイルは保管していません（Word 変更履歴・監査出力は利用可）。"
+
+
+def _refresh_case_coverage(
+    case: ReviewCase,
+    coverage: ReviewCoverageSummary | None = None,
+    *,
+    custom_rule_total: int,
+    custom_rule_manual_count: int | None = None,
+) -> None:
+    """審査カバレッジへ原文規模・原本保管状況・持ち込み規程の判定内訳を反映する（未審査は判定内訳 0）。"""
+    base = coverage or case.coverage
+    if base is None:
+        base = _build_coverage(
+            _text_source_format(case.source_filename),
+            case.original_document,
+            source_size_bytes=len(case.original_document.encode("utf-8")),
+        )
+    manual = custom_rule_manual_count or 0
+    case.coverage = base.model_copy(
+        update={
+            "total_chars": len(case.original_document),
+            "total_lines": len(case.original_document.splitlines()),
+            "preserved_original_available": case.has_preserved_source_binary,
+            "preserved_original_reason": _preserved_original_reason(case, base.source_format),
+            "custom_rule_total": custom_rule_total,
+            "custom_rule_auto_evaluated": (
+                max(0, custom_rule_total - manual) if custom_rule_manual_count is not None else 0
+            ),
+            "custom_rule_manual_count": manual,
+        }
+    )
+
+
+def _clear_recheck(case: ReviewCase) -> None:
+    """指摘・修正版が変わったら修正版再検査の結果を破棄する（古い突合結果を表示しない）。"""
+    case.recheck_summary = None
+    case.revised_recheck_findings = []
+
+
 async def create_review_case(
     *,
     owner_id: str,
@@ -1735,8 +2098,13 @@ async def create_review_case(
     custom_regulations: str = "",
     source_filename: str = "",
     source_binary: bytes | None = None,
+    coverage: ReviewCoverageSummary | None = None,
 ) -> ReviewCase:
-    """新規審査案件を作成する（制御文字サニタイズ・超過時は切り捨てず明示拒否・Office原本は任意保管）。"""
+    """新規審査案件を作成する（制御文字サニタイズ・超過時は切り捨てず明示拒否・Office原本は任意保管）。
+
+    `coverage` はファイル取り込み時の抽出カバレッジ（`extract_upload_with_coverage`）。未指定のテキスト入力は
+    1 行 = 1 単位のカバレッジを作成する。
+    """
     pack = get_domain_pack(domain_id)
     if pack is None:
         raise ValueError(f"未登録の Domain Pack です: {domain_id}")
@@ -1783,6 +2151,11 @@ async def create_review_case(
     )
     if prepared_binary is not None:
         apply_binary_result_to_case(case, prepared_binary.result)
+    _refresh_case_coverage(
+        case,
+        coverage,
+        custom_rule_total=count_custom_regulation_clauses(cleaned_reg),
+    )
     try:
         # 案件と原本を原子的に新規作成する（片方だけが残る孤児レコードを作らない）
         await asyncio.to_thread(save_case_and_binary_sync, case, prepared_binary)
@@ -1870,6 +2243,56 @@ async def export_case_original_office(case: ReviewCase, owner_id: str) -> Office
     return result
 
 
+def redline_mode_for_case(case: ReviewCase) -> Literal["preserved_docx", "generated_docx"]:
+    """Word 変更履歴出力の生成元（保管済み原本 .docx への書き込み / 原文テキストからの新規生成）を返す。"""
+    if case.has_preserved_source_binary and case.source_binary_ext == "docx":
+        return "preserved_docx"
+    return "generated_docx"
+
+
+def _redline_author(case: ReviewCase) -> str:
+    """変更履歴・コメントの作成者（承認済みなら有効な最新承認の承認者名）を返す。"""
+    if case.status == "approved":
+        latest = next((rec for rec in reversed(case.approval_history) if rec.valid), None)
+        if latest is not None and latest.approver_name.strip():
+            return latest.approver_name.strip()
+    return DEFAULT_REDLINE_AUTHOR
+
+
+async def export_case_docx_redline(case: ReviewCase, owner_id: str) -> OfficePatchResult:
+    """採用済み指摘を Word の変更履歴（w:del / w:ins）と根拠コメント付きで出力する。
+
+    原本 .docx を保管している案件は原本の書式・既存コメントを保持したまま原本へ書き込み、それ以外
+    （テキスト・PDF・.pptx・.xlsx 案件）は原文テキストから 1 行 = 1 段落の Word 文書を生成して同じ変更履歴を付ける。
+    """
+    author = _redline_author(case)
+    timestamp = _utc_now_iso()
+    if redline_mode_for_case(case) == "generated_docx":
+        return await asyncio.to_thread(build_text_docx_redline_result, case, author=author, timestamp_iso=timestamp)
+
+    stored = await asyncio.to_thread(
+        load_source_binary_sync,
+        case.case_id,
+        owner_id,
+        expected_sha256=case.source_binary_sha256,
+    )
+    if stored is None:
+        raise ValueError("原本 Word ファイルが見つかりません（保管期間切れまたは別所有者の案件です）。")
+    return await asyncio.to_thread(
+        patch_docx_redline,
+        stored.payload,
+        case.original_document,
+        case.findings,
+        author=author,
+        timestamp_iso=timestamp,
+    )
+
+
+async def delete_review_case(case_id: str, owner_id: str) -> tuple[bool, bool]:
+    """所有者チェック付きで案件と保管済み原本を完全削除し、(案件を削除したか, 原本を削除したか) を返す。"""
+    return await asyncio.to_thread(delete_case_and_binary_sync, case_id, owner_id)
+
+
 async def list_review_case_summaries(owner_id: str) -> list[dict[str, object]]:
     """所有者に属する案件サマリ一覧（本文を含めない軽量射影）を新しい順で返す。"""
     return await asyncio.to_thread(list_case_summaries_sync, owner_id)
@@ -1880,6 +2303,105 @@ async def get_review_case(case_id: str, owner_id: str) -> ReviewCase | None:
     return await asyncio.to_thread(load_case_sync, case_id, owner_id, ReviewCase)
 
 
+def _recheck_keys(finding: ReviewFinding) -> tuple[tuple[object, ...], tuple[object, ...]]:
+    """前回指摘と再検査指摘の突合キー（厳密キー, 緩和キー）を返す。
+
+    局所反映は行位置を保つため、行単位の指摘はまず行番号 + 正規化抜粋で、文書全体の指摘はタイトル
+    （必須記載の語句を含む）で厳密に突合し、置換文字列の改行等で行がずれた場合だけ緩和キーで突合する。
+    """
+    if finding.line_number is None:
+        return (finding.rule_id, finding.title), (finding.rule_id,)
+    excerpt = unicodedata.normalize("NFKC", finding.original_excerpt).strip()
+    return (finding.rule_id, finding.line_number, excerpt), (finding.rule_id, excerpt)
+
+
+def _summarize_recheck(previous: list[ReviewFinding], rechecked: list[ReviewFinding]) -> RecheckSummary:
+    """前回指摘（決定的指摘のみ）と修正版の再検査指摘を突合し、解消・残存・新規を数える。"""
+    comparable = [f for f in previous if f.evidence_state != "llm_contextual"]
+    pending_previous = list(range(len(comparable)))
+    pending_rechecked = list(range(len(rechecked)))
+    remaining_indices: set[int] = set()
+    for level in (0, 1):
+        pool: dict[tuple[object, ...], list[int]] = {}
+        for index in pending_rechecked:
+            pool.setdefault(_recheck_keys(rechecked[index])[level], []).append(index)
+        unmatched_previous: list[int] = []
+        matched_rechecked: set[int] = set()
+        for index in pending_previous:
+            candidates = pool.get(_recheck_keys(comparable[index])[level])
+            if candidates:
+                matched_rechecked.add(candidates.pop(0))
+                remaining_indices.add(index)
+            else:
+                unmatched_previous.append(index)
+        pending_previous = unmatched_previous
+        pending_rechecked = [index for index in pending_rechecked if index not in matched_rechecked]
+
+    remaining_ids = [f.finding_id for i, f in enumerate(comparable) if i in remaining_indices]
+    resolved_ids = [comparable[i].finding_id for i in pending_previous]
+    new_ids = [rechecked[i].finding_id for i in pending_rechecked]
+    return RecheckSummary(
+        target_source="revised",
+        previous_finding_count=len(comparable),
+        resolved_count=len(resolved_ids),
+        remaining_count=len(remaining_ids),
+        new_count=len(new_ids),
+        resolved_finding_ids=resolved_ids,
+        remaining_finding_ids=remaining_ids,
+        new_finding_ids=new_ids,
+        excluded_llm_finding_count=len(previous) - len(comparable),
+        checked_at=_utc_now_iso(),
+    )
+
+
+async def _recheck_revised_document(
+    case_id: str,
+    owner_id: str,
+    *,
+    expected_revision: int | None,
+) -> ReviewCase:
+    """局所反映済みの修正版（第 2 稿）を決定的ルールで非破壊に再検査する。
+
+    原文・修正版・差分・指摘の採否・原本 Office 反映検証・承認履歴は一切変更せず、結果を
+    `recheck_summary` と `revised_recheck_findings` にだけ保存するため、有効な承認ハッシュチェーンは維持される。
+    """
+    case, etag = await asyncio.to_thread(load_case_with_etag_sync, case_id, owner_id, ReviewCase)
+    if case is None:
+        raise KeyError(case_id)
+    base_revision = expected_revision if expected_revision is not None else case.revision
+    if case.revision != base_revision:
+        raise RevisionConflictError("他の操作により案件が更新されました。最新状態を読み込んで再実行してください。")
+    if case.apply_audit is None and case.status not in ("applied", "approved"):
+        raise ValueError("修正版がまだ生成されていません。先に「採用分のみ局所反映」を実行してください。")
+
+    pack = get_domain_pack(case.domain_id)
+    if pack is None:
+        raise ValueError(f"Domain Pack が見つかりません: {case.domain_id}")
+
+    result = await asyncio.to_thread(
+        evaluate_document_deterministic_detailed,
+        pack,
+        _effective_document(case),
+        case.custom_regulations,
+    )
+    rechecked = result.findings
+    for i, item in enumerate(rechecked, 1):
+        item.finding_id = f"RCK-{i:03d}"
+    summary = _summarize_recheck(case.findings, rechecked)
+
+    case.recheck_summary = summary
+    case.revised_recheck_findings = rechecked
+    case.revision += 1
+    case.updated_at = summary.checked_at
+    await asyncio.to_thread(
+        _save_case_atomic,
+        case,
+        expected_revision=base_revision,
+        expected_etag=etag,
+    )
+    return case
+
+
 async def run_review_for_case(
     case_id: str,
     owner_id: str,
@@ -1888,13 +2410,21 @@ async def run_review_for_case(
     enable_llm_review: bool = False,
     enable_web_iq: bool = False,
     review_model: str | None = None,
+    target_source: Literal["original", "revised"] = "original",
 ) -> ReviewCase:
-    """案件に対して判定前グラウンディング + 審査（スレッドオフロード + 原子的 CAS 保存）を実行する。"""
+    """案件に対して判定前グラウンディング + 審査（スレッドオフロード + 原子的 CAS 保存）を実行する。
+
+    `target_source="revised"` は局所反映済みの修正版を決定的ルールで非破壊に再検査し、前回指摘との
+    突合（解消・残存・新規）だけを記録する（AI 文脈審査・Web IQ は再検査では実行しない）。
+    """
     from src.model_deployments import resolve_model_deployment
 
     validated_model: str | None = None
     if review_model and review_model.strip():
         validated_model = resolve_model_deployment(review_model.strip())
+
+    if target_source == "revised":
+        return await _recheck_revised_document(case_id, owner_id, expected_revision=expected_revision)
 
     case, etag = await asyncio.to_thread(load_case_with_etag_sync, case_id, owner_id, ReviewCase)
     if case is None:
@@ -1929,13 +2459,15 @@ async def run_review_for_case(
         )
     evidence_sources.append(iq_record)
 
-    findings, unverified_rules = await asyncio.to_thread(
-        evaluate_document_deterministic,
+    findings_result = await asyncio.to_thread(
+        evaluate_document_deterministic_detailed,
         pack,
         case.original_document,
         case.custom_regulations,
         foundry_iq_record=iq_record,
     )
+    findings = findings_result.findings
+    unverified_rules = findings_result.unverified_rules
 
     web_iq_context = ""
     web_iq_record: EvidenceSourceRecord | None = None
@@ -1994,6 +2526,12 @@ async def run_review_for_case(
     latest.last_diff = ""
     latest.apply_audit = None
     latest.office_patch_audit = None
+    _clear_recheck(latest)
+    _refresh_case_coverage(
+        latest,
+        custom_rule_total=findings_result.custom_rule_total,
+        custom_rule_manual_count=findings_result.custom_rule_manual_count,
+    )
     latest.status = "reviewed"
     latest.revision += 1
     latest.updated_at = _utc_now_iso()
@@ -2039,8 +2577,9 @@ async def update_finding_decision(
         target.reviewer_comment = sanitize_xml_text(reviewer_comment)[:500]
     target.decided_at = _utc_now_iso()
 
-    # 採否が変わった時点で原本 Office への反映検証結果は無効（再適用で再検証する）
+    # 採否が変わった時点で原本 Office への反映検証結果と修正版の再検査結果は無効（再適用で再検証する）
     case.office_patch_audit = None
+    _clear_recheck(case)
     if case.status in ("applied", "approved") or case.apply_audit is not None:
         _invalidate_active_approvals(case, f"指摘 {finding_id} の採否・内容変更により承認が自動失効しました")
         case.status = "reviewed"
@@ -2093,6 +2632,7 @@ async def bulk_update_finding_decisions(
         return case
 
     case.office_patch_audit = None
+    _clear_recheck(case)
     if case.status in ("applied", "approved") or case.apply_audit is not None:
         _invalidate_active_approvals(case, f"一括採否更新（{updated}件）により承認が自動失効しました")
         case.status = "reviewed"
@@ -2141,6 +2681,7 @@ async def apply_case_findings(
     case.revised_document = revised
     case.last_diff = diff_text
     case.apply_audit = audit
+    _clear_recheck(case)
     case.status = "applied"
     case.revision += 1
     case.updated_at = audit.applied_at
@@ -2220,6 +2761,13 @@ async def approve_review_case(
             )
 
     open_high = [f.finding_id for f in case.findings if f.severity == "high" and f.decision == "pending"]
+    if case.recheck_summary and case.recheck_summary.new_finding_ids:
+        new_id_set = set(case.recheck_summary.new_finding_ids)
+        open_high.extend(
+            f"2稿新規:{f.finding_id}"
+            for f in case.revised_recheck_findings
+            if f.finding_id in new_id_set and f.severity == "high"
+        )
     if open_high and not acknowledge_open_high:
         raise ValueError(
             f"未対応の重大指摘 (High) が {len(open_high)} 件残っています（{', '.join(open_high[:5])}）。"
@@ -2295,6 +2843,7 @@ __all__ = [
     "ApplyAuditSummary",
     "ApprovalRecord",
     "CURRENT_APPROVAL_HASH_VERSION",
+    "DeterministicReviewResult",
     "EvidenceSourceRecord",
     "EvidenceState",
     "FindingDecision",
@@ -2303,9 +2852,12 @@ __all__ = [
     "MAX_DOCUMENT_CHARS",
     "MAX_FINDINGS",
     "MAX_HITS_PER_RULE",
+    "MAX_UNVERIFIED_CUSTOM_RULES",
     "MAX_UPLOAD_BYTES",
     "OfficePatchAuditSummary",
+    "RecheckSummary",
     "ReviewCase",
+    "ReviewCoverageSummary",
     "ReviewFinding",
     "RevisionConflictError",
     "SeverityLevel",
@@ -2313,18 +2865,28 @@ __all__ = [
     "apply_accepted_findings_to_document",
     "apply_case_findings",
     "approve_review_case",
+    "build_text_docx_redline",
     "bulk_update_finding_decisions",
     "clear_workbench_store",
+    "count_custom_regulation_clauses",
     "create_review_case",
+    "delete_review_case",
     "evaluate_document_deterministic",
+    "evaluate_document_deterministic_detailed",
     "export_case_docx",
+    "export_case_docx_redline",
     "export_case_markdown",
     "export_case_pptx",
     "export_case_xlsx",
+    "extract_text_and_coverage_from_bytes",
     "extract_text_from_bytes",
     "extract_text_from_upload",
+    "extract_upload_with_coverage",
     "get_review_case",
     "list_review_case_summaries",
+    "map_normalized_span",
+    "normalize_for_match_with_map",
+    "redline_mode_for_case",
     "run_review_for_case",
     "sanitize_xml_text",
     "update_finding_decision",

@@ -12,6 +12,7 @@
   Cosmos は Transactional Batch またはステージング TTL + 補償削除）、失敗した案件作成が永続 (ttl=-1) の
   孤児原本を残さないようにする。保存は新規作成のみで、既存項目を上書きしない。
 - 読み込み時は保存済み SHA-256 と実データを照合し、改ざん・破損を検出したら ValueError を送出する。
+- 案件削除時は `delete_case_and_binary_sync` で案件と原本を所有者チェック付きで同時に削除する。
 """
 
 from __future__ import annotations
@@ -203,11 +204,15 @@ def prepare_source_binary(case_id: str, owner_id: str, filename: str, raw_bytes:
 
 
 def apply_binary_result_to_case(case: ReviewCase, result: BinaryStoreResult) -> None:
-    """原本保管結果を案件の原本メタデータ（保管有無・拡張子・SHA-256・注記）へ反映する。"""
+    """原本保管結果を案件の原本メタデータ（保管有無・拡張子・SHA-256・注記・審査カバレッジ）へ反映する。"""
     case.has_preserved_source_binary = result.stored
     case.source_binary_ext = result.ext.lstrip(".") if result.stored else ""
     case.source_binary_sha256 = result.sha256 if result.stored else ""
     case.source_binary_note = result.note
+    # 保存時点で保管をスキップした場合（Cosmos 413 等）も、カバレッジ表示が「原本あり」のまま残らないようにする
+    if case.coverage is not None and not result.stored:
+        case.coverage.preserved_original_available = False
+        case.coverage.preserved_original_reason = result.note or case.coverage.preserved_original_reason
 
 
 def _cosmos_binary_item_id(case_id: str) -> str:
@@ -519,3 +524,92 @@ def clear_sqlite_binaries_sync() -> None:
     """テスト用: SQLite の原本バイナリテーブルを初期化する。"""
     with closing(_connect_sqlite()) as conn, conn:
         conn.execute("DELETE FROM workbench_binaries")
+
+
+def _delete_cosmos_item(container: Any, item_id: str, owner_id: str) -> bool:
+    """所有者パーティション内の項目を削除する（404 は False、その他の障害は 503 として失敗を明示）。"""
+    try:
+        container.delete_item(item=item_id, partition_key=owner_id)
+    except Exception as exc:
+        if workbench_store._is_cosmos_status(exc, 404):
+            return False
+        logger.error("Workbench Cosmos 項目の削除に失敗しました（%s）: %s", item_id, exc)
+        raise workbench_store.StorageUnavailableError("案件の削除に失敗しました（Cosmos DB 障害）。") from exc
+    return True
+
+
+def _delete_case_and_binary_cosmos(case_id: str, owner_id: str) -> tuple[bool, bool]:
+    container = workbench_store._get_cosmos_container()
+    case_item_id = f"{workbench_store._COSMOS_ID_PREFIX}{case_id}"
+    binary_item_id = _cosmos_binary_item_id(case_id)
+    try:
+        item = container.read_item(item=case_item_id, partition_key=owner_id)
+    except Exception as exc:
+        if workbench_store._is_cosmos_status(exc, 404):
+            return False, False
+        logger.error("Workbench 削除対象案件の Cosmos 読込に失敗しました: %s", exc)
+        raise workbench_store.StorageUnavailableError("案件の削除に失敗しました（Cosmos DB 障害）。") from exc
+    # 案件 ID に「bin-」等を指定して原本項目など案件以外の項目を消させない
+    if (
+        not isinstance(item, dict)
+        or item.get("doc_type") != workbench_store._COSMOS_DOC_TYPE
+        or item.get("user_id") != owner_id
+    ):
+        return False, False
+
+    has_binary = False
+    try:
+        bin_item = container.read_item(item=binary_item_id, partition_key=owner_id)
+        has_binary = isinstance(bin_item, dict) and bin_item.get("doc_type") == _COSMOS_BINARY_DOC_TYPE
+    except Exception as exc:
+        if not workbench_store._is_cosmos_status(exc, 404):
+            logger.error("Workbench 原本バイナリの存在確認に失敗しました: %s", exc)
+            raise workbench_store.StorageUnavailableError("案件の削除に失敗しました（Cosmos DB 障害）。") from exc
+
+    # 同一パーティション (user_id = 所有者) の案件＋原本を Transactional Batch で原子的に同時削除する (B4)
+    execute_batch = getattr(container, "execute_item_batch", None)
+    if has_binary and callable(execute_batch):
+        try:
+            execute_batch(
+                batch_operations=[("delete", (binary_item_id,)), ("delete", (case_item_id,))],
+                partition_key=owner_id,
+            )
+            return True, True
+        except Exception as exc:
+            if workbench_store._is_cosmos_status(exc, 404):
+                # 原本が同時操作で既に消えていた場合は案件単体削除へフォールバック
+                has_binary = False
+            else:
+                logger.error("Workbench Cosmos Transactional Batch 削除に失敗しました: %s", exc)
+                raise workbench_store.StorageUnavailableError("案件の削除に失敗しました（Cosmos DB 障害）。") from exc
+
+    if has_binary:
+        # execute_item_batch 非対応環境（軽量テストモック等）のフォールバック
+        binary_deleted = _delete_cosmos_item(container, binary_item_id, owner_id)
+        case_deleted = _delete_cosmos_item(container, case_item_id, owner_id)
+        return case_deleted, binary_deleted
+
+    case_deleted = _delete_cosmos_item(container, case_item_id, owner_id)
+    return case_deleted, False
+
+
+def delete_case_and_binary_sync(case_id: str, owner_id: str) -> tuple[bool, bool]:
+    """所有者一致の案件と保管済み原本バイナリを完全削除し、(案件を削除したか, 原本を削除したか) を返す。
+
+    - SQLite: 単一トランザクションで案件と原本を削除する（別所有者の案件・原本には触れない）
+    - Cosmos: 所有者パーティションで案件項目を確認してから原本 → 案件の順に削除する。案件が存在しない
+      （別所有者を含む）場合は何も削除せず (False, False)。障害時は StorageUnavailableError（503）で失敗を明示する
+    """
+    if not case_id or not owner_id:
+        return False, False
+    if workbench_store._is_cosmos_configured():
+        return _delete_case_and_binary_cosmos(case_id, owner_id)
+
+    with closing(_connect_sqlite()) as conn, conn:
+        if not workbench_store.delete_case_sqlite(conn, case_id, owner_id):
+            return False, False
+        cur = conn.execute(
+            "DELETE FROM workbench_binaries WHERE case_id = ? AND owner_id = ?",
+            (case_id, owner_id),
+        )
+        return True, cur.rowcount > 0

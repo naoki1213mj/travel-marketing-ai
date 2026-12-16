@@ -928,3 +928,301 @@ describe('ReviewWorkbench Phase 3 hardening', () => {
     expect(((uploadCall?.[1] as RequestInit).body as FormData).get('file')).toHaveProperty('name', 'deck.pptx')
   })
 })
+
+const APPLIED_CASE = {
+  ...SAMPLE_CASE,
+  revision: 4,
+  status: 'applied',
+  revised_document: 'Microsoft Foundry を導入します。\n変更禁止の契約条件。',
+  last_diff:
+    '--- original\n+++ revised\n@@ -1,2 +1,2 @@\n-Azure AI Foundry を導入します。\n+Microsoft Foundry を導入します。\n 変更禁止の契約条件。',
+  findings: [{ ...SAMPLE_CASE.findings[0], decision: 'accepted' }],
+  apply_audit: {
+    applied_finding_ids: ['REV-001'],
+    conflicted_finding_ids: [],
+    skipped_finding_ids: [],
+    total_original_lines: 2,
+    changed_lines: 1,
+    unchanged_lines: 1,
+    appended_notes: 0,
+    applied_at: '2026-12-16T00:01:00+00:00',
+  },
+}
+
+const CASE_LIST_ITEM = {
+  case_id: 'case-123',
+  domain_id: 'proposal_review',
+  pack_version: '1.0.0',
+  title: '提案書ドラフト',
+  status: 'applied',
+  finding_count: 1,
+  high_count: 0,
+  accepted_count: 1,
+  updated_at: '2026-12-16T00:01:00+00:00',
+}
+
+describe('ReviewWorkbench Phase 3.5 practitioner upgrades', () => {
+  beforeEach(() => {
+    mockFetch.mockReset()
+  })
+
+  it('downloads a Word tracked-changes redline for a text case as redline-review-<id>.docx and summarizes it', async () => {
+    const templates: Record<string, string> = {
+      'workbench.export.redline_summary': 'Redline {n} applied',
+      'workbench.export.redline_mode.generated_docx': 'from text',
+      'workbench.export.unmapped': '{n} unmapped',
+    }
+    const templatedT = (key: string) => templates[key] ?? key
+    const downloads: string[] = []
+    vi.stubGlobal('URL', { ...URL, createObjectURL: vi.fn(() => 'blob:redline'), revokeObjectURL: vi.fn() })
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(function (this: HTMLAnchorElement) {
+        downloads.push(this.download)
+      })
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
+      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ case: SAMPLE_CASE }), { status: 201 })
+      }
+      if (url.includes('/export?format=docx_redline')) {
+        return new Response(new Blob(['docx-bytes']), {
+          status: 200,
+          headers: {
+            'X-Workbench-Patched-Count': '2',
+            'X-Workbench-Conflicted-Count': '0',
+            'X-Workbench-Unmapped-Count': '1',
+            'X-Workbench-Redline-Mode': 'generated_docx',
+            'X-Workbench-Case-Revision': '2',
+          },
+        })
+      }
+      return undefined
+    })
+
+    try {
+      render(<ReviewWorkbench t={templatedT} />)
+      await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+      fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+      fireEvent.click(screen.getByText('workbench.action.run_review'))
+
+      // 原本バイナリのないテキスト案件でも Word 赤入れは出力できる
+      const redlineButton = await screen.findByRole('button', { name: 'workbench.export.redline_button' })
+      expect(screen.queryByRole('button', { name: /workbench\.export\.original_button/ })).not.toBeInTheDocument()
+      fireEvent.click(redlineButton)
+
+      const summary = await screen.findByRole('group', { name: 'workbench.export.redline_summary_label' })
+      expect(summary).toHaveTextContent('Redline 2 applied')
+      expect(summary).toHaveTextContent('from text')
+      expect(summary).toHaveTextContent('1 unmapped')
+      expect(screen.getByRole('status')).toHaveTextContent('Redline 2 applied (from text) / 1 unmapped')
+
+      const exportCall = mockFetch.mock.calls.find((c) => String(c[0]).includes('/export?format=docx_redline'))
+      expect(String(exportCall?.[0])).toContain('/export?format=docx_redline&expected_revision=2')
+      expect((exportCall?.[1] as RequestInit)?.headers).toMatchObject({ Authorization: 'Bearer test-token' })
+      expect(downloads).toEqual(['redline-review-case-123.docx'])
+    } finally {
+      clickSpy.mockRestore()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('shows honest review coverage and expands to exclusions plus the manual custom-rule checklist', async () => {
+    const exclusion = 'スキャン画像のみのページは OCR 未実行のため審査対象外です'
+    const manualRules = ['第12条 申込金の返金条件を明示すること', '第48条 写真はイメージである旨を併記すること']
+    const coveredCase = {
+      ...SAMPLE_CASE,
+      source_filename: 'brochure.pdf',
+      unverified_custom_rules: manualRules,
+      coverage: {
+        source_format: 'pdf',
+        source_size_bytes: 20480,
+        total_chars: 1200,
+        total_lines: 80,
+        unit_label: 'ページ',
+        total_units: 24,
+        extracted_units: 21,
+        empty_or_image_only_units: 3,
+        preserved_original_available: false,
+        preserved_original_reason: 'PDF 原本への直接書き戻しは非対応です',
+        custom_rule_total: 5,
+        custom_rule_auto_evaluated: 3,
+        custom_rule_manual_count: 2,
+        exclusions: [exclusion],
+      },
+    }
+    const templates: Record<string, string> = {
+      'workbench.coverage.read_range': '{extracted}/{total} {unit} read',
+      'workbench.coverage.image_only': '{n} image-only {unit} skipped',
+      'workbench.coverage.custom_rules': 'auto {auto} / manual {manual}',
+      'workbench.coverage.unit.pdf': 'pages',
+      'workbench.coverage.manual_title': 'Manual checklist ({n})',
+    }
+    const templatedT = (key: string) => templates[key] ?? key
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) =>
+      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+        ? new Response(JSON.stringify({ case: coveredCase }), { status: 201 })
+        : undefined,
+    )
+
+    render(<ReviewWorkbench t={templatedT} />)
+    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+    fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+    fireEvent.click(screen.getByText('workbench.action.run_review'))
+
+    const strip = await screen.findByRole('group', { name: 'workbench.coverage.label' })
+    expect(strip).toHaveTextContent('21/24 pages read')
+    expect(strip).toHaveTextContent('3 image-only pages skipped')
+    expect(strip).toHaveTextContent('auto 3 / manual 2')
+    expect(within(strip).queryByText(exclusion)).not.toBeInTheDocument()
+    // 修正版がまだないため 2 稿目の再チェックは出さない
+    expect(screen.queryByRole('button', { name: 'workbench.action.recheck_revised' })).not.toBeInTheDocument()
+
+    const toggle = within(strip).getByRole('button', { name: 'workbench.coverage.details' })
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    expect(within(strip).getByText(exclusion)).toBeInTheDocument()
+    expect(within(strip).getByText('PDF 原本への直接書き戻しは非対応です')).toBeInTheDocument()
+
+    const checklist = within(strip).getByRole('list', { name: 'Manual checklist (2)' })
+    const items = within(checklist).getAllByRole('listitem')
+    expect(items).toHaveLength(2)
+    expect(items[0]).toHaveTextContent(manualRules[0])
+    expect(items[1]).toHaveTextContent(manualRules[1])
+    // 手動確認の条文は指摘一覧に混ぜない
+    expect(screen.getAllByRole('article')).toHaveLength(1)
+  })
+
+  it('re-checks the revised draft with target_source=revised and shows resolved / remaining / new counts non-destructively', async () => {
+    const rechecked = {
+      ...APPLIED_CASE,
+      revision: 5,
+      recheck_summary: {
+        target_source: 'revised',
+        previous_finding_count: 2,
+        resolved_count: 1,
+        remaining_count: 1,
+        new_count: 1,
+        resolved_finding_ids: ['REV-001'],
+        remaining_finding_ids: ['REV-002'],
+        new_finding_ids: ['RCK-002'],
+        excluded_llm_finding_count: 1,
+        checked_at: '2026-12-16T00:02:00+00:00',
+      },
+      revised_recheck_findings: [
+        { ...SAMPLE_CASE.findings[0], finding_id: 'RCK-001', title: '残存する旧表記' },
+        { ...SAMPLE_CASE.findings[0], finding_id: 'RCK-002', severity: 'high', location: 'L2', title: '修正で生じた新規リスク' },
+      ],
+    }
+    const templates: Record<string, string> = {
+      'workbench.recheck.summary': 'resolved {resolved} / remaining {remaining} / new {new}',
+      'workbench.recheck.excluded_llm': '{n} AI findings excluded',
+    }
+    const templatedT = (key: string) => templates[key] ?? key
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
+      if (url.endsWith('/api/workbench/cases') && init?.method !== 'POST') {
+        return new Response(JSON.stringify({ cases: [CASE_LIST_ITEM] }), { status: 200 })
+      }
+      if (url.endsWith('/api/workbench/cases/case-123') && !init?.method) {
+        return new Response(JSON.stringify({ case: APPLIED_CASE }), { status: 200 })
+      }
+      if (url.endsWith('/api/workbench/cases/case-123/review') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ case: rechecked }), { status: 200 })
+      }
+      return undefined
+    })
+
+    render(<ReviewWorkbench t={templatedT} />)
+    const recent = await screen.findByLabelText('workbench.recent.label')
+    fireEvent.change(recent, { target: { value: 'case-123' } })
+    await screen.findByText('+Microsoft Foundry を導入します。')
+
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.action.recheck_revised' }))
+    const banner = await screen.findByRole('group', { name: 'workbench.recheck.label' })
+    expect(banner).toHaveTextContent('resolved 1 / remaining 1 / new 1')
+    expect(banner).toHaveTextContent('1 AI findings excluded')
+    const newFindings = within(banner).getByRole('list', { name: 'workbench.recheck.new_findings_label' })
+    expect(newFindings).toHaveTextContent('修正で生じた新規リスク')
+    expect(newFindings).not.toHaveTextContent('残存する旧表記')
+    expect(screen.getByRole('status')).toHaveTextContent('resolved 1 / remaining 1 / new 1')
+
+    expect(findJsonBody('/api/workbench/cases/case-123/review')).toMatchObject({
+      expected_revision: 4,
+      target_source: 'revised',
+    })
+    // 原文の差分・指摘カードはそのまま残る
+    expect(screen.getByText('+Microsoft Foundry を導入します。')).toBeInTheDocument()
+    expect(screen.getByText('REV-001')).toBeInTheDocument()
+    expect(screen.queryByText('RCK-001')).not.toBeInTheDocument()
+  })
+
+  it('deletes the case and its stored original only after confirmation, then clears and reports the active case', async () => {
+    const templates: Record<string, string> = {
+      'workbench.delete.confirm': 'Delete {title} permanently?',
+      'workbench.announce.case_deleted': 'Deleted {title}.',
+      'workbench.announce.case_deleted_binary': 'Original removed.',
+    }
+    const templatedT = (key: string) => templates[key] ?? key
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+    const onActiveCaseChange = vi.fn()
+    const onOpenArchitecture = vi.fn()
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
+      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ case: PRESERVED_PPTX_CASE }), { status: 201 })
+      }
+      if (url.endsWith('/api/workbench/cases/case-123') && init?.method === 'DELETE') {
+        return new Response(
+          JSON.stringify({
+            deleted: true,
+            case_id: 'case-123',
+            binary_deleted: true,
+            deleted_at: '2026-12-16T00:03:00+00:00',
+          }),
+          { status: 200 },
+        )
+      }
+      return undefined
+    })
+    const deleteCalls = () => mockFetch.mock.calls.filter((c) => (c[1] as RequestInit | undefined)?.method === 'DELETE')
+
+    try {
+      render(
+        <ReviewWorkbench t={templatedT} onActiveCaseChange={onActiveCaseChange} onOpenArchitecture={onOpenArchitecture} />,
+      )
+      await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+      fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+      fireEvent.click(screen.getByText('workbench.action.run_review'))
+      await screen.findByText('REV-001')
+      expect(onActiveCaseChange).toHaveBeenLastCalledWith(expect.objectContaining({ case_id: 'case-123' }))
+
+      // 根拠ソース欄から構成図（今回の判定経路）を開ける
+      fireEvent.click(screen.getByRole('button', { name: 'workbench.evidence.open_architecture' }))
+      expect(onOpenArchitecture).toHaveBeenCalledTimes(1)
+
+      const deleteButton = screen.getByRole('button', { name: 'workbench.action.delete_case' })
+      fireEvent.click(deleteButton)
+      expect(confirmSpy).toHaveBeenLastCalledWith('Delete 提案書ドラフト permanently?')
+      expect(deleteCalls()).toHaveLength(0)
+      expect(screen.getByText('REV-001')).toBeInTheDocument()
+
+      fireEvent.click(deleteButton)
+      await waitFor(() => expect(screen.queryByText('REV-001')).not.toBeInTheDocument())
+      expect(deleteCalls()).toHaveLength(1)
+      expect(String(deleteCalls()[0][0])).toMatch(/\/api\/workbench\/cases\/case-123$/)
+      expect((deleteCalls()[0][1] as RequestInit).headers).toMatchObject({ Authorization: 'Bearer test-token' })
+      expect(screen.getByRole('status')).toHaveTextContent('Deleted 提案書ドラフト. Original removed.')
+      // 削除済み案件の原稿を画面に残さず、一覧も再取得する
+      expect(screen.getByLabelText('workbench.document.label')).toHaveValue('')
+      expect(screen.queryByRole('button', { name: 'workbench.action.delete_case' })).not.toBeInTheDocument()
+      expect(onActiveCaseChange).toHaveBeenLastCalledWith(null)
+      const deleteIndex = mockFetch.mock.calls.findIndex((c) => (c[1] as RequestInit | undefined)?.method === 'DELETE')
+      expect(
+        mockFetch.mock.calls
+          .slice(deleteIndex + 1)
+          .some((c) => String(c[0]).endsWith('/api/workbench/cases') && !(c[1] as RequestInit | undefined)?.method),
+      ).toBe(true)
+    } finally {
+      confirmSpy.mockRestore()
+    }
+  })
+})

@@ -5,21 +5,27 @@ import {
   Calculator,
   Check,
   CheckCheck,
+  ChevronDown,
   Download,
+  FileDiff,
   FilePlus2,
   FileSpreadsheet,
   FileText,
   FileUp,
   Globe,
   Info,
+  ListChecks,
   Play,
   Presentation,
   RefreshCw,
   RotateCcw,
+  ScanSearch,
   Settings2,
   ShieldCheck,
   Sparkles,
+  Trash2,
   Upload,
+  Waypoints,
   X,
 } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState, type DragEvent as ReactDragEvent } from 'react'
@@ -30,6 +36,7 @@ import {
   approveWorkbenchCase,
   bulkUpdateWorkbenchFindings,
   createWorkbenchCase,
+  deleteWorkbenchCase,
   downloadWorkbenchExport,
   fetchDomainPacks,
   getLastWorkbenchAuthNeedsSignIn,
@@ -62,10 +69,15 @@ interface ReviewWorkbenchProps {
   /** 画面に表示中か。非表示中 (パイプラインモード) は j/k ショートカットを無効化する */
   active?: boolean
   t: (key: string) => string
+  /** 表示中の案件が変わるたびに通知する（構成図モーダルで今回の案件の実経路を示すため） */
+  onActiveCaseChange?: (activeCase: ReviewCase | null) => void
+  /** 根拠ソース欄から Azure 構成図モーダルを開く */
+  onOpenArchitecture?: () => void
 }
 
 type DrawerKey = 'none' | 'custom_reg' | 'foundry' | 'benchmark' | 'roi'
 type SelectionOrigin = 'card' | 'line' | 'keyboard'
+type SummarizedExportFormat = Extract<ExportFormat, 'original' | 'docx_redline'>
 
 const SEVERITY_STYLES: Record<SeverityLevel, string> = {
   high: 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300',
@@ -98,7 +110,21 @@ const EXPORT_FORMAT_LABEL: Record<ExportFormat, string> = {
   pptx: 'PPTX',
   md: 'Markdown',
   original: 'Office',
+  docx_redline: 'Word redline',
 }
+
+// 審査カバレッジの単位ラベル（source_format 別。未知の形式はバックエンドの unit_label を使う）
+const COVERAGE_UNIT_KEY: Record<string, string> = {
+  docx: 'workbench.coverage.unit.docx',
+  pptx: 'workbench.coverage.unit.pptx',
+  xlsx: 'workbench.coverage.unit.xlsx',
+  pdf: 'workbench.coverage.unit.pdf',
+  md: 'workbench.coverage.unit.line',
+  txt: 'workbench.coverage.unit.line',
+  text: 'workbench.coverage.unit.line',
+}
+
+const MAX_RECHECK_NEW_FINDINGS_SHOWN = 5
 
 const INTAKE_EXTENSIONS = ['.txt', '.md', '.markdown', '.docx', '.pptx', '.xlsx', '.pdf']
 const DEFERRED_FINDING_INDEX = 6
@@ -130,7 +156,13 @@ const PILL_IDLE =
   'border-[var(--panel-border)] bg-[var(--panel-strong)] text-[var(--text-secondary)] hover:border-[var(--accent)]/45 hover:text-[var(--text-primary)]'
 const PILL_ACTIVE = 'border-[var(--accent)]/55 bg-[var(--accent-soft)] text-[var(--accent-strong)]'
 
-export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWorkbenchProps) {
+export function ReviewWorkbench({
+  initialDomainId,
+  active = true,
+  t,
+  onActiveCaseChange,
+  onOpenArchitecture,
+}: ReviewWorkbenchProps) {
   const [domains, setDomains] = useState<DomainPackSummary[]>([])
   const [selectedDomainId, setSelectedDomainId] = useState<string>(initialDomainId || 'proposal_review')
   const [title, setTitle] = useState('')
@@ -151,18 +183,22 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
   const [approvalComment, setApprovalComment] = useState('')
   const [ackOpenHigh, setAckOpenHigh] = useState(false)
   const [ackOfficeExceptions, setAckOfficeExceptions] = useState(false)
+  const [showAllRecheckNew, setShowAllRecheckNew] = useState(false)
   const [approvalDialogOpen, setApprovalDialogOpen] = useState(false)
   const [recentCases, setRecentCases] = useState<ReviewCaseListItem[]>([])
   const [loading, setLoading] = useState(false)
   const [mutating, setMutating] = useState(false)
   const [applying, setApplying] = useState(false)
   const [approving, setApproving] = useState(false)
+  const [rechecking, setRechecking] = useState(false)
+  const [deleting, setDeleting] = useState(false)
   const [exportingFormat, setExportingFormat] = useState<ExportFormat | null>(null)
   // 案件 ID とリビジョンにひも付けて保持し、別案件・別リビジョンの古いサマリを表示しない (B8)
-  const [originalExportSummary, setOriginalExportSummary] = useState<
-    { caseId: string; revision: number; result: ExportDownloadResult } | null
+  const [exportSummary, setExportSummary] = useState<
+    { caseId: string; revision: number; format: SummarizedExportFormat; result: ExportDownloadResult } | null
   >(null)
   const [binaryNoteCaseId, setBinaryNoteCaseId] = useState<string | null>(null)
+  const [coverageExpandedCaseId, setCoverageExpandedCaseId] = useState<string | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [authRequired, setAuthRequired] = useState(false)
   const [selectedFindingId, setSelectedFindingId] = useState<string | null>(null)
@@ -182,6 +218,8 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
   activeCaseIdRef.current = activeCase?.case_id ?? null
   const tRef = useRef(t)
   tRef.current = t
+  const onActiveCaseChangeRef = useRef(onActiveCaseChange)
+  onActiveCaseChangeRef.current = onActiveCaseChange
   const keyNavRef = useRef<(direction: 1 | -1) => boolean>(() => false)
 
   const uid = useId()
@@ -196,6 +234,8 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
   const webIqSwitchId = `${uid}-webiq-switch`
   const webIqDescId = `${uid}-webiq-desc`
   const binaryNoteId = `${uid}-binary-note`
+  const coverageDetailId = `${uid}-coverage-detail`
+  const manualChecklistTitleId = `${uid}-manual-checklist`
 
   const resetApprovalDraft = () => {
     setApprovalDialogOpen(false)
@@ -210,6 +250,8 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
     setMutating(false)
     setApplying(false)
     setApproving(false)
+    setRechecking(false)
+    setDeleting(false)
     setExportingFormat(null)
   }
 
@@ -273,6 +315,10 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
       alive = false
     }
   }, [initialDomainId])
+
+  useEffect(() => {
+    onActiveCaseChangeRef.current?.(activeCase)
+  }, [activeCase])
 
   const selectedPack = useMemo(
     () => domains.find((d) => d.id === selectedDomainId) ?? domains[0] ?? null,
@@ -367,7 +413,7 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
     syncCaseDrafts(nextCase)
     setSelectedFindingId(null)
     setFindingFilter('all')
-    setOriginalExportSummary(null)
+    setExportSummary(null)
     resetApprovalDraft()
     setAuthRequired(getLastWorkbenchAuthNeedsSignIn())
     refreshRecentCases()
@@ -453,6 +499,65 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
     }
   }
 
+  const describeRecheck = (nextCase: ReviewCase): string => {
+    const summary = nextCase.recheck_summary
+    if (!summary) return ''
+    return t('workbench.recheck.summary')
+      .replace('{resolved}', String(summary.resolved_count))
+      .replace('{remaining}', String(summary.remaining_count))
+      .replace('{new}', String(summary.new_count))
+  }
+
+  // 修正版（2 稿目）の非破壊再チェック: 原文の差分・採否・承認・表示中のタブは保持し、結果だけを受け取る
+  const handleRecheckRevised = async () => {
+    if (!activeCase || loading || mutating || applying || approving || rechecking || deleting) return
+    const targetCaseId = activeCase.case_id
+    const gen = requestGenRef.current
+    setRechecking(true)
+    setErrorMessage(null)
+    try {
+      const updated = await reRunWorkbenchReview(targetCaseId, {
+        expected_revision: activeCase.revision,
+        target_source: 'revised',
+      })
+      if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
+      setActiveCase((prev) => (!prev || prev.case_id !== targetCaseId || updated.revision >= prev.revision ? updated : prev))
+      refreshRecentCases()
+      announce(describeRecheck(updated))
+    } catch (err: unknown) {
+      if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
+      handleApiError(err, 'workbench.error.recheck_failed')
+      await resyncOnConflict(targetCaseId, gen, err)
+    } finally {
+      if (gen === requestGenRef.current) setRechecking(false)
+    }
+  }
+
+  // 案件レコードと保管済み原本バイナリの完全削除（確認ダイアログ必須・復元不可）
+  const handleDeleteCase = async () => {
+    if (!activeCase || loading || mutating || applying || approving || rechecking || deleting) return
+    const targetCaseId = activeCase.case_id
+    const targetTitle = activeCase.title || activeCase.case_id
+    if (!window.confirm(t('workbench.delete.confirm').replace('{title}', targetTitle))) return
+    const gen = requestGenRef.current
+    setDeleting(true)
+    setErrorMessage(null)
+    try {
+      const result = await deleteWorkbenchCase(targetCaseId)
+      refreshRecentCases()
+      if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
+      // 削除済み案件の原稿・独自規程を画面に残さない
+      handleNewCase()
+      const message = t('workbench.announce.case_deleted').replace('{title}', targetTitle)
+      announce(result.binary_deleted ? `${message} ${t('workbench.announce.case_deleted_binary')}` : message)
+    } catch (err: unknown) {
+      if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
+      handleApiError(err, 'workbench.error.delete_failed')
+    } finally {
+      if (gen === requestGenRef.current) setDeleting(false)
+    }
+  }
+
   const handleFileUpload = async (file: File | undefined) => {
     if (!file) return
     cancelPendingOperations()
@@ -509,7 +614,7 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
       setActiveCase(loaded)
       syncCaseDrafts(loaded)
       setSelectedFindingId(null)
-      setOriginalExportSummary(null)
+      setExportSummary(null)
       setDocTab(loaded.last_diff ? 'diff' : 'original')
       setAuthRequired(getLastWorkbenchAuthNeedsSignIn())
     } catch (err: unknown) {
@@ -558,7 +663,7 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
       })
       if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
       setActiveCase((prev) => (!prev || prev.case_id !== targetCaseId || updated.revision >= prev.revision ? updated : prev))
-      setOriginalExportSummary(null)
+      setExportSummary(null)
       if (docTab === 'diff' && !updated.last_diff) {
         setDocTab('original')
       }
@@ -607,7 +712,7 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
       })
       if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
       setActiveCase(updated)
-      setOriginalExportSummary(null)
+      setExportSummary(null)
       if (docTab === 'diff' && !updated.last_diff) {
         setDocTab('original')
       }
@@ -631,7 +736,7 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
       const updated = await applyWorkbenchFindings(targetCaseId, activeCase.revision)
       if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
       setActiveCase((prev) => (!prev || prev.case_id !== targetCaseId || updated.revision >= prev.revision ? updated : prev))
-      setOriginalExportSummary(null)
+      setExportSummary(null)
       setDocTab('diff')
       refreshRecentCases()
       announce(
@@ -667,7 +772,7 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
       })
       if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
       setActiveCase(updated)
-      setOriginalExportSummary(null)
+      setExportSummary(null)
       resetApprovalDraft()
       refreshRecentCases()
       // モーダルが閉じ、背景の inert が解除されてから読み上げる
@@ -681,12 +786,24 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
     }
   }
 
-  const describeOriginalExport = (result: ExportDownloadResult): string => {
-    const parts = [
-      `${t('workbench.export.original_summary').replace('{n}', String(result.patchedCount))}${
-        result.preservedFormat ? ` (.${result.preservedFormat.toUpperCase()})` : ''
-      }`,
-    ]
+  const redlineModeLabel = (mode: string | undefined): string =>
+    mode === 'preserved_docx' || mode === 'generated_docx' ? t(`workbench.export.redline_mode.${mode}`) : ''
+
+  const exportHeadline = (format: SummarizedExportFormat, result: ExportDownloadResult): string =>
+    t(format === 'docx_redline' ? 'workbench.export.redline_summary' : 'workbench.export.original_summary').replace(
+      '{n}',
+      String(result.patchedCount),
+    )
+
+  const describeExport = (format: SummarizedExportFormat, result: ExportDownloadResult): string => {
+    const headline = exportHeadline(format, result)
+    const qualifier =
+      format === 'docx_redline'
+        ? redlineModeLabel(result.redlineMode)
+        : result.preservedFormat
+          ? `.${result.preservedFormat.toUpperCase()}`
+          : ''
+    const parts = [qualifier ? `${headline} (${qualifier})` : headline]
     if (result.skippedFormulaCount > 0) {
       parts.push(t('workbench.export.skipped_formula').replace('{n}', String(result.skippedFormulaCount)))
     }
@@ -701,7 +818,7 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
   }
 
   const handleExport = async (format: ExportFormat) => {
-    if (!activeCase || exportingFormat || mutating || applying || approving || loading) return
+    if (!activeCase || exportingFormat || mutating || applying || approving || loading || rechecking || deleting) return
     const targetCaseId = activeCase.case_id
     const targetRevision = activeCase.revision
     const gen = requestGenRef.current
@@ -714,15 +831,15 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
       })
       // 出力中に案件が切り替わった場合は古い結果を破棄する
       if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
-      if (format === 'original' && result) {
-        setOriginalExportSummary({ caseId: targetCaseId, revision: targetRevision, result })
-        announce(describeOriginalExport(result))
+      if ((format === 'original' || format === 'docx_redline') && result) {
+        setExportSummary({ caseId: targetCaseId, revision: targetRevision, format, result })
+        announce(describeExport(format, result))
       } else {
         announce(t('workbench.announce.exported').replace('{format}', EXPORT_FORMAT_LABEL[format]))
       }
     } catch (err: unknown) {
       if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
-      setOriginalExportSummary(null)
+      setExportSummary(null)
       handleApiError(err, 'workbench.error.export_failed')
       await resyncOnConflict(targetCaseId, gen, err)
     } finally {
@@ -737,7 +854,7 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
     setSelectedFindingId(null)
     setDocTab('original')
     resetApprovalDraft()
-    setOriginalExportSummary(null)
+    setExportSummary(null)
     setErrorMessage(null)
   }
 
@@ -759,10 +876,14 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
     return list
   }, [activeCase, findingFilter])
 
-  const openHighCount = useMemo(
-    () => (activeCase?.findings ?? []).filter((f) => f.severity === 'high' && f.decision === 'pending').length,
-    [activeCase],
-  )
+  const openHighCount = useMemo(() => {
+    const baseOpen = (activeCase?.findings ?? []).filter((f) => f.severity === 'high' && f.decision === 'pending').length
+    const newIds = new Set(activeCase?.recheck_summary?.new_finding_ids ?? [])
+    const recheckNewHigh = (activeCase?.revised_recheck_findings ?? []).filter(
+      (f) => newIds.has(f.finding_id) && f.severity === 'high',
+    ).length
+    return baseOpen + recheckNewHigh
+  }, [activeCase])
 
   const autoFixablePendingCount = useMemo(
     () =>
@@ -938,20 +1059,37 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
     void handleFileUpload(file)
   }
 
-  const busy = loading || mutating || applying || approving
+  const busy = loading || mutating || applying || approving || rechecking || deleting
   const exportDisabled = exportingFormat !== null || busy
+  const canRecheckRevised = Boolean(
+    activeCase && (activeCase.apply_audit || activeCase.status === 'applied' || activeCase.status === 'approved'),
+  )
+  const revisedRecheck = activeCase?.recheck_summary?.target_source === 'revised' ? activeCase.recheck_summary : null
+  const recheckNewFindings = revisedRecheck
+    ? (activeCase?.revised_recheck_findings ?? []).filter((f) => revisedRecheck.new_finding_ids.includes(f.finding_id))
+    : []
+  const coverage = activeCase?.coverage ?? null
+  const manualCustomRules = activeCase?.unverified_custom_rules ?? []
+  const coverageUnitKey = coverage ? COVERAGE_UNIT_KEY[coverage.source_format] : undefined
+  const coverageUnit = coverageUnitKey ? t(coverageUnitKey) : (coverage?.unit_label ?? '')
+  const coverageHasDetails = Boolean(
+    coverage && (coverage.exclusions.length > 0 || coverage.preserved_original_reason || manualCustomRules.length > 0),
+  )
+  const coverageExpanded = coverageHasDetails && coverageExpandedCaseId === activeCase?.case_id
   const canExportOriginal = Boolean(activeCase?.has_preserved_source_binary && activeCase.source_binary_ext)
   const originalExtLabel = (activeCase?.source_binary_ext ?? '').toUpperCase()
   const binaryUnavailableNote =
     activeCase && !activeCase.has_preserved_source_binary ? (activeCase.source_binary_note ?? '').trim() : ''
   const showBinaryNote = Boolean(binaryUnavailableNote && binaryNoteCaseId === activeCase?.case_id)
   const visibleExportSummary =
-    originalExportSummary &&
+    exportSummary &&
     activeCase &&
-    originalExportSummary.caseId === activeCase.case_id &&
-    originalExportSummary.revision === activeCase.revision
-      ? originalExportSummary
+    exportSummary.caseId === activeCase.case_id &&
+    exportSummary.revision === activeCase.revision
+      ? exportSummary
       : null
+  const visibleRedlineModeLabel =
+    visibleExportSummary?.format === 'docx_redline' ? redlineModeLabel(visibleExportSummary.result.redlineMode) : ''
   const exportSummaryHasWarnings = Boolean(
     visibleExportSummary &&
       (visibleExportSummary.result.skippedFormulaCount > 0 ||
@@ -1063,10 +1201,21 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
               </>
             )}
             {activeCase && (
-              <button type="button" onClick={handleNewCase} className={`${PILL_BASE} ${PILL_IDLE} py-1`}>
-                <FilePlus2 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{t('workbench.action.new_case')}</span>
-              </button>
+              <>
+                <button type="button" onClick={handleNewCase} className={`${PILL_BASE} ${PILL_IDLE} py-1`}>
+                  <FilePlus2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{t('workbench.action.new_case')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteCase()}
+                  disabled={busy}
+                  className={`${PILL_BASE} border-[var(--panel-border)] bg-[var(--panel-strong)] py-1 text-[var(--text-secondary)] hover:border-rose-500/45 hover:text-rose-700 dark:hover:text-rose-300`}
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{deleting ? t('workbench.status.deleting') : t('workbench.action.delete_case')}</span>
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -1223,6 +1372,21 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
                 <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                 <span className="max-2xl:sr-only">{t('workbench.action.upload_file')}</span>
               </button>
+              {activeCase && canRecheckRevised && (
+                <button
+                  type="button"
+                  onClick={() => void handleRecheckRevised()}
+                  disabled={busy}
+                  title={t('workbench.action.recheck_revised_hint')}
+                  className={`${PILL_BASE} ${PILL_ACTIVE}`}
+                >
+                  <ListChecks
+                    className={`h-3.5 w-3.5 ${rechecking ? 'motion-safe:animate-pulse' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>{rechecking ? t('workbench.status.rechecking') : t('workbench.action.recheck_revised')}</span>
+                </button>
+              )}
               {activeCase ? (
                 <button
                   type="button"
@@ -1492,6 +1656,69 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
             </div>
           )}
 
+          {revisedRecheck && (
+            <div
+              role="group"
+              aria-label={t('workbench.recheck.label')}
+              className="border-b border-[var(--accent)]/30 bg-[var(--accent-soft)] px-4 py-2 text-xs text-[var(--accent-strong)] sm:px-5"
+            >
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span className="inline-flex items-center gap-1.5 font-semibold tabular-nums">
+                  <ListChecks className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  {t('workbench.recheck.summary')
+                    .replace('{resolved}', String(revisedRecheck.resolved_count))
+                    .replace('{remaining}', String(revisedRecheck.remaining_count))
+                    .replace('{new}', String(revisedRecheck.new_count))}
+                </span>
+                {revisedRecheck.excluded_llm_finding_count > 0 && (
+                  <span className="text-[11px] tabular-nums text-[var(--text-secondary)]">
+                    {t('workbench.recheck.excluded_llm').replace(
+                      '{n}',
+                      String(revisedRecheck.excluded_llm_finding_count),
+                    )}
+                  </span>
+                )}
+              </div>
+              {recheckNewFindings.length > 0 && (
+                <div className="mt-1.5 space-y-1">
+                  <ul
+                    aria-label={t('workbench.recheck.new_findings_label')}
+                    className="space-y-0.5 text-[11px] text-[var(--text-primary)]"
+                  >
+                    {(showAllRecheckNew
+                      ? recheckNewFindings
+                      : recheckNewFindings.slice(0, MAX_RECHECK_NEW_FINDINGS_SHOWN)
+                    ).map((f) => (
+                      <li key={f.finding_id} className="flex min-w-0 items-baseline gap-1.5">
+                        <span
+                          className={`shrink-0 rounded-full border px-1.5 text-[10px] font-semibold ${SEVERITY_STYLES[f.severity]}`}
+                        >
+                          {f.severity.toUpperCase()}
+                        </span>
+                        <span className="shrink-0 font-mono text-[var(--text-muted)]">{f.location}</span>
+                        <span className="min-w-0 break-words">
+                          {f.title}
+                          {f.original_excerpt ? `（「${f.original_excerpt}」）` : ''}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                  {recheckNewFindings.length > MAX_RECHECK_NEW_FINDINGS_SHOWN && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllRecheckNew((v) => !v)}
+                      className="text-[11px] font-semibold text-[var(--accent-strong)] underline hover:opacity-80"
+                    >
+                      {showAllRecheckNew
+                        ? '折りたたむ'
+                        : `ほか ${recheckNewFindings.length - MAX_RECHECK_NEW_FINDINGS_SHOWN} 件をすべて表示`}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           {activeCase?.approval_chain_valid === false && (
             <div className="flex items-center gap-2 border-b border-rose-500/40 bg-rose-500/12 px-4 py-2 text-xs font-semibold text-rose-800 dark:text-rose-300 sm:px-5">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -1517,6 +1744,97 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
             <div className="flex items-center gap-2 border-b border-amber-500/35 bg-amber-500/10 px-4 py-2 text-xs font-medium text-amber-800 dark:text-amber-300 sm:px-5">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>{t('workbench.approval.invalidated_badge')}</span>
+            </div>
+          )}
+
+          {coverage && (
+            <div
+              role="group"
+              aria-label={t('workbench.coverage.label')}
+              className="border-b border-[var(--panel-border)] px-4 py-2 text-xs text-[var(--text-secondary)] sm:px-5"
+            >
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                <span className="inline-flex items-center gap-1.5 font-semibold tabular-nums text-[var(--text-primary)]">
+                  <ScanSearch className="h-3.5 w-3.5 shrink-0 text-[var(--accent-strong)]" aria-hidden="true" />
+                  {t('workbench.coverage.read_range')
+                    .replace('{extracted}', String(coverage.extracted_units))
+                    .replace('{total}', String(coverage.total_units))
+                    .replace('{unit}', coverageUnit)}
+                </span>
+                {coverage.empty_or_image_only_units > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-amber-800 dark:text-amber-300">
+                    <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    {t('workbench.coverage.image_only')
+                      .replace('{n}', String(coverage.empty_or_image_only_units))
+                      .replace('{unit}', coverageUnit)}
+                  </span>
+                )}
+                {coverage.custom_rule_total > 0 && (
+                  <span className="tabular-nums">
+                    {t('workbench.coverage.custom_rules')
+                      .replace('{auto}', String(coverage.custom_rule_auto_evaluated))
+                      .replace('{manual}', String(coverage.custom_rule_manual_count))}
+                  </span>
+                )}
+                {coverageHasDetails && (
+                  <button
+                    type="button"
+                    aria-expanded={coverageExpanded}
+                    aria-controls={coverageDetailId}
+                    onClick={() => setCoverageExpandedCaseId(coverageExpanded ? null : (activeCase?.case_id ?? null))}
+                    className="ml-auto inline-flex min-h-0 items-center gap-1 text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    <span>{t('workbench.coverage.details')}</span>
+                    <ChevronDown
+                      className={`h-3.5 w-3.5 transition-transform ${coverageExpanded ? 'rotate-180' : ''}`}
+                      aria-hidden="true"
+                    />
+                  </button>
+                )}
+              </div>
+              {coverageExpanded && (
+                <div id={coverageDetailId} className="mt-2 grid gap-2.5 text-[11px] leading-relaxed">
+                  {(coverage.exclusions.length > 0 || coverage.preserved_original_reason) && (
+                    <section>
+                      <h3 className="font-semibold text-[var(--text-primary)]">
+                        {t('workbench.coverage.exclusions_title')}
+                      </h3>
+                      <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                        {coverage.exclusions.map((item) => (
+                          <li key={item} className="break-words">
+                            {item}
+                          </li>
+                        ))}
+                        {coverage.preserved_original_reason && (
+                          <li className="break-words">{coverage.preserved_original_reason}</li>
+                        )}
+                      </ul>
+                    </section>
+                  )}
+                  {manualCustomRules.length > 0 && (
+                    <section>
+                      <h3 id={manualChecklistTitleId} className="font-semibold text-[var(--text-primary)]">
+                        {t('workbench.coverage.manual_title').replace('{n}', String(manualCustomRules.length))}
+                      </h3>
+                      <p className="mt-0.5 text-[var(--text-muted)]">{t('workbench.coverage.manual_hint')}</p>
+                      <ol
+                        aria-labelledby={manualChecklistTitleId}
+                        className="mt-1.5 max-h-48 space-y-1 overflow-y-auto rounded-xl border border-[var(--panel-border)] bg-[var(--panel-strong)] p-2"
+                      >
+                        {manualCustomRules.map((rule, idx) => (
+                          <li key={`${idx}-${rule}`} className="flex min-w-0 items-start gap-2">
+                            <span
+                              aria-hidden="true"
+                              className="mt-0.5 h-3 w-3 shrink-0 rounded-[3px] border border-[var(--text-muted)]"
+                            />
+                            <span className="min-w-0 break-words text-[var(--text-primary)]">{rule}</span>
+                          </li>
+                        ))}
+                      </ol>
+                    </section>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -1710,42 +2028,61 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
                   </button>
                 )}
               </div>
-              {activeCase.evidence_sources.length > 0 && (
-                <ul role="list" aria-label={t('workbench.evidence.sources_label')} className="flex flex-wrap gap-1.5">
-                  {activeCase.evidence_sources.map((src, idx) => {
-                    const usedInVerdict = typeof src.used_in_verdict === 'boolean' ? src.used_in_verdict : null
-                    return (
-                      <li
-                        key={`${src.source}-${idx}`}
-                        title={src.excerpt}
-                        className={`inline-flex max-w-full items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] ${
-                          usedInVerdict === false
-                            ? 'border-dashed border-[var(--panel-border)] text-[var(--text-muted)]'
-                            : 'border-[var(--panel-border)] bg-[var(--panel-strong)] text-[var(--text-secondary)]'
-                        }`}
-                      >
-                        {usedInVerdict === true && (
-                          <BadgeCheck className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-                        )}
-                        <span className="shrink-0 font-semibold text-[var(--text-primary)]">
-                          {t(evidenceLabelKey(src.source, src.state))}
-                        </span>
-                        <span className="max-w-[180px] truncate">{src.title}</span>
-                        {usedInVerdict !== null && (
-                          <span
-                            className={`shrink-0 rounded-full px-1.5 text-[10px] font-semibold ${
-                              usedInVerdict
-                                ? 'bg-emerald-500/12 text-emerald-800 dark:text-emerald-300'
-                                : 'border border-dashed border-[var(--panel-border)] text-[var(--text-muted)]'
+              {(activeCase.evidence_sources.length > 0 || onOpenArchitecture) && (
+                <div className="flex flex-wrap items-start justify-between gap-1.5">
+                  {activeCase.evidence_sources.length > 0 && (
+                    <ul
+                      role="list"
+                      aria-label={t('workbench.evidence.sources_label')}
+                      className="flex min-w-0 flex-1 flex-wrap gap-1.5"
+                    >
+                      {activeCase.evidence_sources.map((src, idx) => {
+                        const usedInVerdict = typeof src.used_in_verdict === 'boolean' ? src.used_in_verdict : null
+                        return (
+                          <li
+                            key={`${src.source}-${idx}`}
+                            title={src.excerpt}
+                            className={`inline-flex max-w-full items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] ${
+                              usedInVerdict === false
+                                ? 'border-dashed border-[var(--panel-border)] text-[var(--text-muted)]'
+                                : 'border-[var(--panel-border)] bg-[var(--panel-strong)] text-[var(--text-secondary)]'
                             }`}
                           >
-                            {usedInVerdict ? t('workbench.evidence.used_in_verdict') : t('workbench.evidence.reference_only')}
-                          </span>
-                        )}
-                      </li>
-                    )
-                  })}
-                </ul>
+                            {usedInVerdict === true && (
+                              <BadgeCheck className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                            )}
+                            <span className="shrink-0 font-semibold text-[var(--text-primary)]">
+                              {t(evidenceLabelKey(src.source, src.state))}
+                            </span>
+                            <span className="max-w-[180px] truncate">{src.title}</span>
+                            {usedInVerdict !== null && (
+                              <span
+                                className={`shrink-0 rounded-full px-1.5 text-[10px] font-semibold ${
+                                  usedInVerdict
+                                    ? 'bg-emerald-500/12 text-emerald-800 dark:text-emerald-300'
+                                    : 'border border-dashed border-[var(--panel-border)] text-[var(--text-muted)]'
+                                }`}
+                              >
+                                {usedInVerdict ? t('workbench.evidence.used_in_verdict') : t('workbench.evidence.reference_only')}
+                              </span>
+                            )}
+                          </li>
+                        )
+                      })}
+                    </ul>
+                  )}
+                  {onOpenArchitecture && (
+                    <button
+                      type="button"
+                      aria-haspopup="dialog"
+                      onClick={onOpenArchitecture}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-dashed border-[var(--accent)]/45 px-2.5 py-0.5 text-[11px] font-semibold text-[var(--accent-strong)] transition hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                    >
+                      <Waypoints className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      <span>{t('workbench.evidence.open_architecture')}</span>
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           )}
@@ -1900,7 +2237,11 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
           {visibleExportSummary && (
             <div
               role="group"
-              aria-label={t('workbench.export.summary_label')}
+              aria-label={t(
+                visibleExportSummary.format === 'docx_redline'
+                  ? 'workbench.export.redline_summary_label'
+                  : 'workbench.export.summary_label',
+              )}
               className={`flex items-start justify-between gap-2 border-t px-4 py-2.5 text-xs sm:px-5 ${
                 exportSummaryHasWarnings
                   ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300'
@@ -1915,15 +2256,16 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
                 )}
                 <div className="min-w-0 space-y-0.5 tabular-nums">
                   <p className="break-words font-semibold">
-                    {t('workbench.export.original_summary').replace(
-                      '{n}',
-                      String(visibleExportSummary.result.patchedCount),
-                    )}
-                    {visibleExportSummary.result.preservedFormat && (
-                      <span className="ml-1.5 font-mono text-[11px] font-medium opacity-80">
-                        .{visibleExportSummary.result.preservedFormat.toUpperCase()}
-                      </span>
-                    )}
+                    {exportHeadline(visibleExportSummary.format, visibleExportSummary.result)}
+                    {visibleExportSummary.format === 'docx_redline'
+                      ? visibleRedlineModeLabel && (
+                          <span className="ml-1.5 text-[11px] font-medium opacity-80">{visibleRedlineModeLabel}</span>
+                        )
+                      : visibleExportSummary.result.preservedFormat && (
+                          <span className="ml-1.5 font-mono text-[11px] font-medium opacity-80">
+                            .{visibleExportSummary.result.preservedFormat.toUpperCase()}
+                          </span>
+                        )}
                     <span className="ml-1.5 rounded-full border border-current/30 px-1.5 font-mono text-[10px] font-medium opacity-80">
                       {t('workbench.export.revision_badge').replace('{n}', String(visibleExportSummary.revision))}
                     </span>
@@ -1970,7 +2312,7 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
                 type="button"
                 aria-label={t('workbench.export.dismiss')}
                 title={t('workbench.export.dismiss')}
-                onClick={() => setOriginalExportSummary(null)}
+                onClick={() => setExportSummary(null)}
                 className="inline-flex shrink-0 items-center justify-center rounded-full p-0.5 hover:opacity-75"
               >
                 <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -2010,7 +2352,7 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
                   type="button"
                   aria-haspopup="dialog"
                   onClick={openApprovalDialog}
-                  disabled={applying || approving || loading}
+                  disabled={applying || approving || loading || rechecking || deleting}
                   className="inline-flex items-center gap-1.5 rounded-full border border-emerald-600/45 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-500/20 disabled:opacity-45 dark:text-emerald-300"
                 >
                   <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
@@ -2065,6 +2407,16 @@ export function ReviewWorkbench({ initialDomainId, active = true, t }: ReviewWor
                 >
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Word</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={exportDisabled}
+                  onClick={() => void handleExport('docx_redline')}
+                  title={t('workbench.export.redline_hint')}
+                  className={exportButtonClass}
+                >
+                  <FileDiff className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" aria-hidden="true" />
+                  <span>{t('workbench.export.redline_button')}</span>
                 </button>
                 <button
                   type="button"

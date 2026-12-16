@@ -176,6 +176,15 @@ def insert_case_sqlite(conn: sqlite3.Connection, case: ReviewCase) -> None:
     )
 
 
+def delete_case_sqlite(conn: sqlite3.Connection, case_id: str, owner_id: str) -> bool:
+    """呼び出し側のトランザクション内で所有者一致の案件だけを削除し、削除できたかを返す。"""
+    cur = conn.execute(
+        "DELETE FROM workbench_cases WHERE case_id = ? AND owner_id = ?",
+        (case_id, owner_id),
+    )
+    return cur.rowcount > 0
+
+
 def save_case_sync(
     case: ReviewCase,
     *,

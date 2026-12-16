@@ -102,6 +102,13 @@ def _office_patch_audit_text(case: ReviewCase) -> str | None:
     return summary
 
 
+def _manual_check_rule_count(case: ReviewCase) -> int:
+    """手動確認が必要な持ち込み規程の条項数（チェックリストの記録上限で省略した条項も含める）。"""
+    if case.coverage is not None and case.coverage.custom_rule_manual_count:
+        return case.coverage.custom_rule_manual_count
+    return len(case.unverified_custom_rules)
+
+
 def _evidence_line(src: object) -> str:
     """根拠ソース 1 件の要約（判定反映の有無を必ず明示する）。"""
     state = getattr(src, "state", "")
@@ -147,7 +154,7 @@ def export_case_xlsx(case: ReviewCase, pack: DomainPack | None) -> bytes:
         ("指摘総数", len(case.findings)),
         ("重大度内訳", f"高: {high_cnt} / 中: {med_cnt} / 低: {low_cnt}"),
         ("採否内訳", f"採用: {acc_cnt} / 却下: {rej_cnt} / 未対応: {pen_cnt}"),
-        ("未自動判定の持ち込み規程数", len(case.unverified_custom_rules)),
+        ("未自動判定の持ち込み規程数", _manual_check_rule_count(case)),
         (
             "最新承認状態",
             f"承認済 ({active_approval.approver_name} / rev.{active_approval.approved_revision} / {active_approval.approved_at})"
@@ -626,7 +633,7 @@ def export_case_pptx(case: ReviewCase, pack: DomainPack | None) -> bytes:
 
     if case.unverified_custom_rules:
         up = atf.add_paragraph()
-        up.text = f"• 自動判定対象外の持ち込み規程（手動確認必須）: {len(case.unverified_custom_rules)} 件"
+        up.text = f"• 自動判定対象外の持ち込み規程（手動確認必須）: {_manual_check_rule_count(case)} 件"
         up.font.size = Pt(14)
         up.font.bold = True
         up.font.color.rgb = rose
