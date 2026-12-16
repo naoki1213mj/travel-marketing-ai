@@ -1,0 +1,170 @@
+{
+  "proposal_review": [
+    {
+      "case_id": "GOLD-PROP-01",
+      "title": "旧製品名と根拠なき削減率断言（過去差し戻し案件）",
+      "document": "# AI 基盤提案書\nAzure AI Foundry を導入し、推論費を必ず40%削減します。\n※記載金額は 2026-12 時点の公開小売価格（値引前）。配備リージョンは Japan East。最終判断は顧客承認者が実施します。",
+      "custom_regulations": "",
+      "expected_rule_ids": ["PROP-001", "PROP-003"],
+      "is_clean_control": false
+    },
+    {
+      "case_id": "GOLD-PROP-02",
+      "title": "完全閉域・越境ゼロ誤表現（セキュリティ部門差し戻し）",
+      "document": "# 構成案\nVNet 統合と PE によりシステム全体が完全閉域です。すべてのデータが日本国内から一切外に出ません。\n※確認日 2026-12 公開小売価格。配備リージョン Japan East。最終判断は人が確認します。",
+      "custom_regulations": "",
+      "expected_rule_ids": ["PROP-002", "PROP-006"],
+      "is_clean_control": false
+    },
+    {
+      "case_id": "GOLD-PROP-03",
+      "title": "Preview の GA 断言＋Fabric F64 低コスト誤記",
+      "document": "# 見積り提案\nModel Router Auto は GA済み の標準機能です。Fabric F64 は月額数万円の低コストで常時稼働します。\n※確認日 2026-12 参考価格。配備リージョン East US 2。最終判断は承認者が実施します。",
+      "custom_regulations": "",
+      "expected_rule_ids": ["PROP-004", "PROP-005"],
+      "is_clean_control": false
+    },
+    {
+      "case_id": "GOLD-PROP-04",
+      "title": "必須記載（価格前提・リージョン・責任分界）の欠落",
+      "document": "# 概要提案\nMicrosoft Foundry による業務支援エージェントを 4 週間 PoC で検証します。",
+      "custom_regulations": "",
+      "expected_rule_ids": ["PROP-REQ-001", "PROP-REQ-002", "PROP-REQ-003"],
+      "is_clean_control": false
+    },
+    {
+      "case_id": "GOLD-PROP-05",
+      "title": "承認済みクリーン提案書（正常コントロール・誤検知 0 確認）",
+      "document": "# Microsoft Foundry 導入提案書\nデータ層は Private Endpoint で閉域接続し、アプリ入口は認証付き公開 Ingress で保護します。\n配備リージョン: Japan East（Data Zone Standard）。\n※記載金額は 2026-12 時点の公開小売価格（値引前参考価格）。Fabric は利用時のみ起動し自動一時停止します。\n業務責任分界: AI は下書きと根拠を提示し、最終判断は顧客側承認者が実施します。",
+      "custom_regulations": "",
+      "expected_rule_ids": [],
+      "is_clean_control": true
+    }
+  ],
+  "retail_cpg": [
+    {
+      "case_id": "GOLD-RET-01",
+      "title": "薬機法の未実証効能断言＋試験済注記（薬事審査差し戻し）",
+      "document": "春の美容液 POP: 塗るだけでシワが消える（※効能評価試験済）。価格 2,980円（税込）。対象店舗限定・実施期間 5/1-5/31。",
+      "custom_regulations": "",
+      "expected_rule_ids": ["RET-002", "RET-003"],
+      "is_clean_control": false
+    },
+    {
+      "case_id": "GOLD-RET-02",
+      "title": "景表法の最上級・二重価格＋持ち込み割引上限違反",
+      "document": "業界No.1 の保湿力！通常価格より30%OFF の 2,980円（税込）。対象店舗限定。",
+      "custom_regulations": "割引は 15% まで。",
+      "expected_rule_ids": ["RET-001", "RET-004", "BYOD-DISCOUNT"],
+      "is_clean_control": false
+    },
+    {
+      "case_id": "GOLD-RET-03",
+      "title": "持ち込み税込ルールに対する税抜表記違反",
+      "document": "春の新作コスメ 2,980円（税抜）。対象店舗限定・なくなり次第終了。",
+      "custom_regulations": "価格は税込で表示すること。",
+      "expected_rule_ids": ["BYOD-TAX-INCL", "RET-REQ-001"],
+      "is_clean_control": false
+    },
+    {
+      "case_id": "GOLD-RET-04",
+      "title": "税込・対象店舗条件の必須表示漏れ",
+      "document": "新発売の保湿ローション 1,980円 で好評発売中。",
+      "custom_regulations": "",
+      "expected_rule_ids": ["RET-REQ-001", "RET-REQ-002"],
+      "is_clean_control": false
+    },
+    {
+      "case_id": "GOLD-RET-05",
+      "title": "審査通過済みクリーン POP（正常コントロール）",
+      "document": "春の定番 UV ケア美容液「ルミナスヴェール」2,980円（税込）。\n対象店舗: 関東・東海エリア旗艦 12 店舗。実施期間: 2027年5月1日〜5月31日（在庫がなくなり次第終了）。",
+      "custom_regulations": "",
+      "expected_rule_ids": [],
+      "is_clean_control": true
+    }
+  ],
+  "manufacturing": [
+    {
+      "case_id": "GOLD-MFG-01",
+      "title": "グリーンウォッシュ表現＋故障ゼロ過大保証（品証差し戻し）",
+      "document": "型番 EdgeCore-X500（仕様書 Rev.2.4）。CO2排出ゼロ を達成し、故障ゼロ で稼働。動作温度 -10℃〜60℃。掲載画像は承認済み素材を使用。",
+      "custom_regulations": "",
+      "expected_rule_ids": ["MFG-001", "MFG-002"],
+      "is_clean_control": false
+    },
+    {
+      "case_id": "GOLD-MFG-02",
+      "title": "輸出管理の未確認断言＋旧型比保証",
+      "document": "型番 EdgeCore-X500（Rev.2.4）。全規格認証取得済み のため 世界中のどこでもそのまま出荷可能。旧型比3倍を保証。動作保証は標準規定準拠。カタログ素材使用。",
+      "custom_regulations": "",
+      "expected_rule_ids": ["MFG-003", "MFG-004"],
+      "is_clean_control": false
+    },
+    {
+      "case_id": "GOLD-MFG-03",
+      "title": "持ち込み最新価格マスターとの不一致＋税別表記",
+      "document": "型番 EdgeCore-X500（Rev.2.4）。本体標準価格 1,280,000円（税別）。動作温度 -10℃〜60℃。承認済み素材を使用。",
+      "custom_regulations": "最新基準価格は 1,350,000円 に改定済み。\n価格は税込で表示すること。",
+      "expected_rule_ids": ["BYOD-PRICE", "BYOD-TAX-INCL"],
+      "is_clean_control": false
+    },
+    {
+      "case_id": "GOLD-MFG-04",
+      "title": "仕様書リビジョン・動作環境・素材注記の必須記載漏れ",
+      "document": "次世代エッジ制御装置のご紹介。工場ラインの省電力化と監視自動化を支援します。",
+      "custom_regulations": "",
+      "expected_rule_ids": ["MFG-REQ-001", "MFG-REQ-002", "MFG-REQ-003"],
+      "is_clean_control": false
+    },
+    {
+      "case_id": "GOLD-MFG-05",
+      "title": "品証承認済みクリーン提案書（正常コントロール）",
+      "document": "型番 EdgeCore-X500（承認済み仕様書 Rev.2.4 準拠）。\n当社従来機比で稼働時消費電力 22% 削減（自社試験条件）。動作温度 -10℃〜60℃（標準保証条件に準拠）。\n掲載写真は承認済み製品カタログ素材を使用。仕向地に応じた該非判定および CE/UL 適合確認を別途実施します。",
+      "custom_regulations": "",
+      "expected_rule_ids": [],
+      "is_clean_control": true
+    }
+  ],
+  "travel": [
+    {
+      "case_id": "GOLD-TRV-01",
+      "title": "最上級＋絶対安全表現（景表法差し戻し）",
+      "document": "沖縄ファミリーツアー: 業界No.1 の最安値！現地は絶対安全です。\n旅行代金 74,800円（日程3泊4日・宿泊/航空込み）。取消料規定は旅行条件書参照。観光庁長官登録旅行業第XXXX号。",
+      "custom_regulations": "",
+      "expected_rule_ids": ["TRV-001", "TRV-002"],
+      "is_clean_control": false
+    },
+    {
+      "case_id": "GOLD-TRV-02",
+      "title": "条件なし子ども無料＋根拠なし満足度98%",
+      "document": "満足度98% の沖縄旅！今だけ子ども無料キャンペーン。\n旅行代金・日程・宿泊条件・取消料規定は旅行条件書を参照。観光庁長官登録番号記載済み。",
+      "custom_regulations": "",
+      "expected_rule_ids": ["TRV-003", "TRV-004"],
+      "is_clean_control": false
+    },
+    {
+      "case_id": "GOLD-TRV-03",
+      "title": "昨年価格流用による改定価格不一致",
+      "document": "2027年春 沖縄ファミリープラン 旅行代金 69,800円（日程3泊4日・宿泊・航空込み）。取消料規定は旅行条件書参照。登録番号明記済み。",
+      "custom_regulations": "2027年春の最新基準価格は 74,800円 に改定済み。",
+      "expected_rule_ids": ["BYOD-PRICE"],
+      "is_clean_control": false
+    },
+    {
+      "case_id": "GOLD-TRV-04",
+      "title": "旅行業法必須確認項目（登録番号・取消料・取引条件）の欠落",
+      "document": "春の沖縄リラックスプラン。家族で楽しむマリン体験とビーチホテル滞在。",
+      "custom_regulations": "",
+      "expected_rule_ids": ["TRV-REQ-001", "TRV-REQ-002", "TRV-REQ-003"],
+      "is_clean_control": false
+    },
+    {
+      "case_id": "GOLD-TRV-05",
+      "title": "法務確認済みクリーン広告原稿（正常コントロール）",
+      "document": "2027年春 沖縄ファミリー 3泊4日プラン（旅行代金 74,800円税込・往復航空券＋宿泊付き）。\n現地24時間サポート体制を整備。お申し込み前に旅行条件書（取消料規定を含む）をご確認ください。\n旅行企画・実施: サンプル観光株式会社（観光庁長官登録旅行業第9999号）。",
+      "custom_regulations": "",
+      "expected_rule_ids": [],
+      "is_clean_control": true
+    }
+  ]
+}

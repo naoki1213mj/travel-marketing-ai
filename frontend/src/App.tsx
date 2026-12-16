@@ -15,6 +15,7 @@ import { PdfUpload } from './components/PdfUpload'
 import { PipelineStepper } from './components/PipelineStepper'
 import { PlanVersionTabs } from './components/PlanVersionTabs'
 import { RefineChat } from './components/RefineChat'
+import { ReviewWorkbench } from './components/ReviewWorkbench'
 import { SettingsPanel } from './components/SettingsPanel'
 import { ThemeToggle } from './components/ThemeToggle'
 import { VersionSelector } from './components/VersionSelector'
@@ -74,6 +75,23 @@ function App() {
       ? { conversationId, approvalToken }
       : null
   })
+  const [initialWorkbenchDomain] = useState(() => {
+    const searchParams = new URLSearchParams(window.location.search)
+    return searchParams.get('domain')?.trim().toLowerCase() || undefined
+  })
+  const [appMode, setAppMode] = useState<'pipeline' | 'workbench'>(() => {
+    const searchParams = new URLSearchParams(window.location.search)
+    const modeParam = searchParams.get('mode')?.trim().toLowerCase()
+    if (modeParam === 'workbench' || searchParams.has('domain')) {
+      return 'workbench'
+    }
+    return 'pipeline'
+  })
+  const [workbenchMounted, setWorkbenchMounted] = useState(() => appMode === 'workbench')
+  const switchAppMode = (nextMode: 'pipeline' | 'workbench') => {
+    if (nextMode === 'workbench') setWorkbenchMounted(true)
+    setAppMode(nextMode)
+  }
 
   // 音声入力テキスト — InputForm に挿入して確認後に送信
   const [voiceDraft, setVoiceDraft] = useState({ id: 0, text: '' })
@@ -401,16 +419,47 @@ function App() {
   return (
     <div className="min-h-screen bg-[var(--app-bg)] text-[var(--text-primary)]">
       <div className="mx-auto flex min-h-screen max-w-[1600px] flex-col px-4 py-4 sm:px-6 lg:px-8">
-      <header className="relative z-20 rounded-full border border-[var(--panel-border)] bg-[var(--panel-bg)] px-6 py-3 shadow-[0_8px_30px_rgba(15,23,42,0.06)] backdrop-blur">
-        <div className="flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <h1 className="text-lg font-semibold tracking-tight">{t('app.title')}</h1>
-            <span className="rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[10px] font-medium text-[var(--accent-strong)]">
-              {statusLabel}
-            </span>
+      <header className="relative z-20 rounded-[24px] border border-[var(--panel-border)] bg-[var(--panel-bg)] px-4 py-3 shadow-[0_8px_30px_rgba(15,23,42,0.06)] backdrop-blur sm:rounded-full sm:px-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <h1 className="text-lg font-semibold tracking-tight">
+              {appMode === 'workbench' ? t('app.workbench_title') : t('app.title')}
+            </h1>
+            <nav
+              aria-label="Workspace mode"
+              className="inline-flex items-center rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] p-0.5 text-xs"
+            >
+              <button
+                type="button"
+                onClick={() => switchAppMode('pipeline')}
+                className={`rounded-full px-3 py-1 font-semibold transition ${
+                  appMode === 'pipeline'
+                    ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {t('mode.pipeline')}
+              </button>
+              <button
+                type="button"
+                onClick={() => switchAppMode('workbench')}
+                className={`rounded-full px-3 py-1 font-semibold transition ${
+                  appMode === 'workbench'
+                    ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {t('mode.workbench')}
+              </button>
+            </nav>
+            {appMode === 'pipeline' && (
+              <span className="rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[10px] font-medium text-[var(--accent-strong)]">
+                {statusLabel}
+              </span>
+            )}
           </div>
-          <div className="flex items-center gap-2">
-            {hasActiveConversation && (
+          <div className="flex flex-wrap items-center gap-2">
+            {appMode === 'pipeline' && hasActiveConversation && (
               <button
                 type="button"
                 onClick={handleStartNewConversation}
@@ -426,7 +475,12 @@ function App() {
         </div>
       </header>
 
-      <main className="mt-4 grid flex-1 gap-4 xl:grid-cols-[minmax(0,1.08fr)_minmax(360px,0.92fr)]">
+      {workbenchMounted && (
+        <div className={appMode === 'workbench' ? 'flex flex-1 flex-col' : 'hidden'}>
+          <ReviewWorkbench initialDomainId={initialWorkbenchDomain} t={t} />
+        </div>
+      )}
+      <main className={appMode === 'pipeline' ? 'mt-4 grid flex-1 gap-4 xl:grid-cols-[minmax(0,1.08fr)_minmax(360px,0.92fr)]' : 'hidden'}>
         <section className="flex min-h-[0] flex-col rounded-[28px] border border-[var(--panel-border)] bg-[var(--panel-bg)] shadow-[0_18px_55px_rgba(15,23,42,0.06)] backdrop-blur">
           <div className="border-b border-[var(--panel-border)] px-5 py-4">
             <h2 className="text-sm font-semibold uppercase tracking-[0.2em] text-[var(--text-muted)]">{t('panel.workflow')}</h2>

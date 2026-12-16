@@ -210,8 +210,8 @@ def test_run_data_search_prompt_agent_pass1_zero_fabric_falls_back_to_pass2(monk
     _assert_pass2_payload_shape(pass2_call)
 
 
-def test_run_data_search_prompt_agent_pass1_401_falls_back_to_pass2(monkeypatch) -> None:
-    """Pass 1 で 401 が出たら Pass 2 に降格する (recoverable failure)。"""
+def test_run_data_search_prompt_agent_pass1_401_fails_closed(monkeypatch) -> None:
+    """Pass 1 で 401/403 が出たらアプリ MI (Pass 2) へ昇格フォールバックせず Fail-Closed する。"""
     _patch_common(monkeypatch)
     pass2_response = SimpleNamespace(id="resp_pass2_after_401", output=[])
     openai_client = _FakeOpenAIClient(
@@ -221,18 +221,17 @@ def test_run_data_search_prompt_agent_pass1_401_falls_back_to_pass2(monkeypatch)
     monkeypatch.setattr(module, "AIProjectClient", lambda endpoint, credential: project_client)
     monkeypatch.setattr(module, "_run_function_call_loop", _make_fake_function_call_loop(pass2_response))
 
-    result = asyncio.run(
-        module.run_data_search_prompt_agent(
-            "夏のハワイ売上",
-            None,
-            delegated_user_access_token="delegated-token",
-            fabric_connection_id="conn-id-123",
+    with pytest.raises(RuntimeError, match="401"):
+        asyncio.run(
+            module.run_data_search_prompt_agent(
+                "夏のハワイ売上",
+                None,
+                delegated_user_access_token="delegated-token",
+                fabric_connection_id="conn-id-123",
+            )
         )
-    )
 
-    assert result is pass2_response
-    assert len(openai_client.responses.calls) == 2
-    _assert_pass2_payload_shape(openai_client.responses.calls[1])
+    assert len(openai_client.responses.calls) == 1, "Pass 2 must NOT be invoked on 401/403 auth failure"
 
 
 def test_run_data_search_prompt_agent_pass1_5xx_fails_loud(monkeypatch) -> None:
@@ -312,10 +311,10 @@ def test_run_data_search_prompt_agent_requires_project_endpoint(monkeypatch) -> 
 
 
 def test_is_recoverable_pass1_failure_classification() -> None:
-    """recoverable error 判定の基本ケース。"""
-    assert module._is_recoverable_pass1_failure(RuntimeError("401 Unauthorized"))
-    assert module._is_recoverable_pass1_failure(RuntimeError("HTTP 403 Forbidden"))
-    assert module._is_recoverable_pass1_failure(RuntimeError("OBO token failure"))
+    """recoverable error 判定の基本ケース（401/403/OBO は Fail-Closed）。"""
+    assert not module._is_recoverable_pass1_failure(RuntimeError("401 Unauthorized"))
+    assert not module._is_recoverable_pass1_failure(RuntimeError("HTTP 403 Forbidden"))
+    assert not module._is_recoverable_pass1_failure(RuntimeError("OBO token failure"))
     assert module._is_recoverable_pass1_failure(RuntimeError("connection not found"))
     # rubber-duck `pr3-impl-review` Blocking #1: 400 / invalid_request_error は recoverable
     assert module._is_recoverable_pass1_failure(
@@ -595,7 +594,7 @@ def test_run_data_search_prompt_agent_no_fabric_data_agent_invocation_event_in_a
     elif scenario == "pass1_zero_fabric":
         responses = [_build_response_without_fabric(), pass2_response]
     elif scenario == "pass1_recoverable":
-        responses = [RuntimeError("401 Unauthorized OBO failure"), pass2_response]
+        responses = [RuntimeError("project connection not found"), pass2_response]
     else:  # pass2_success — Pass 1 で zero-fabric → Pass 2 で fabric 呼ばれる
         responses = [_build_response_without_fabric(), pass2_response]
 
@@ -684,7 +683,7 @@ def test_run_data_search_prompt_agent_pass1_recoverable_logs_fallback(monkeypatc
     _patch_common(monkeypatch)
     pass2_response = SimpleNamespace(id="resp_pass2_recoverable_log", output=[])
     openai_client = _FakeOpenAIClient(
-        [RuntimeError("401 Unauthorized OBO failure"), pass2_response]
+        [RuntimeError("project connection not found"), pass2_response]
     )
     project_client = _FakeProjectClient(openai_client, "travel-data-search-gpt-5-4-mini")
     monkeypatch.setattr(module, "AIProjectClient", lambda endpoint, credential: project_client)

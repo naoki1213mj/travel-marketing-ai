@@ -3159,24 +3159,30 @@ def _is_foundry_prompt_agent_unavailable(exc: Exception) -> bool:
     return "AZURE_AI_PROJECT_ENDPOINT" in message or "Foundry Agent が未作成" in message
 
 
-def _is_foundry_data_search_recoverable_error(exc: Exception) -> bool:
-    """data-search-agent Foundry path で legacy fallback を許可するエラーかを判定する。
-
-    - 401/403 (Fabric DA RBAC 不足)
-    - OBO token failure (tool_user_error)
-    - connection misconfig (project connection が未登録)
-    - Foundry Agent 自体が未設定 (`_is_foundry_prompt_agent_unavailable` 相当)
-    その他の 5xx / generic exception は fail loud で legacy retry しない。
-    """
-    if _is_foundry_prompt_agent_unavailable(exc):
-        return True
+def _is_foundry_data_search_auth_error(exc: Exception) -> bool:
+    """data-search-agent の 401/403 または OBO 認可エラー（Fail-Closed 対象）かを判定する。"""
     message = str(exc).lower()
     if "tool_user_error" in message and (
         "ara obo token request failed" in message or "failed to fetch access token" in message
     ):
         return True
-    if any(token in message for token in (" 401 ", "401:", "401 ", "unauthorized", "forbidden", " 403 ", "403:")):
+    return any(
+        token in message
+        for token in (" 401 ", "401:", "401 ", "unauthorized", "forbidden", " 403 ", "403:", "user_impersonation")
+    )
+
+
+def _is_foundry_data_search_recoverable_error(exc: Exception) -> bool:
+    """data-search-agent Foundry path で legacy fallback を許可するエラーかを判定する。
+
+    Fail-Closed 原則: 401/403 や OBO 認可エラーではアプリ MI（legacy）へ降格させない。
+    Foundry Agent 未作成または connection 設定不備のみ legacy fallback を許可する。
+    """
+    if _is_foundry_data_search_auth_error(exc):
+        return False
+    if _is_foundry_prompt_agent_unavailable(exc):
         return True
+    message = str(exc).lower()
     if "project connection" in message and ("not found" in message or "missing" in message):
         return True
     if "foundry_fabric_connection_id" in message:
@@ -3236,16 +3242,15 @@ def _derive_regulation_kb_query(user_input: str) -> str:
     return f"{snippet} {regulation_terms}".strip() if snippet else regulation_terms
 
 
-async def _ensure_regulation_foundry_iq_used(
+async def _prefetch_regulation_foundry_iq(
     user_input: str,
     step: int,
     collector: list[ToolEventPayload],
-) -> bool:
-    """規制チェックで LLM が Foundry IQ を呼ばなかった場合の決定的フォールバック。
+) -> tuple[bool, str]:
+    """規制チェック判定の「前」に Foundry IQ ナレッジベース検索を実行し、根拠本文を返す。
 
-    サーバー側で 1 回だけ Foundry IQ ナレッジベース検索 (`search_knowledge_base`) を実行し、
-    その tool_event を collector に取り込むことで「Foundry IQ を必ず使う」要件を
-    instructions の compliance に依存せず決定的に保証する。成功時 True を返す。
+    判定後の空打ち補完ではなく、取得した規程・ガイドライン抜粋を Agent3a の入力へ
+    事前注入することで「実際に参照した根拠に基づく判定」を決定的に担保する。
     """
     from src.agents.regulation_check import search_knowledge_base
 
@@ -3258,11 +3263,22 @@ async def _ensure_regulation_foundry_iq_used(
             step_key=resolve_step_key("regulation-check-agent"),
             provider="foundry",
         ):
-            await search_knowledge_base(query)
-        return True
+            raw_result = await search_knowledge_base(query)
+        snippet = str(raw_result or "").strip()[:3000]
+        return True, snippet
     except Exception as exc:
-        logger.warning("規制チェックの Foundry IQ 決定的フォールバックに失敗しました: %s", exc)
-        return False
+        logger.warning("規制チェックの Foundry IQ 事前取得に失敗しました: %s", exc)
+        return False, ""
+
+
+async def _ensure_regulation_foundry_iq_used(
+    user_input: str,
+    step: int,
+    collector: list[ToolEventPayload],
+) -> bool:
+    """互換ヘルパー: 規制チェックで Foundry IQ が未実行の場合に 1 回検索する。"""
+    used, _ = await _prefetch_regulation_foundry_iq(user_input, step, collector)
+    return used
 
 
 async def _execute_agent(
@@ -3462,6 +3478,21 @@ async def _execute_agent(
                     used_foundry_prompt_agent = True
             else:
                 agent = create_fn(model_settings)
+                effective_input = user_input
+                prefetched_foundry_iq = False
+                if agent_name == "regulation-check-agent":
+                    prefetched_foundry_iq, kb_excerpt = await _prefetch_regulation_foundry_iq(
+                        user_input,
+                        step,
+                        attempt_tool_events,
+                    )
+                    if prefetched_foundry_iq and kb_excerpt:
+                        effective_input = (
+                            f"{user_input}\n\n"
+                            "## 事前取得した規制ナレッジベース参照結果（Foundry IQ）\n"
+                            "以下の参照結果を根拠として規制チェックおよび修正提案を行ってください。\n"
+                            f"```json\n{kb_excerpt}\n```"
+                        )
                 with tool_event_context(
                     attempt_tool_events.append,
                     agent_name=agent_name,
@@ -3470,7 +3501,7 @@ async def _execute_agent(
                 ), original_user_prompt_context(
                     user_input if agent_name == "data-search-agent" else ""
                 ):
-                    run_agent = agent.run(user_input)
+                    run_agent = agent.run(effective_input)
                     if agent_name == "brochure-gen-agent":
                         try:
                             result = await asyncio.wait_for(run_agent, timeout=_BROCHURE_AGENT_MAX_WAIT_SECONDS)
@@ -3674,12 +3705,19 @@ async def _execute_agent(
                 logger.exception("エージェント(%s)の実行に失敗", agent_name)
                 # クライアントには内部詳細を返さない
                 error_msg = f"{agent_name} の実行に失敗しました。しばらく待ってから再試行してください。"
-                if "429" in str(exc) or "too many requests" in str(exc).lower():
+                error_code = "AGENT_RUNTIME_ERROR"
+                if agent_name == "data-search-agent" and _is_foundry_data_search_auth_error(exc):
+                    error_msg = (
+                        "Fabric データエージェントへのアクセス権限がありません（401/403）。"
+                        "管理者に Fabric ワークスペース権限を確認してください。"
+                    )
+                    error_code = "FABRIC_ACCESS_DENIED"
+                elif "429" in str(exc) or "too many requests" in str(exc).lower():
                     error_msg = "API のレート制限に達しました。30 秒ほど待ってから再試行してください。"
                 events.append(
                     format_sse(
                         SSEEventType.ERROR,
-                        {"message": error_msg, "code": "AGENT_RUNTIME_ERROR"},
+                        {"message": error_msg, "code": error_code},
                     )
                 )
                 for payload in _dedupe_tool_event_payloads(attempt_tool_events):
@@ -3717,12 +3755,8 @@ async def _execute_agent(
     estimated_cost_usd = _estimate_cost_usd(token_usage, model_settings)
     tool_names = _extract_tool_names(result, agent_name, result_text)
     if agent_name == "regulation-check-agent" and "foundry_iq_search" not in tool_names:
-        # 決定的保証 (rubber-duck 2026-06-22): 強化した instructions で通常は LLM 自身が
-        # search_knowledge_base を呼び KB を grounding に使うが、万一 skip した場合の
-        # フォールバックとして、サーバー側で KB 検索を 1 回実行し tool_event を補完する。
-        # これは 3IQ ステータスストリップの「Foundry IQ 使用」を決定的に担保する目的で、
-        # 生成済みの regulation 判定には注入しない (grounding は instructions 経路が担う)。
-        if await _ensure_regulation_foundry_iq_used(user_input, step, collected_tool_events):
+        # 判定前に _prefetch_regulation_foundry_iq で事前取得済みなら tool_names に反映する
+        if any(ev.get("tool") == "foundry_iq_search" and ev.get("status") == "completed" for ev in collected_tool_events):
             tool_names = _merge_tool_names(tool_names, ["foundry_iq_search"])
     if agent_name == "marketing-plan-agent" and used_foundry_prompt_agent:
         work_iq_enabled_for_prompt = bool(

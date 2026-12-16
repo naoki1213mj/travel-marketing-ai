@@ -1,0 +1,121 @@
+{
+  "id": "proposal_review",
+  "version": "1.0.0",
+  "name": "顧客提案書・Azure 見積り事前レビュー",
+  "short_name": "社内提案レビュー",
+  "audience": "SE・ソリューションアーキテクト・営業（社内実務利用）",
+  "description": "顧客提出前の提案書・構成案・見積りから、製品名誤記、Preview の GA 断言、根拠のない削減率主張、閉域誤表現、コスト前提漏れを検出します。",
+  "accent_color": "#0f6cbd",
+  "knowledge_base_name": "regulations-kb",
+  "regulations_summary": "顧客向け提案レビュー基準: (1) 旧製品名(Azure AI Foundry)を使わず Microsoft Foundry と表記する。(2) Preview/提供予定機能を GA 確定として記載しない。(3) 推論費削減率・ROI 等の定量効果には算出根拠・前提を明記する。(4) 外部 Ingress を持つ VNet 統合を完全閉域と誤記しない。(5) 見積りには参照日・値引前公開価格の注記・稼働時間前提(Fabric F64 等)を必ず付す。",
+  "rules": [
+    {
+      "rule_id": "PROP-001",
+      "category": "製品名称・表記統一",
+      "severity": "medium",
+      "title": "旧製品名「Azure AI Foundry」が残存",
+      "pattern": "Azure AI Foundry",
+      "issue_template": "2025年11月にリネーム済みの旧製品名「{match}」が含まれています。顧客向け最新資料では正式名称へ統一してください。",
+      "citation": "提案レビュー基準 §1.1（製品名称表記ルール）",
+      "suggested_replacement": "Microsoft Foundry",
+      "suggested_guidance": "「Microsoft Foundry」へ置換してください。",
+      "requires_evidence": false
+    },
+    {
+      "rule_id": "PROP-002",
+      "category": "セキュリティ・ネットワーク誤表現",
+      "severity": "high",
+      "title": "外部 Ingress 構成に対する「完全閉域」の過大表現",
+      "pattern": "(?:システム全体(?:が|を))?完全閉域|インターネットから完全に遮断",
+      "issue_template": "「{match}」と記載されていますが、VNet 統合＋Private Endpoint でも外部公開 Ingress やパブリック検索を併用する場合は完全閉域ではありません。セキュリティ部門からの指摘リスクが高い箇所です。",
+      "citation": "提案レビュー基準 §3.2（ネットワーク境界の正確な表現）",
+      "suggested_replacement": "データ層（Cosmos DB / Key Vault 等）は Private Endpoint 経由で閉域接続し、アプリ入口は認証付き公開 Ingress で保護",
+      "suggested_guidance": "閉域化対象と公開入口（APIM / Container Apps 外部 Ingress）の境界を明記してください。",
+      "requires_evidence": true
+    },
+    {
+      "rule_id": "PROP-003",
+      "category": "根拠なき定量効果の断言",
+      "severity": "high",
+      "title": "算出根拠のないコスト削減率・ROI の断言",
+      "pattern": "(?:推論費|コスト|運用費|工数)を?\\s*(?:必ず|確実に)?\\s*\\d+(?:[〜~\\-]\\d+)?%\\s*(?:以上)?削減(?:します|できます|可能|を保証)",
+      "issue_template": "定量主張「{match}」に対して、対象ワークロード・ベースライン・ベンチマーク出典が紐づいていません。顧客から算出根拠を求められた際に説明不能になります。",
+      "citation": "提案レビュー基準 §2.4（定量効果・試算値の出典明記）",
+      "suggested_replacement": null,
+      "suggested_guidance": "実測値なら計測条件・確認日を付記し、試算なら「※PoC でのベンチマーク検証により効果幅を確定（試算前提: …）」へ改めるか、担当アーキテクトへ確認してください。",
+      "requires_evidence": true
+    },
+    {
+      "rule_id": "PROP-004",
+      "category": "製品ステータス（GA / Preview）",
+      "severity": "high",
+      "title": "Preview / 予定機能の GA 確定表現",
+      "pattern": "(?:Serverless|Model Router Auto|MAI-Image-2\\.7|VASA-2|Knowledge Graphs)[^。\\n]{0,30}(?:GA済み|GA確定|本番保証|標準提供済み)",
+      "issue_template": "「{match}」は Preview または提供予定の機能を GA 確定のように記載しています。公式ドキュメントで対象リージョンの提供状況と SLA を再確認してください。",
+      "citation": "提案レビュー基準 §1.3（GA / Preview・SLA の峻別）",
+      "suggested_replacement": null,
+      "suggested_guidance": "該当機能のステータスを「Public Preview（SLA 対象外・検証枠）」または「GA 予定（時期は変更の可能性あり）」へ修正し、公式 URL と確認日を記載してください。",
+      "requires_evidence": true
+    },
+    {
+      "rule_id": "PROP-005",
+      "category": "見積り・SKU 整合性",
+      "severity": "high",
+      "title": "Fabric Capacity / 常時稼働前提のコスト記載漏れリスク",
+      "pattern": "Fabric\\s*F64[^。\\n]{0,40}(?:月額|月間)?\\s*(?:数万円|低コスト|安価|ほぼ無料)",
+      "issue_template": "「{match}」は Fabric F64 の常時稼働時コスト（East US 2 公開小売価格で約 $8,400/月相当）と乖離する誤解を与えます。一時停止（Pause）運用の前提を明記してください。",
+      "citation": "提案レビュー基準 §4.1（継続固定費と稼働時間前提の明示）",
+      "suggested_replacement": "Fabric F64 は利用時のみ起動・非利用時は自動一時停止（Pause）する前提で稼働時間に応じた従量試算",
+      "suggested_guidance": "常時稼働とデモ/業務時間限定稼働の 2 パターンで公開価格と確認日を明記してください。",
+      "requires_evidence": true
+    },
+    {
+      "rule_id": "PROP-006",
+      "category": "コンプライアンス・データ境界",
+      "severity": "medium",
+      "title": "Web 検索 / 外部モデルの DPA・データ越境の未言及リスク",
+      "pattern": "すべてのデータが日本国内から一切外に出ません|データ越境は一切発生しません",
+      "issue_template": "「{match}」と断言していますが、East US 2 配置や Web 検索（DPA 対象外）・Global Standard 配備を含む場合は事実と異なります。",
+      "citation": "提案レビュー基準 §3.4（データ所在地・DPA 範囲の明示）",
+      "suggested_replacement": "データ所在地および DPA 適用範囲は選択リージョン・デプロイ種別（Data Zone / Global）と外部検索利用有無に応じて設計",
+      "suggested_guidance": "配備リージョン、Data Zone 指定の有無、Web 検索の DPA 対象外条件を正確に記述してください。",
+      "requires_evidence": true
+    }
+  ],
+  "required_items": [
+    {
+      "rule_id": "PROP-REQ-001",
+      "category": "必須確認チェック（見積り前提）",
+      "severity": "medium",
+      "title": "価格の基準日・公開小売価格（値引前）注記の有無確認",
+      "any_keywords": ["確認日", "公開小売価格", "参考価格", "値引前", "税別"],
+      "issue": "見積り・コスト記載の基準日や参考価格（値引前）である旨の注記が見当たりません。担当者が記載要否を確認してください。",
+      "citation": "提案レビュー基準 §4.2（価格前提の明記）",
+      "suggested_addition": "※記載金額は 2026-12 時点の公開小売価格（値引前参考値）であり、契約条件・利用量により変動します。"
+    },
+    {
+      "rule_id": "PROP-REQ-002",
+      "category": "必須確認チェック（リージョン・データ所在地）",
+      "severity": "medium",
+      "title": "配備リージョン・データ所在地の明記確認",
+      "any_keywords": ["Japan East", "East US 2", "リージョン", "データ所在地", "Data Zone"],
+      "issue": "配備リージョンまたはデータ所在地の記載が見当たりません。顧客セキュリティ審査で必ず確認される項目です。",
+      "citation": "提案レビュー基準 §3.4（データ所在地）",
+      "suggested_addition": "■ 配備リージョン・データ境界: 本番推奨リージョン（Japan East / Data Zone 等）と外部検索の越境条件を明記。"
+    },
+    {
+      "rule_id": "PROP-REQ-003",
+      "category": "必須確認チェック（責任分界・人的承認）",
+      "severity": "low",
+      "title": "AI 出力の最終判断責任者（Human-in-the-Loop）の明記確認",
+      "any_keywords": ["最終判断", "承認者", "人が確認", "責任分界", "Human-in-the-Loop"],
+      "issue": "AI の出力に対する最終判断・承認責任の記載が見当たりません。",
+      "citation": "提案レビュー基準 §5.1（責任ある AI と業務責任分界）",
+      "suggested_addition": "■ 業務責任分界: AI は根拠付きの下書き・指摘候補を提示し、最終採否および対外公開の承認は顧客側責任者が実施します。"
+    }
+  ],
+  "sample_title": "エンタープライズ AI 業務自動化基盤 ご提案書（ドラフト v0.9）",
+  "sample_document": "# 次世代 AI 業務基盤 ご提案書（ドラフト v0.9）\n\n## 1. エグゼクティブサマリ\nAzure AI Foundry を核としたマルチエージェント基盤により、企画・審査・資料制作の業務を自動化します。\nModel Router Auto は GA済み の標準機能として組み込み、推論費を必ず40%削減します。\n\n## 2. アーキテクチャとセキュリティ\nContainer Apps の VNet 統合および Cosmos DB / Key Vault の Private Endpoint 接続により、システム全体が完全閉域の構成で稼働します。\nすべてのデータが日本国内から一切外に出ません。\n\n## 3. データ連携と概算コスト\nMicrosoft Fabric F64 で社内データを統合分析します。Fabric F64 は月額数万円の低コストで常時稼働できます。\nAPI Management は BasicV2（月額約 $150）を想定しています（注: IaC テンプレート側の SKU は別途確認）。\n\n## 4. 今後のスケジュール\n来月より 4 週間の PoC を開始し、翌四半期の本番展開を目指します。\n",
+  "sample_custom_regulation": "【顧客固有レビュー要件（サンプル）】\n- 本案件では Japan East リージョン外への顧客データ送信は禁止\n- 概算見積りには APIM / AI Search / Fabric の固定費と停止時費用を分けて記載すること",
+  "sample_change_scenario": "例: 顧客から「まず 4 週間 PoC では Fabric なしで始めたい」と言われた場合に、該当セクションだけを安全に修正する"
+}

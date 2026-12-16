@@ -88,7 +88,7 @@ describe('connectSSE', () => {
       },
     )
 
-    expect(getDelegatedApiAuth).not.toHaveBeenCalled()
+    expect(getDelegatedApiAuth).toHaveBeenCalledWith({ interactive: false, workIqRuntime: 'foundry_tool' })
     const [, options] = mockFetch.mock.calls[0]
     const body = JSON.parse(options.body)
     expect(body.workflow_settings.work_iq_runtime).toBeUndefined()
@@ -164,7 +164,7 @@ describe('connectSSE', () => {
     const [, options] = mockFetch.mock.calls[0]
     const body = JSON.parse(options.body)
     expect(body.workflow_settings.work_iq_runtime).toBeUndefined()
-    expect(getDelegatedApiAuth).not.toHaveBeenCalled()
+    expect(getDelegatedApiAuth).toHaveBeenCalledWith({ interactive: false, workIqRuntime: 'foundry_tool' })
   })
 
   it('includes work iq runtime in workflow settings when Work IQ is enabled', async () => {

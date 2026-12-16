@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import urllib.request
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any
 
@@ -69,11 +70,13 @@ def _fallback_regulation_evidence(query: str) -> list[dict[str, object]]:
 
 
 def _reference_evidence(references: list[dict[str, Any]], *, source: str) -> list[dict[str, object]]:
+    top_k = _iq_top_k_var.get()
+    score_threshold = _iq_score_threshold_var.get()
     evidence: list[dict[str, object]] = []
-    for index, ref in enumerate(references[:_iq_top_k]):
+    for index, ref in enumerate(references[:top_k]):
         title = str(ref.get("title", "") or "規制ナレッジ").strip()
         score = float(ref.get("score") or ref.get("rerankerScore") or 0)
-        if score < _iq_score_threshold:
+        if score < score_threshold:
             continue
         item: dict[str, object] = {
             "id": f"{source}-reference-{index + 1}",
@@ -91,8 +94,9 @@ def _reference_evidence(references: list[dict[str, Any]], *, source: str) -> lis
 
 
 def _result_evidence(results: list[dict[str, Any]], *, source: str, query: str) -> list[dict[str, object]]:
+    top_k = _iq_top_k_var.get()
     evidence: list[dict[str, object]] = []
-    for index, result in enumerate(results[:_iq_top_k]):
+    for index, result in enumerate(results[:top_k]):
         content = result.get("content") or result.get("chunk") or ""
         title = result.get("title") or result.get("source") or "規制ナレッジ"
         evidence.append(
@@ -130,10 +134,10 @@ _search_endpoint: str | None = None
 _search_api_key: str | None = None
 _search_initialized: bool = False
 
-# Foundry IQ 検索パラメータ（UI から設定可能）
-_iq_top_k: int = 5
-_iq_score_threshold: float = 0.0
-_iq_reasoning_effort: str = "low"
+# Foundry IQ 検索パラメータ（リクエスト / タスク単位の ContextVar で分離し並行実行時の汚染を防止）
+_iq_top_k_var: ContextVar[int] = ContextVar("regulation_iq_top_k", default=5)
+_iq_score_threshold_var: ContextVar[float] = ContextVar("regulation_iq_score_threshold", default=0.0)
+_iq_reasoning_effort_var: ContextVar[str] = ContextVar("regulation_iq_reasoning_effort", default="low")
 
 
 def set_iq_search_params(
@@ -141,11 +145,10 @@ def set_iq_search_params(
     score_threshold: float = 0.0,
     reasoning_effort: str = "low",
 ) -> None:
-    """Foundry IQ 検索パラメータを設定する（エージェント作成時に呼ばれる）。"""
-    global _iq_top_k, _iq_score_threshold, _iq_reasoning_effort
-    _iq_top_k = top_k
-    _iq_score_threshold = score_threshold
-    _iq_reasoning_effort = reasoning_effort
+    """Foundry IQ 検索パラメータを現在の実行コンテキストに設定する。"""
+    _iq_top_k_var.set(top_k)
+    _iq_score_threshold_var.set(score_threshold)
+    _iq_reasoning_effort_var.set(reasoning_effort)
 
 
 def _get_search_credentials() -> tuple[str, str]:
@@ -287,7 +290,7 @@ async def search_knowledge_base(query: str) -> str:
                         "content": [{"type": "text", "text": query}],
                     }
                 ],
-                "retrievalReasoningEffort": {"kind": _iq_reasoning_effort},
+                "retrievalReasoningEffort": {"kind": _iq_reasoning_effort_var.get()},
                 "includeActivity": True,
             }
 
@@ -329,12 +332,14 @@ async def search_knowledge_base(query: str) -> str:
                             results.append({"content": text[:2000], "source": "Foundry IQ Agentic Retrieval"})
 
             # 参照情報を追加（IQ パラメータでフィルタリング）
+            top_k = _iq_top_k_var.get()
+            score_threshold = _iq_score_threshold_var.get()
             references = data.get("references", [])
             ref_summaries = []
-            for ref in references[:_iq_top_k]:
+            for ref in references[:top_k]:
                 title = ref.get("title", "")
                 score = ref.get("rerankerScore", 0)
-                if title and score >= _iq_score_threshold:
+                if title and score >= score_threshold:
                     ref_summaries.append({"title": title, "score": score, "url": ref.get("url", "") or ref.get("sourceUrl", "")})
 
             if not results:
@@ -402,7 +407,7 @@ async def _fallback_index_search(query: str, search_endpoint: str, api_key: str)
     """
     try:
         url = f"{search_endpoint}/indexes/regulations-index/docs/search?api-version=2024-07-01"
-        body = json.dumps({"search": query, "top": _iq_top_k, "queryType": "simple"}).encode()
+        body = json.dumps({"search": query, "top": _iq_top_k_var.get(), "queryType": "simple"}).encode()
         headers: dict[str, str] = {"Content-Type": "application/json"}
         try:
             credential = DefaultAzureCredential()

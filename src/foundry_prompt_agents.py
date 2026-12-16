@@ -876,17 +876,25 @@ def _extract_responses_api_text(response: Any) -> str:
 def _is_recoverable_pass1_failure(exc: Exception) -> bool:
     """Pass 1 で recoverable な失敗（→ Pass 2 へ降格）かを判定する。
 
-    OBO 401/403 / connection misconfig / Fabric tool unavailable / 400 系 client error
-    （未検証 ToolChoiceAllowed shape の Foundry rejection 等）のみ Pass 2 にする。
-    5xx / 一般 exception は Pass 2 にせず fail loud。
+    Fail-Closed 原則: 401/403 や OBO 認可失敗では、より広い権限のアプリ MI 経路
+    （Pass 2）へ降格させない（confused deputy 防止）。
+    connection misconfig / Fabric tool unavailable / 400 系 client shape error のみ Pass 2 へ降格し、
+    認可エラー・5xx・一般 exception は fail loud。
     """
     message = str(exc).lower()
-    if "401" in message or "403" in message:
-        return True
-    if "obo" in message or "user_impersonation" in message:
-        return True
-    if "tool_user_error" in message and "ara obo" in message:
-        return True
+    if any(
+        token in message
+        for token in (
+            "401",
+            "403",
+            "unauthorized",
+            "forbidden",
+            "obo",
+            "user_impersonation",
+            "ara obo",
+        )
+    ):
+        return False
     if "connection" in message and ("not found" in message or "invalid" in message):
         return True
     if "fabric_dataagent_preview" in message and "not supported" in message:
