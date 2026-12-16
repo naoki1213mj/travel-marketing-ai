@@ -100,6 +100,11 @@ export function WorkbenchDomainTabs({ domains, selectedDomainId, onSelect, ariaL
           >
             <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-[var(--pack-accent)]" />
             <span className="whitespace-nowrap">{pack.short_name}</span>
+            {pack.is_custom && (
+              <span className="rounded-full bg-[var(--accent-soft)] px-1.5 text-[10px] font-semibold leading-4 text-[var(--accent-strong)]">
+                Custom
+              </span>
+            )}
             <span
               aria-hidden="true"
               className="rounded-full border border-[var(--panel-border)] px-1.5 font-mono text-[10px] font-medium leading-4 text-[var(--text-muted)]"

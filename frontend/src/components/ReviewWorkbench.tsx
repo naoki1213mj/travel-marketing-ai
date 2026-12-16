@@ -25,6 +25,7 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  Wand2,
   Waypoints,
   X,
 } from 'lucide-react'
@@ -44,6 +45,7 @@ import {
   listWorkbenchCases,
   reRunWorkbenchReview,
   signInForWorkbench,
+  type DomainPacksResponse,
   type DomainPackSummary,
   type EvidenceState,
   type ExportDownloadResult,
@@ -58,11 +60,14 @@ import {
   uploadWorkbenchCase,
   WorkbenchApiError,
 } from '../lib/workbench-client'
+import { storedReplacement, submittedReplacement } from '../lib/workbench-decision'
+import { PackStudioModal } from './PackStudioModal'
 import { WorkbenchApprovalDialog, type OfficeExceptionGroups } from './WorkbenchApprovalDialog'
 import { WorkbenchBenchmarkPanel } from './WorkbenchBenchmarkPanel'
 import { WorkbenchDomainTabs } from './WorkbenchDomainTabs'
 import { WorkbenchProgressRail } from './WorkbenchProgressRail'
 import { WorkbenchRoiDrawer } from './WorkbenchRoiDrawer'
+import { WorkbenchVisualDocument } from './WorkbenchVisualDocument'
 
 interface ReviewWorkbenchProps {
   initialDomainId?: string
@@ -175,7 +180,8 @@ export function ReviewWorkbench({
   const [reviewModels, setReviewModels] = useState<ReviewModelOption[]>([])
   const [selectedReviewModel, setSelectedReviewModel] = useState('')
   const [activeCase, setActiveCase] = useState<ReviewCase | null>(null)
-  const [docTab, setDocTab] = useState<'original' | 'revised' | 'diff'>('original')
+  const [docTab, setDocTab] = useState<'visual' | 'original' | 'revised' | 'diff'>('original')
+  const [packStudioOpen, setPackStudioOpen] = useState(false)
   const [findingFilter, setFindingFilter] = useState<'all' | 'pending' | 'high' | 'accepted'>('all')
   const [draftReplacements, setDraftReplacements] = useState<Record<string, string>>({})
   const [draftComments, setDraftComments] = useState<Record<string, string>>({})
@@ -211,11 +217,23 @@ export function ReviewWorkbench({
 
   const fileInputRef = useRef<HTMLInputElement>(null)
   const regFileInputRef = useRef<HTMLInputElement>(null)
+  const packStudioButtonRef = useRef<HTMLButtonElement>(null)
+  const packStudioWasOpenRef = useRef(false)
   const findingsPaneRef = useRef<HTMLElement>(null)
   const dragDepthRef = useRef(0)
   const requestGenRef = useRef(0)
   const activeCaseIdRef = useRef<string | null>(null)
   activeCaseIdRef.current = activeCase?.case_id ?? null
+  const activeCaseDomainIdRef = useRef<string | null>(null)
+  activeCaseDomainIdRef.current = activeCase?.domain_id ?? null
+  const selectedDomainIdRef = useRef(selectedDomainId)
+  selectedDomainIdRef.current = selectedDomainId
+  // Domain Pack 一覧の再取得ごとに進める世代番号。古い応答で新しい一覧・選択を上書きしない
+  const domainReloadSeqRef = useRef(0)
+  // 利用者が明示的に Pack を選ぶ・案件を開くたびに進める。再取得の自動選択で利用者の操作を巻き戻さない
+  const userNavigatedRef = useRef(0)
+  const prevAuthRequiredRef = useRef(authRequired)
+  const reloadDomainsRef = useRef<(selectId?: string) => Promise<void>>(async () => undefined)
   const tRef = useRef(t)
   tRef.current = t
   const onActiveCaseChangeRef = useRef(onActiveCaseChange)
@@ -236,6 +254,12 @@ export function ReviewWorkbench({
   const binaryNoteId = `${uid}-binary-note`
   const coverageDetailId = `${uid}-coverage-detail`
   const manualChecklistTitleId = `${uid}-manual-checklist`
+
+  // i18n.ts に未登録の言語では日本語の既定文言で表示する
+  const tx = (key: string, fallback: string): string => {
+    const value = t(key)
+    return value && value !== key ? value : fallback
+  }
 
   const resetApprovalDraft = () => {
     setApprovalDialogOpen(false)
@@ -279,26 +303,27 @@ export function ReviewWorkbench({
     setErrorMessage(null)
     try {
       const ok = await signInForWorkbench()
-      if (ok) {
-        setAuthRequired(false)
-        refreshRecentCases()
-      }
+      // 案件一覧とカスタム Pack の再取得は authRequired の変化を監視する effect が行う
+      if (ok) setAuthRequired(false)
     } catch (err: unknown) {
       handleApiError(err, 'workbench.error.load_domains')
     }
   }
 
+  const applyDomainPacks = (res: DomainPacksResponse) => {
+    setDomains(res.domains)
+    const models = Array.isArray(res.review_models) ? res.review_models : []
+    setReviewModels(models)
+    setSelectedReviewModel((prev) => (prev && models.some((m) => m.id === prev) ? prev : pickDefaultReviewModel(models)))
+  }
+
   useEffect(() => {
     let alive = true
+    const seq = ++domainReloadSeqRef.current
     fetchDomainPacks()
       .then((res) => {
-        if (!alive) return
-        setDomains(res.domains)
-        const models = Array.isArray(res.review_models) ? res.review_models : []
-        setReviewModels(models)
-        setSelectedReviewModel((prev) =>
-          prev && models.some((m) => m.id === prev) ? prev : pickDefaultReviewModel(models),
-        )
+        if (!alive || seq !== domainReloadSeqRef.current) return
+        applyDomainPacks(res)
         const preferred =
           initialDomainId && res.domains.some((d) => d.id === initialDomainId)
             ? initialDomainId
@@ -306,7 +331,7 @@ export function ReviewWorkbench({
         setSelectedDomainId((prev) => (prev && res.domains.some((d) => d.id === prev) ? prev : preferred))
       })
       .catch((err: unknown) => {
-        if (alive) {
+        if (alive && seq === domainReloadSeqRef.current) {
           setErrorMessage(err instanceof Error ? err.message : tRef.current('workbench.error.load_domains'))
         }
       })
@@ -316,13 +341,37 @@ export function ReviewWorkbench({
     }
   }, [initialDomainId])
 
+  // サインイン / サインアウトで呼び出し元 identity が変わったら、所有者別の案件一覧とカスタム Pack を取り直す
+  useEffect(() => {
+    if (prevAuthRequiredRef.current === authRequired) return
+    prevAuthRequiredRef.current = authRequired
+    refreshRecentCases()
+    void reloadDomainsRef.current()
+  }, [authRequired])
+
   useEffect(() => {
     onActiveCaseChangeRef.current?.(activeCase)
   }, [activeCase])
 
+  // Pack Studio は閉じるとアンマウントされ、ネイティブ dialog のフォーカス復帰が働かないため起動ボタンへ戻す
+  useEffect(() => {
+    if (packStudioOpen) {
+      packStudioWasOpenRef.current = true
+      return
+    }
+    if (!packStudioWasOpenRef.current) return
+    packStudioWasOpenRef.current = false
+    packStudioButtonRef.current?.focus()
+  }, [packStudioOpen])
+
+  // 表示中の案件が参照する Pack が一覧に無い（削除済みカスタム Pack 等）場合は、別の Pack を代わりに表示しない
+  const activeCasePackMissing = Boolean(
+    activeCase && domains.length > 0 && !domains.some((d) => d.id === activeCase.domain_id),
+  )
+
   const selectedPack = useMemo(
-    () => domains.find((d) => d.id === selectedDomainId) ?? domains[0] ?? null,
-    [domains, selectedDomainId],
+    () => (activeCasePackMissing ? null : (domains.find((d) => d.id === selectedDomainId) ?? domains[0] ?? null)),
+    [activeCasePackMissing, domains, selectedDomainId],
   )
 
   const highlightedLineNumbers = useMemo(() => {
@@ -376,10 +425,11 @@ export function ReviewWorkbench({
     setActiveDrawer((current) => (current === key ? 'none' : key))
   }
 
-  const handleSelectDomain = (domainId: string) => {
-    if (domainId === selectedDomainId) return
+  // 現在の選択・表示中案件は ref から読み、一覧の再取得完了後に呼ばれても古い描画時点の値で判断しない
+  const selectDomain = (domainId: string) => {
+    if (domainId === selectedDomainIdRef.current) return
     cancelPendingOperations()
-    if (activeCase && activeCase.domain_id !== domainId) {
+    if (activeCaseIdRef.current && activeCaseDomainIdRef.current !== domainId) {
       setActiveCase(null)
       setSelectedFindingId(null)
       setDocTab('original')
@@ -387,6 +437,11 @@ export function ReviewWorkbench({
     }
     setSelectedDomainId(domainId)
     setErrorMessage(null)
+  }
+
+  const handleSelectDomain = (domainId: string) => {
+    userNavigatedRef.current += 1
+    selectDomain(domainId)
   }
 
   const handleLoadSample = () => {
@@ -597,6 +652,7 @@ export function ReviewWorkbench({
 
   const handleResumeCase = async (caseId: string) => {
     if (!caseId) return
+    userNavigatedRef.current += 1
     cancelPendingOperations()
     const gen = requestGenRef.current
     setLoading(true)
@@ -651,18 +707,28 @@ export function ReviewWorkbench({
     if (!activeCase || mutating || applying || approving || loading) return
     const targetCaseId = activeCase.case_id
     const gen = requestGenRef.current
+    const draftAtRequest = draftReplacements[finding.finding_id]
     setMutating(true)
     setErrorMessage(null)
     try {
       const updated = await updateWorkbenchFinding(targetCaseId, finding.finding_id, {
         decision,
-        custom_replacement: deleteMatch ? '' : (draftReplacements[finding.finding_id] ?? finding.suggested_replacement ?? ''),
+        custom_replacement: deleteMatch ? '' : submittedReplacement(finding, draftReplacements),
         delete_match: deleteMatch,
         reviewer_comment: draftComments[finding.finding_id] ?? '',
         expected_revision: activeCase.revision,
       })
       if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
       setActiveCase((prev) => (!prev || prev.case_id !== targetCaseId || updated.revision >= prev.revision ? updated : prev))
+      const savedFinding = updated.findings.find((f) => f.finding_id === finding.finding_id)
+      if (savedFinding) {
+        // 下書きを保存結果（削除採用なら空）へ揃え、古い置換案が未保存の変更として残らないようにする。送信後の編集は保持する
+        setDraftReplacements((prev) =>
+          prev[finding.finding_id] === draftAtRequest
+            ? { ...prev, [finding.finding_id]: storedReplacement(savedFinding) }
+            : prev,
+        )
+      }
       setExportSummary(null)
       if (docTab === 'diff' && !updated.last_diff) {
         setDocTab('original')
@@ -951,6 +1017,28 @@ export function ReviewWorkbench({
     }))
   }
 
+  const reloadDomains = async (selectId?: string) => {
+    const seq = ++domainReloadSeqRef.current
+    const navBefore = userNavigatedRef.current
+    try {
+      const res = await fetchDomainPacks()
+      if (seq !== domainReloadSeqRef.current) return
+      applyDomainPacks(res)
+      const has = (domainId: string | null) => Boolean(domainId) && res.domains.some((d) => d.id === domainId)
+      const currentId = selectedDomainIdRef.current
+      if (selectId && has(selectId) && userNavigatedRef.current === navBefore) {
+        selectDomain(selectId)
+      } else if (!has(currentId) && activeCaseDomainIdRef.current !== currentId) {
+        // 選択中の Pack が消えた（削除・サインアウト）場合は既定 Pack へ戻す。表示中案件の Pack なら案件を参照用に残す
+        selectDomain(res.default_domain_id)
+      }
+    } catch (err: unknown) {
+      if (seq !== domainReloadSeqRef.current) return
+      setErrorMessage(err instanceof Error && err.message ? err.message : tRef.current('workbench.error.load_domains'))
+    }
+  }
+  reloadDomainsRef.current = reloadDomains
+
   const selectFindingFromLine = (findingId: string) => {
     const finding = activeCase?.findings.find((f) => f.finding_id === findingId)
     if (finding) selectFinding(finding, 'line')
@@ -960,7 +1048,10 @@ export function ReviewWorkbench({
     if (!scrollRequest) return
     const behavior: ScrollBehavior = prefersReducedMotion() ? 'auto' : 'smooth'
     if (scrollRequest.line != null) {
-      scrollElementIntoView(document.getElementById(`wb-doc-line-${scrollRequest.line}`), { block: 'center', behavior })
+      const lineEl =
+        document.getElementById(`wb-doc-line-${scrollRequest.line}`) ??
+        document.getElementById(`wb-visual-line-${scrollRequest.line}`)
+      scrollElementIntoView(lineEl, { block: 'center', behavior })
     }
     if (scrollRequest.findingId) {
       scrollElementIntoView(document.getElementById(`wb-finding-${scrollRequest.findingId}`), {
@@ -1129,6 +1220,22 @@ export function ReviewWorkbench({
 
   return (
     <div className="wb-root flex min-w-0 flex-1 flex-col gap-4">
+      {/* 閉じている間はマウントしない（未使用時の保存済み Pack 取得や隠れた <dialog> / file input を残さない） */}
+      {packStudioOpen && (
+        <PackStudioModal
+          open={packStudioOpen}
+          onClose={() => setPackStudioOpen(false)}
+          reviewModels={reviewModels}
+          onPackPublished={(pack) => {
+            void reloadDomains(pack.id)
+            announce(`専用ルールパック「${pack.name}」を公開しました。`)
+          }}
+          onPackDeleted={() => {
+            void reloadDomains()
+            announce('カスタムルールパックを削除しました。')
+          }}
+        />
+      )}
       {activeCase && (
         <WorkbenchApprovalDialog
           open={approvalDialogOpen}
@@ -1172,10 +1279,23 @@ export function ReviewWorkbench({
             tabId={tabIdFor}
           />
           <div className="flex shrink-0 items-center gap-2 pb-2">
-            {selectedPack && (
-              <span className="hidden max-w-[220px] truncate text-[11px] text-[var(--text-muted)] 2xl:inline">
-                {selectedPack.audience} · v{selectedPack.version}
+            {activeCasePackMissing && activeCase ? (
+              <span
+                title={activeCase.domain_id}
+                className="inline-flex max-w-[320px] min-w-0 items-center gap-1.5 rounded-full border border-amber-500/45 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold text-amber-900 dark:text-amber-200"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="shrink-0">
+                  {tx('workbench.domain.unavailable_pack', 'カスタム Pack（削除済み・参照のみ）')}
+                </span>
+                <span className="min-w-0 truncate font-mono font-normal">{activeCase.domain_id}</span>
               </span>
+            ) : (
+              selectedPack && (
+                <span className="hidden max-w-[220px] truncate text-[11px] text-[var(--text-muted)] 2xl:inline">
+                  {selectedPack.audience} · v{selectedPack.version}
+                </span>
+              )
             )}
             {recentCases.length > 0 && (
               <>
@@ -1318,6 +1438,18 @@ export function ReviewWorkbench({
                   )}
                 </button>
               </div>
+
+              <button
+                ref={packStudioButtonRef}
+                type="button"
+                aria-haspopup="dialog"
+                title={t('workbench.action.pack_studio')}
+                onClick={() => setPackStudioOpen(true)}
+                className={`${PILL_BASE} ${PILL_IDLE}`}
+              >
+                <Wand2 className="h-3.5 w-3.5 text-[var(--accent-strong)]" aria-hidden="true" />
+                <span>{t('workbench.action.pack_studio')}</span>
+              </button>
 
               <button
                 type="button"
@@ -1618,7 +1750,7 @@ export function ReviewWorkbench({
                 aria-label={t('workbench.doc.view_label')}
                 className="flex shrink-0 items-center gap-1 rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] p-0.5 text-xs"
               >
-                {(['original', 'revised', 'diff'] as const).map((tabKey) => (
+                {(['visual', 'original', 'revised', 'diff'] as const).map((tabKey) => (
                   <button
                     key={tabKey}
                     type="button"
@@ -1895,6 +2027,18 @@ export function ReviewWorkbench({
                   className="min-h-[300px] w-full flex-1 resize-none rounded-2xl border border-[var(--panel-border)] bg-[var(--panel-strong)] p-4 font-mono text-xs leading-relaxed text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                 />
               </div>
+            ) : docTab === 'visual' ? (
+              <WorkbenchVisualDocument
+                originalDocument={activeCase.original_document}
+                sourceFilename={activeCase.source_filename}
+                findings={activeCase.findings}
+                selectedFindingId={selectedFindingId}
+                onSelectFinding={(finding) => selectFinding(finding, 'line')}
+                onQuickDecision={(finding, decision, deleteMatch) => void handleDecision(finding, decision, deleteMatch)}
+                draftReplacements={draftReplacements}
+                mutating={busy}
+                t={t}
+              />
             ) : docTab === 'diff' ? (
               activeCase.last_diff ? (
                 <pre className="whitespace-pre-wrap break-words rounded-2xl border border-[var(--panel-border)] bg-[var(--panel-strong)] p-4 font-mono text-xs leading-relaxed">

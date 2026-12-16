@@ -55,6 +55,12 @@ param trustAuthHeaderClaims string = ''
 @description('SPA を APIM 経由で配信する公開 URL (例: https://apim.azure-api.net/app)。設定時は CA 直 URL の `/` リクエストを 302 redirect する。')
 param publicAppBaseUrl string = ''
 
+@description('審査ワークベンチの原本 Office（最大 50MB）を保管する Blob Storage の URL（例: https://<account>.blob.core.windows.net）。空なら Cosmos DB / SQLite に保管する。')
+param workbenchBlobStorageAccountUrl string = ''
+
+@description('審査ワークベンチの原本保管コンテナ名（workbench-storage.bicep の containerName と一致させる）')
+param workbenchBlobContainer string = 'workbench-originals'
+
 var containerSecrets = concat(!empty(logicAppCallbackUrl) ? [
   {
     name: 'logic-app-callback-url'
@@ -225,6 +231,16 @@ var containerEnv = concat([
   {
     name: 'PUBLIC_APP_BASE_URL'
     value: publicAppBaseUrl
+  }
+] : [], !empty(workbenchBlobStorageAccountUrl) ? [
+  {
+    name: 'WORKBENCH_BLOB_STORAGE_ACCOUNT_URL'
+    value: workbenchBlobStorageAccountUrl
+  }
+] : [], !empty(workbenchBlobStorageAccountUrl) && !empty(workbenchBlobContainer) ? [
+  {
+    name: 'WORKBENCH_BLOB_CONTAINER'
+    value: workbenchBlobContainer
   }
 ] : [])
 

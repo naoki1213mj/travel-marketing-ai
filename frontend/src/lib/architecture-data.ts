@@ -38,6 +38,8 @@ export type ServiceIconName =
 export interface ArchitectureSummary {
   environment?: string
   storage_backend?: string
+  binary_storage_backend?: string
+  max_binary_bytes?: number
   max_cosmos_binary_bytes?: number
   foundry_configured?: boolean
   search_configured?: boolean
@@ -1328,8 +1330,15 @@ export function summaryEntries(summary: ArchitectureSummary, locale: ArchLocale)
         ? 'ローカル SQLite'
         : summary.storage_backend,
   )
-  if (typeof summary.max_cosmos_binary_bytes === 'number' && summary.max_cosmos_binary_bytes > 0) {
-    add('binaryLimit', formatMegabytes(summary.max_cosmos_binary_bytes))
+  const maxBytes = summary.max_binary_bytes ?? summary.max_cosmos_binary_bytes
+  if (typeof maxBytes === 'number' && maxBytes > 0) {
+    const backendLabel =
+      summary.binary_storage_backend === 'blob'
+        ? 'Azure Blob Storage · '
+        : summary.binary_storage_backend === 'cosmos'
+          ? 'Cosmos DB · '
+          : ''
+    add('binaryLimit', `${backendLabel}${formatMegabytes(maxBytes)}`)
   }
   add('foundry', flag(summary.foundry_configured))
   add('search', flag(summary.search_configured))

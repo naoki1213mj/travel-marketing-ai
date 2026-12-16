@@ -271,6 +271,38 @@ def load_case_sync(case_id: str, owner_id: str, model_cls: type[ReviewCase]) -> 
     return case
 
 
+def load_case_record_sync(case_id: str, owner_id: str) -> dict[str, object] | None:
+    """所有者一致の案件の保存済み生レコード（Cosmos 項目 / SQLite ペイロード）を返す（不在は None・障害は 503）。
+
+    モデル検証を通さないため、原本バイナリの保管先（`source_binary_storage_backend`）のように
+    旧バージョンのモデルに無いフィールドも参照できる。案件作成のコミット確認・削除前の保管先解決に使う。
+    """
+    if not case_id or not owner_id:
+        return None
+    if _is_cosmos_configured():
+        container = _get_cosmos_container()
+        try:
+            item = container.read_item(item=f"{_COSMOS_ID_PREFIX}{case_id}", partition_key=owner_id)
+        except Exception as exc:
+            if _is_cosmos_status(exc, 404):
+                return None
+            logger.error("Workbench Cosmos 案件レコードの読込に失敗しました: %s", exc)
+            raise StorageUnavailableError("案件の読み込みに失敗しました（Cosmos DB 障害）。") from exc
+        if isinstance(item, dict) and item.get("doc_type") == _COSMOS_DOC_TYPE and item.get("user_id") == owner_id:
+            return item
+        return None
+
+    with closing(_connect_sqlite()) as conn:
+        row = conn.execute(
+            "SELECT payload_json FROM workbench_cases WHERE case_id = ? AND owner_id = ?",
+            (case_id, owner_id),
+        ).fetchone()
+    if not row:
+        return None
+    data = json.loads(row[0])
+    return data if isinstance(data, dict) else None
+
+
 def list_case_summaries_sync(owner_id: str, *, limit: int = 100) -> list[dict[str, object]]:
     """本文全体を読まず、所有者の案件一覧サマリのみを新しい順で返す。"""
     if _is_cosmos_configured():

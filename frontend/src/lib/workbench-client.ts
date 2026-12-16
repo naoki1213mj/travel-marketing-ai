@@ -118,9 +118,27 @@ export interface BenchmarkCaseResult {
   passed: boolean
 }
 
+export interface BenchmarkInputCase {
+  case_id: string
+  title: string
+  document: string
+  custom_regulations?: string
+  expected_rule_ids: string[]
+  is_clean_control?: boolean
+  manual_review_minutes?: number | null
+}
+
+/** PoC 合否ゲートの判定。内蔵ゴールデン回帰は顧客 PoC の合否対象外 (not_applicable) */
+export type PocGateStatus = 'pass' | 'fail' | 'insufficient_evidence' | 'not_applicable'
+
 export interface BenchmarkReport {
   domain_id: string
   pack_version: string
+  pack_name?: string
+  evaluation_mode?: 'golden_regression' | 'builtin_golden' | 'customer_poc'
+  /** サーバー保管済みの評価実行 ID。レポート出力はこの ID で再取得し、クライアント側で集計値を改変できないようにする */
+  evaluation_run_id?: string
+  poc_gate_status?: PocGateStatus
   total_cases: number
   clean_control_cases: number
   true_positives: number
@@ -130,6 +148,12 @@ export interface BenchmarkReport {
   precision: number
   false_positive_rate: number
   clean_control_pass_rate: number
+  total_elapsed_ms?: number
+  avg_elapsed_ms?: number
+  avg_manual_minutes?: number | null
+  estimated_minutes_saved_per_case?: number | null
+  poc_pass_threshold_recall?: number
+  poc_gate_passed?: boolean
   case_results: BenchmarkCaseResult[]
   missed_summary: Array<{ case_id: string; title: string; missed_rule_id: string }>
   disclaimer: string
@@ -149,6 +173,77 @@ export interface DomainPackSummary {
   sample_document: string
   sample_custom_regulation: string
   sample_change_scenario: string
+  is_custom?: boolean
+}
+
+export interface DraftRuleCandidate {
+  rule_id: string
+  category: string
+  severity: SeverityLevel
+  title: string
+  pattern: string
+  issue_template: string
+  citation: string
+  suggested_replacement: string | null
+  suggested_guidance: string
+  requires_evidence: boolean
+  source_clause: string
+  extraction_method: 'deterministic' | 'ai_candidate'
+  enabled: boolean
+}
+
+export interface DraftRequiredItemCandidate {
+  rule_id: string
+  category: string
+  severity: SeverityLevel
+  title: string
+  any_keywords: string[]
+  required_groups: Record<string, string[]>
+  required_group_patterns?: Record<string, string>
+  issue: string
+  citation: string
+  suggested_addition: string
+  source_clause: string
+  extraction_method: 'deterministic' | 'ai_candidate'
+  enabled: boolean
+}
+
+export interface PackStudioDraft {
+  id: string
+  version: string
+  name: string
+  short_name: string
+  audience: string
+  description: string
+  accent_color: string
+  regulations_summary: string
+  base_domain_id?: string | null
+  rules: DraftRuleCandidate[]
+  required_items: DraftRequiredItemCandidate[]
+  unextracted_clauses: string[]
+  sample_title: string
+  sample_document: string
+  sample_custom_regulation: string
+  sample_change_scenario: string
+  ai_used: boolean
+  ai_model: string
+  ai_note: string
+}
+
+export interface PackPreviewResult {
+  finding_count: number
+  high_count: number
+  medium_count: number
+  low_count: number
+  findings: ReviewFinding[]
+  matched_rule_ids: string[]
+  unmatched_rule_ids: string[]
+  unverified_rules?: string[]
+}
+
+export interface SavedCustomPackEntry {
+  summary: DomainPackSummary
+  draft: PackStudioDraft
 }
 
 export interface EvidenceSourceRecord {
@@ -558,16 +653,219 @@ export async function approveWorkbenchCase(
   return data.case
 }
 
-export async function runWorkbenchBenchmark(domainId: string): Promise<BenchmarkReport> {
+export async function runWorkbenchBenchmark(
+  domainId: string,
+  customCases?: BenchmarkInputCase[],
+): Promise<BenchmarkReport> {
   const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
   const response = await fetch(apiUrl('/api/workbench/benchmark'), {
     method: 'POST',
     credentials: 'same-origin',
     headers,
-    body: JSON.stringify({ domain_id: domainId }),
+    body: JSON.stringify(
+      customCases && customCases.length > 0 ? { domain_id: domainId, custom_cases: customCases } : { domain_id: domainId },
+    ),
   })
   const data = await parseJsonOrThrow<{ report: BenchmarkReport }>(response, needsSignIn)
   return data.report
+}
+
+async function triggerBlobDownload(response: Response, filename: string, needsSignIn = false): Promise<void> {
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`
+    try {
+      const payload = (await response.json()) as { detail?: unknown; error?: unknown; details?: unknown }
+      detail = formatErrorDetail(payload.detail ?? payload.error ?? payload.details, detail)
+    } catch {
+      // ignore non-JSON body
+    }
+    throw new WorkbenchApiError(detail, response.status, response.status === 401 || needsSignIn)
+  }
+  const blob = await response.blob()
+  const objectUrl = URL.createObjectURL(blob)
+  try {
+    const a = document.createElement('a')
+    a.href = objectUrl
+    a.download = filename
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+  } finally {
+    URL.revokeObjectURL(objectUrl)
+  }
+}
+
+export async function downloadBenchmarkTemplate(domainId: string): Promise<void> {
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus()
+  const response = await fetch(apiUrl(`/api/workbench/benchmark/template?domain_id=${encodeURIComponent(domainId)}`), {
+    credentials: 'same-origin',
+    headers,
+  })
+  await triggerBlobDownload(response, `poc-benchmark-template-${domainId}.xlsx`, needsSignIn)
+}
+
+export async function importBenchmarkXlsx(
+  domainId: string,
+  file: File,
+): Promise<{ imported_count: number; cases: BenchmarkInputCase[]; report: BenchmarkReport }> {
+  const form = new FormData()
+  form.append('domain_id', domainId)
+  form.append('file', file)
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus()
+  const response = await fetch(apiUrl('/api/workbench/benchmark/import'), {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers,
+    body: form,
+  })
+  return parseJsonOrThrow(response, needsSignIn)
+}
+
+/**
+ * 稟議・報告用 PoC 評価レポートを出力する。
+ * 集計値はクライアントから送らず、evaluation_run_id（サーバー保管済みの評価結果）で再取得させる。
+ * evaluation_run_id が無い旧形式の結果だけ、評価に使った案件 (custom_cases) をサーバーで再評価させる。
+ */
+export async function downloadPocEvaluationReport(input: {
+  domain_id: string
+  evaluation_run_id?: string
+  custom_cases?: BenchmarkInputCase[]
+  customer_name?: string
+  notes?: string
+  format: 'pptx' | 'docx'
+}): Promise<void> {
+  const evaluationRunId = input.evaluation_run_id?.trim() || undefined
+  const payload = {
+    domain_id: input.domain_id,
+    evaluation_run_id: evaluationRunId,
+    format: input.format,
+    customer_name: input.customer_name ?? '',
+    notes: input.notes ?? '',
+    ...(!evaluationRunId && input.custom_cases && input.custom_cases.length > 0 ? { custom_cases: input.custom_cases } : {}),
+  }
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
+  const response = await fetch(apiUrl('/api/workbench/benchmark/report'), {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers,
+    body: JSON.stringify(payload),
+  })
+  await triggerBlobDownload(response, `poc-report-${input.domain_id}.${input.format}`, needsSignIn)
+}
+
+export async function generatePackStudioDraft(input: {
+  policy_text: string
+  pack_name?: string
+  audience?: string
+  pack_id?: string
+  base_domain_id?: string
+  enable_ai?: boolean
+  review_model?: string
+  sample_document?: string
+}): Promise<PackStudioDraft> {
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
+  const response = await fetch(apiUrl('/api/workbench/pack-studio/draft'), {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers,
+    body: JSON.stringify(input),
+  })
+  const data = await parseJsonOrThrow<{ draft: PackStudioDraft }>(response, needsSignIn)
+  return data.draft
+}
+
+export async function uploadPackStudioDraft(input: {
+  file: File
+  pack_name?: string
+  audience?: string
+  pack_id?: string
+  base_domain_id?: string
+  enable_ai?: boolean
+  review_model?: string
+  sample_document?: string
+}): Promise<{ draft: PackStudioDraft; extracted_chars: number }> {
+  const form = new FormData()
+  form.append('file', input.file)
+  if (input.pack_name) form.append('pack_name', input.pack_name)
+  if (input.audience) form.append('audience', input.audience)
+  if (input.pack_id) form.append('pack_id', input.pack_id)
+  if (input.base_domain_id) form.append('base_domain_id', input.base_domain_id)
+  form.append('enable_ai', input.enable_ai ? 'true' : 'false')
+  if (input.review_model) form.append('review_model', input.review_model)
+  if (input.sample_document) form.append('sample_document', input.sample_document)
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus()
+  const response = await fetch(apiUrl('/api/workbench/pack-studio/draft-upload'), {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers,
+    body: form,
+  })
+  return parseJsonOrThrow(response, needsSignIn)
+}
+
+export async function previewPackStudioDraft(input: {
+  draft: PackStudioDraft
+  sample_document: string
+  custom_regulations?: string
+}): Promise<PackPreviewResult> {
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
+  const response = await fetch(apiUrl('/api/workbench/pack-studio/preview'), {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers,
+    body: JSON.stringify(input),
+  })
+  const data = await parseJsonOrThrow<{ preview: PackPreviewResult }>(response, needsSignIn)
+  return data.preview
+}
+
+export async function listCustomPacks(): Promise<SavedCustomPackEntry[]> {
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus()
+  const response = await fetch(apiUrl('/api/workbench/pack-studio/packs'), {
+    credentials: 'same-origin',
+    headers,
+  })
+  const data = await parseJsonOrThrow<{ packs: SavedCustomPackEntry[] }>(response, needsSignIn)
+  return data.packs
+}
+
+/**
+ * カスタム Pack を公開保存する。
+ * 既存の保存済み Pack を更新する場合は読み込んだ版を expected_version に渡し、別タブ等で新しい版が公開済みなら 409 で拒否させる（CAS）。
+ * 新規作成時は expected_version を省略する。
+ */
+export async function saveCustomPack(
+  draft: PackStudioDraft,
+  options: { expected_version?: string } = {},
+): Promise<{ pack: DomainPackSummary; draft: PackStudioDraft }> {
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
+  const expectedVersion = options.expected_version?.trim() || undefined
+  const response = await fetch(apiUrl('/api/workbench/pack-studio/packs'), {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers,
+    body: JSON.stringify({ draft, expected_version: expectedVersion }),
+  })
+  return parseJsonOrThrow(response, needsSignIn)
+}
+
+export async function exportCustomPackJson(packId: string): Promise<void> {
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus()
+  const response = await fetch(apiUrl(`/api/workbench/pack-studio/packs/${encodeURIComponent(packId)}/export`), {
+    credentials: 'same-origin',
+    headers,
+  })
+  await triggerBlobDownload(response, `${packId}.json`, needsSignIn)
+}
+
+export async function deleteCustomPack(packId: string): Promise<{ deleted: boolean; pack_id: string }> {
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus()
+  const response = await fetch(apiUrl(`/api/workbench/pack-studio/packs/${encodeURIComponent(packId)}`), {
+    method: 'DELETE',
+    credentials: 'same-origin',
+    headers,
+  })
+  return parseJsonOrThrow(response, needsSignIn)
 }
 
 export function buildWorkbenchExportUrl(caseId: string, format: ExportFormat, expectedRevision?: number): string {

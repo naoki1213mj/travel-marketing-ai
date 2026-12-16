@@ -363,6 +363,31 @@ describe('App', () => {
     }
   })
 
+  it('opens the workbench directly and hides the pipeline mode switcher with ?focus=1', () => {
+    mockUseSSE.mockReturnValue({
+      state: buildState({}),
+      sendMessage: vi.fn(),
+      approve: vi.fn(),
+      reset: vi.fn(),
+      restoreVersion: vi.fn(),
+      updateSettings: vi.fn(),
+      restoreConversation: vi.fn(),
+      saveEvaluation: vi.fn(),
+    })
+    const originalUrl = window.location.href
+    window.history.replaceState({}, '', '/?focus=1')
+    try {
+      render(<App />)
+      expect(screen.queryByRole('navigation', { name: 'mode.nav_label' })).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'mode.pipeline' })).not.toBeInTheDocument()
+      expect(screen.getByRole('heading', { level: 1, name: 'app.workbench_title' })).toBeInTheDocument()
+      expect(within(screen.getByRole('main')).getByTestId('review-workbench')).toHaveAttribute('data-active', 'true')
+      expect(document.title).toBe('mode.workbench | Travel Marketing AI')
+    } finally {
+      window.history.replaceState({}, '', originalUrl)
+    }
+  })
+
   it('provides a skip link, a single main landmark, aria-current mode navigation, and per-view titles', () => {
     mockUseSSE.mockReturnValue({
       state: buildState({}),
