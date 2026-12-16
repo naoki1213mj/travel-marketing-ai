@@ -57,6 +57,8 @@ class AppSettings(TypedDict):
     model_deployment_allowlist: str
     enable_gpt_55: str
     gpt_55_deployment_name: str
+    enable_decision_model: str
+    decision_model_deployment_name: str
     enable_foundry_tracing: str
     enable_continuous_monitoring: str
     continuous_monitoring_sample_rate: str
@@ -129,6 +131,8 @@ _ENV_CANDIDATES: dict[str, tuple[str, ...]] = {
     "model_deployment_allowlist": ("MODEL_DEPLOYMENT_ALLOWLIST", "ALLOWED_MODEL_DEPLOYMENTS"),
     "enable_gpt_55": ("ENABLE_GPT_55", "GPT_55_AVAILABLE"),
     "gpt_55_deployment_name": ("GPT_55_DEPLOYMENT_NAME", "GPT_5_5_DEPLOYMENT_NAME"),
+    "enable_decision_model": ("ENABLE_DECISION_MODEL", "DECISION_MODEL_ENABLED"),
+    "decision_model_deployment_name": ("DECISION_MODEL_DEPLOYMENT_NAME", "WORKBENCH_DECISION_MODEL"),
     "enable_foundry_tracing": ("ENABLE_FOUNDRY_TRACING", "FOUNDRY_TRACING_ENABLED"),
     "enable_continuous_monitoring": (
         "ENABLE_CONTINUOUS_MONITORING",
@@ -183,6 +187,7 @@ _DEFAULTS: dict[str, str] = {
     "enable_github_copilot_review_agent": "false",
     "enable_model_router": "false",
     "enable_gpt_55": "false",
+    "enable_decision_model": "false",
     "enable_foundry_tracing": "false",
     "enable_continuous_monitoring": "false",
     "continuous_monitoring_sample_rate": "0.1",

@@ -55,4 +55,48 @@ describe('InputForm', () => {
     expect(onSubmit).not.toHaveBeenCalled()
     expect(screen.getByText('Enter で送信 / Shift+Enter で改行')).toBeInTheDocument()
   })
+
+  it('does not submit on the Enter that confirms an IME composition (isComposing / Safari keyCode 229)', () => {
+    const onSubmit = vi.fn()
+    render(
+      <InputForm
+        onSubmit={onSubmit}
+        disabled={false}
+        placeholder="旅行プランを入力"
+        sendLabel="送信"
+        label="新規指示"
+        t={t}
+      />,
+    )
+
+    const textarea = screen.getByLabelText('新規指示')
+    fireEvent.change(textarea, { target: { value: 'きょうとの秋' } })
+    fireEvent.keyDown(textarea, { key: 'Enter', isComposing: true })
+    fireEvent.keyDown(textarea, { key: 'Enter', keyCode: 229 })
+    expect(onSubmit).not.toHaveBeenCalled()
+
+    fireEvent.keyDown(textarea, { key: 'Enter', keyCode: 13 })
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+    expect(onSubmit).toHaveBeenCalledWith('きょうとの秋')
+  })
+
+  it('marks over-limit drafts invalid and describes the error', () => {
+    render(
+      <InputForm
+        onSubmit={vi.fn()}
+        disabled={false}
+        placeholder="旅行プランを入力"
+        sendLabel="送信"
+        label="新規指示"
+        t={t}
+      />,
+    )
+
+    const textarea = screen.getByLabelText('新規指示')
+    expect(textarea).toHaveAttribute('aria-invalid', 'false')
+    fireEvent.change(textarea, { target: { value: 'あ'.repeat(5001) } })
+    expect(textarea).toHaveAttribute('aria-invalid', 'true')
+    expect(textarea).toHaveAccessibleDescription(/input\.over_limit/)
+    expect(screen.getByRole('button', { name: '送信' })).toBeDisabled()
+  })
 })

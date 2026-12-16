@@ -50,7 +50,12 @@ class DomainRule(BaseModel):
 
 
 class RequiredItemRule(BaseModel):
-    """人が確認すべき必須記載・前提条件チェックルール。"""
+    """人が確認すべき必須記載・前提条件チェックルール。
+
+    - `required_groups`: 項目ごとのキーワード群（いずれか 1 語の部分一致で記載ありとみなす）
+    - `required_group_patterns`: 項目ごとの正規表現（`re.search` で文脈付きの記載構造を確認する）。
+      同じ項目名が両方にある場合は正規表現を優先し、単語の偶然一致（「道路距離」の「道」等）で通過させない。
+    """
 
     rule_id: str = Field(..., min_length=1, max_length=64)
     category: str = Field(..., min_length=1, max_length=64)
@@ -58,9 +63,41 @@ class RequiredItemRule(BaseModel):
     title: str = Field(..., min_length=1, max_length=120)
     any_keywords: list[str] = Field(..., min_length=1)
     required_groups: dict[str, list[str]] = Field(default_factory=dict)
+    required_group_patterns: dict[str, str] = Field(default_factory=dict)
     issue: str = Field(..., min_length=1, max_length=500)
     citation: str = Field(..., min_length=1, max_length=200)
     suggested_addition: str = Field(..., min_length=1, max_length=400)
+
+    @field_validator("required_group_patterns")
+    @classmethod
+    def _validate_group_patterns(cls, value: dict[str, str]) -> dict[str, str]:
+        for label, pattern in value.items():
+            if not label.strip() or not pattern or len(pattern) > 400:
+                raise ValueError(f"required_group_patterns の項目「{label}」の定義が不正です（空または 400 文字超）。")
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                raise ValueError(f"required_group_patterns の項目「{label}」の正規表現が不正です: {exc}") from exc
+        return value
+
+    def group_labels(self) -> list[str]:
+        """記載確認する項目名を定義順（キーワード群 → 正規表現のみの項目）で返す。"""
+        labels = list(self.required_groups)
+        labels.extend(label for label in self.required_group_patterns if label not in self.required_groups)
+        return labels
+
+    def missing_group_labels(self, document: str) -> list[str]:
+        """文書内で記載を確認できなかった項目名を返す（正規表現定義がある項目は正規表現で判定）。"""
+        missing: list[str] = []
+        for label in self.group_labels():
+            pattern = self.required_group_patterns.get(label)
+            if pattern is not None:
+                present = re.search(pattern, document) is not None
+            else:
+                present = any(kw in document for kw in self.required_groups.get(label, []))
+            if not present:
+                missing.append(label)
+        return missing
 
 
 class DomainPack(BaseModel):

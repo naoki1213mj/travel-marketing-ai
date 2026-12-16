@@ -50,6 +50,11 @@ jobs:
       FOUNDRY_FABRIC_CONNECTION_ID: ${{ vars.FOUNDRY_FABRIC_CONNECTION_ID }}
       DATA_SEARCH_RUNTIME: ${{ vars.DATA_SEARCH_RUNTIME }}
       DATA_SEARCH_PROMPT_AGENT_NAME: ${{ vars.DATA_SEARCH_PROMPT_AGENT_NAME }}
+      ENABLE_GPT_55: ${{ vars.ENABLE_GPT_55 }}
+      GPT_55_DEPLOYMENT_NAME: ${{ vars.GPT_55_DEPLOYMENT_NAME }}
+      ENABLE_MODEL_ROUTER: ${{ vars.ENABLE_MODEL_ROUTER }}
+      MODEL_ROUTER_DEPLOYMENT_NAME: ${{ vars.MODEL_ROUTER_DEPLOYMENT_NAME }}
+      MODEL_DEPLOYMENT_ALLOWLIST: ${{ vars.MODEL_DEPLOYMENT_ALLOWLIST }}
 
     steps:
       - uses: actions/checkout@v6
@@ -157,6 +162,30 @@ jobs:
           fi
           if [ -n "${ENABLE_WORKIQ_MCP}" ]; then
             env_vars+=("ENABLE_WORKIQ_MCP=${ENABLE_WORKIQ_MCP}")
+          fi
+          az containerapp update \
+            --name ${{ vars.CONTAINER_APP_NAME }} \
+            --resource-group ${{ vars.RESOURCE_GROUP }} \
+            --set-env-vars "${env_vars[@]}"
+
+      - name: Configure optional model deployments
+        if: ${{ env.ENABLE_GPT_55 != '' || env.GPT_55_DEPLOYMENT_NAME != '' || env.ENABLE_MODEL_ROUTER != '' || env.MODEL_ROUTER_DEPLOYMENT_NAME != '' || env.MODEL_DEPLOYMENT_ALLOWLIST != '' }}
+        run: |
+          env_vars=()
+          if [ -n "${ENABLE_GPT_55}" ]; then
+            env_vars+=("ENABLE_GPT_55=${ENABLE_GPT_55}")
+          fi
+          if [ -n "${GPT_55_DEPLOYMENT_NAME}" ]; then
+            env_vars+=("GPT_55_DEPLOYMENT_NAME=${GPT_55_DEPLOYMENT_NAME}")
+          fi
+          if [ -n "${ENABLE_MODEL_ROUTER}" ]; then
+            env_vars+=("ENABLE_MODEL_ROUTER=${ENABLE_MODEL_ROUTER}")
+          fi
+          if [ -n "${MODEL_ROUTER_DEPLOYMENT_NAME}" ]; then
+            env_vars+=("MODEL_ROUTER_DEPLOYMENT_NAME=${MODEL_ROUTER_DEPLOYMENT_NAME}")
+          fi
+          if [ -n "${MODEL_DEPLOYMENT_ALLOWLIST}" ]; then
+            env_vars+=("MODEL_DEPLOYMENT_ALLOWLIST=${MODEL_DEPLOYMENT_ALLOWLIST}")
           fi
           az containerapp update \
             --name ${{ vars.CONTAINER_APP_NAME }} \

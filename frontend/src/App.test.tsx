@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
@@ -196,6 +196,11 @@ vi.mock('./components/VoiceInput', () => ({
   },
 }))
 vi.mock('./components/WorkflowAccordion', () => ({ WorkflowAccordion: () => null }))
+vi.mock('./components/ReviewWorkbench', () => ({
+  ReviewWorkbench: ({ active }: { active?: boolean }) => (
+    <div data-testid="review-workbench" data-active={String(active)} />
+  ),
+}))
 
 function buildState(overrides: Record<string, unknown>) {
   return {
@@ -243,6 +248,40 @@ describe('App', () => {
     mockVoiceInputProps.mockClear()
     mockVideoPreviewProps.mockClear()
     mockRefineChatProps.mockClear()
+  })
+
+  it('provides a skip link, a single main landmark, aria-current mode navigation, and per-view titles', () => {
+    mockUseSSE.mockReturnValue({
+      state: buildState({}),
+      sendMessage: vi.fn(),
+      approve: vi.fn(),
+      reset: vi.fn(),
+      restoreVersion: vi.fn(),
+      updateSettings: vi.fn(),
+      restoreConversation: vi.fn(),
+      saveEvaluation: vi.fn(),
+    })
+
+    render(<App />)
+
+    expect(screen.getByRole('link', { name: 'a11y.skip_to_main' })).toHaveAttribute('href', '#main-content')
+    const main = screen.getByRole('main')
+    expect(main).toHaveAttribute('id', 'main-content')
+    expect(main).toHaveAttribute('tabindex', '-1')
+    // スキップリンクは URL ハッシュ（承認ポータルの token 保持）を書き換えずに main へフォーカスする
+    fireEvent.click(screen.getByRole('link', { name: 'a11y.skip_to_main' }))
+    expect(main).toHaveFocus()
+    expect(window.location.hash).toBe('')
+
+    const nav = screen.getByRole('navigation', { name: 'mode.nav_label' })
+    expect(within(nav).getByRole('button', { name: 'mode.pipeline' })).toHaveAttribute('aria-current', 'page')
+    expect(document.title).toBe('mode.pipeline | Travel Marketing AI')
+
+    fireEvent.click(within(nav).getByRole('button', { name: 'mode.workbench' }))
+    expect(within(nav).getByRole('button', { name: 'mode.workbench' })).toHaveAttribute('aria-current', 'page')
+    expect(within(nav).getByRole('button', { name: 'mode.pipeline' })).not.toHaveAttribute('aria-current')
+    expect(document.title).toBe('mode.workbench | Travel Marketing AI')
+    expect(within(main).getByTestId('review-workbench')).toHaveAttribute('data-active', 'true')
   })
 
   it('keeps the live pending version selected while a newer version is generating', () => {

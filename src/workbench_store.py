@@ -129,6 +129,53 @@ def _is_cosmos_status(exc: Exception, code: int) -> bool:
     return status == code or f"({code})" in str(exc)
 
 
+def cosmos_wire_size(doc: dict[str, object]) -> int:
+    """azure-cosmos の既定 JSON 送信形式（ensure_ascii=True・区切り最小）でのバイト数を返す。
+
+    日本語は \\uXXXX（6 バイト）で送信されるため、UTF-8 換算では 2MB 上限超過を見逃す。
+    """
+    return len(json.dumps(doc, ensure_ascii=True, separators=(",", ":")).encode("ascii"))
+
+
+def build_cosmos_case_doc(case: ReviewCase) -> tuple[dict[str, object], int]:
+    """Cosmos 保存用の案件項目と送信サイズを返す（2MB 上限超過は ItemTooLargeError）。"""
+    doc = json.loads(case.model_dump_json())
+    doc["id"] = f"{_COSMOS_ID_PREFIX}{case.case_id}"
+    doc["user_id"] = case.owner_id
+    doc["doc_type"] = _COSMOS_DOC_TYPE
+    doc["ttl"] = -1  # 承認監査記録の自動削除を禁止
+    serialized_bytes = cosmos_wire_size(doc)
+    if serialized_bytes > MAX_COSMOS_ITEM_BYTES:
+        raise ItemTooLargeError(
+            f"案件データ（{serialized_bytes:,} バイト）が Cosmos DB の 2MB 上限を超過しました。"
+            "原稿または修正対象を分割して審査してください。"
+        )
+    return doc, serialized_bytes
+
+
+def cosmos_case_write_error(exc: Exception) -> Exception:
+    """Cosmos 書込例外をワークベンチのドメイン例外（409 / 413 / 503）へ変換する。"""
+    if _is_cosmos_status(exc, 412) or _is_cosmos_status(exc, 409):
+        return StoreConflictError("他の操作により案件が同時に更新されました。最新状態を再読込してください。")
+    if _is_cosmos_status(exc, 413):
+        return ItemTooLargeError(
+            "案件データが Cosmos DB の 2MB 項目上限を超過しました。原稿または修正対象を分割してください。"
+        )
+    logger.error("Workbench Cosmos 保存失敗: %s", exc)
+    return StorageUnavailableError("案件の保存に失敗しました（Cosmos DB 障害）。")
+
+
+def insert_case_sqlite(conn: sqlite3.Connection, case: ReviewCase) -> None:
+    """呼び出し側のトランザクション内で案件を新規作成のみで挿入する（既存 case_id は IntegrityError）。"""
+    conn.execute(
+        """
+        INSERT INTO workbench_cases (case_id, owner_id, revision, updated_at, payload_json)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (case.case_id, case.owner_id, case.revision, case.updated_at, case.model_dump_json()),
+    )
+
+
 def save_case_sync(
     case: ReviewCase,
     *,
@@ -140,28 +187,15 @@ def save_case_sync(
     Cosmos 構成時は split-brain を防ぐため SQLite へフォールバックせず、
     競合 (412) は StoreConflictError、障害は StorageUnavailableError を送出する。
     """
-    payload_json = case.model_dump_json()
-
     if _is_cosmos_configured():
         container = _get_cosmos_container()
-        doc = json.loads(payload_json)
-        doc_id = f"{_COSMOS_ID_PREFIX}{case.case_id}"
-        doc["id"] = doc_id
-        doc["user_id"] = case.owner_id
-        doc["doc_type"] = _COSMOS_DOC_TYPE
-        doc["ttl"] = -1  # 承認監査記録の自動削除を禁止
-        serialized_bytes = len(json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        if serialized_bytes > MAX_COSMOS_ITEM_BYTES:
-            raise ItemTooLargeError(
-                f"案件データ（{serialized_bytes:,} バイト）が Cosmos DB の 2MB 上限を超過しました。"
-                "原稿または修正対象を分割して審査してください。"
-            )
+        doc, _ = build_cosmos_case_doc(case)
         try:
             if expected_etag:
                 from azure.core import MatchConditions
 
                 saved = container.replace_item(
-                    item=doc_id,
+                    item=doc["id"],
                     body=doc,
                     etag=expected_etag,
                     match_condition=MatchConditions.IfNotModified,
@@ -170,25 +204,15 @@ def save_case_sync(
                 saved = container.create_item(body=doc)
             return saved.get("_etag") if isinstance(saved, dict) else None
         except Exception as exc:
-            if _is_cosmos_status(exc, 412) or _is_cosmos_status(exc, 409):
-                raise StoreConflictError("他の操作により案件が同時に更新されました。最新状態を再読込してください。") from exc
-            if _is_cosmos_status(exc, 413):
-                raise ItemTooLargeError(
-                    "案件データが Cosmos DB の 2MB 項目上限を超過しました。原稿または修正対象を分割してください。"
-                ) from exc
-            logger.error("Workbench Cosmos 保存失敗: %s", exc)
-            raise StorageUnavailableError("案件の保存に失敗しました（Cosmos DB 障害）。") from exc
+            raise cosmos_case_write_error(exc) from exc
 
     # SQLite WAL（単一環境・ローカル開発/テストの唯一の正）
     with closing(_connect_sqlite()) as conn, conn:
         if expected_revision is None:
-            conn.execute(
-                """
-                INSERT INTO workbench_cases (case_id, owner_id, revision, updated_at, payload_json)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (case.case_id, case.owner_id, case.revision, case.updated_at, payload_json),
-            )
+            try:
+                insert_case_sqlite(conn, case)
+            except sqlite3.IntegrityError as exc:
+                raise StoreConflictError("同じ案件 ID が既に存在するため作成できませんでした。") from exc
         else:
             cur = conn.execute(
                 """
@@ -196,7 +220,7 @@ def save_case_sync(
                    SET revision = ?, updated_at = ?, payload_json = ?
                  WHERE case_id = ? AND owner_id = ? AND revision = ?
                 """,
-                (case.revision, case.updated_at, payload_json, case.case_id, case.owner_id, expected_revision),
+                (case.revision, case.updated_at, case.model_dump_json(), case.case_id, case.owner_id, expected_revision),
             )
             if cur.rowcount == 0:
                 raise StoreConflictError("他の操作により案件が同時に更新されました。最新状態を再読込してください。")

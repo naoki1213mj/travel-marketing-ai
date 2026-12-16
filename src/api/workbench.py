@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import re
 import urllib.parse
+from pathlib import PurePath
 from typing import Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
@@ -23,6 +24,7 @@ from pydantic import BaseModel, Field
 
 from src.api.chat import limiter
 from src.domain_packs import get_domain_pack, list_domain_packs
+from src.model_deployments import get_workbench_review_models, resolve_model_deployment
 from src.request_identity import RequestIdentity, RequestIdentityError, extract_request_identity
 from src.workbench import (
     MAX_CUSTOM_REGULATION_CHARS,
@@ -37,6 +39,7 @@ from src.workbench import (
     create_review_case,
     export_case_docx,
     export_case_markdown,
+    export_case_original_office,
     export_case_pptx,
     export_case_xlsx,
     extract_text_from_upload,
@@ -72,6 +75,8 @@ class CreateCaseRequest(BaseModel):
     source_filename: str = Field(default="", max_length=120)
     auto_review: bool = Field(default=True)
     enable_llm_review: bool = Field(default=False)
+    enable_web_iq: bool = Field(default=False)
+    review_model: str | None = Field(default=None, max_length=80)
 
 
 class UpdateFindingRequest(BaseModel):
@@ -99,6 +104,8 @@ class ExpectedRevisionRequest(BaseModel):
 
     expected_revision: int | None = Field(default=None, ge=1)
     enable_llm_review: bool = Field(default=False)
+    enable_web_iq: bool = Field(default=False)
+    review_model: str | None = Field(default=None, max_length=80)
 
 
 class ApproveCaseRequest(BaseModel):
@@ -107,6 +114,10 @@ class ApproveCaseRequest(BaseModel):
     approver_name: str = Field(default="", max_length=120)
     approval_comment: str = Field(default="", max_length=500)
     acknowledge_open_high: bool = Field(default=False)
+    acknowledge_office_exceptions: bool = Field(
+        default=False,
+        description="原本 Office へ書き込めなかった採用指摘（数式セル・対応付け不能・衝突）を確認済みとして承認する",
+    )
     expected_revision: int = Field(..., ge=1)
 
 
@@ -139,11 +150,12 @@ def _build_content_disposition(stem: str, ext: str) -> str:
 
 @router.get("/api/domains")
 async def get_domains() -> dict[str, object]:
-    """利用可能な Domain Pack の公開メタデータ一覧を返す。"""
+    """利用可能な Domain Pack の公開メタデータ一覧と検証用モデル候補を返す。"""
     packs = list_domain_packs()
     return {
         "domains": [pack.public_summary() for pack in packs],
         "default_domain_id": packs[0].id if packs else "proposal_review",
+        "review_models": get_workbench_review_models(),
     }
 
 
@@ -164,6 +176,11 @@ async def get_cases(request: Request) -> dict[str, object]:
 async def create_case(payload: CreateCaseRequest, request: Request) -> dict[str, object]:
     """既存原稿テキストから新規審査案件を作成し、既定で即時審査を実行する。"""
     owner_id = _resolve_owner(request)
+    if payload.review_model and payload.review_model.strip():
+        try:
+            resolve_model_deployment(payload.review_model.strip())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
     try:
         case = await create_review_case(
             owner_id=owner_id,
@@ -178,6 +195,8 @@ async def create_case(payload: CreateCaseRequest, request: Request) -> dict[str,
                 case.case_id,
                 owner_id,
                 enable_llm_review=payload.enable_llm_review,
+                enable_web_iq=payload.enable_web_iq,
+                review_model=payload.review_model,
             )
     except RevisionConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
@@ -199,11 +218,18 @@ async def upload_case(
     custom_regulations: str = Form(default=""),
     auto_review: bool = Form(default=True),
     enable_llm_review: bool = Form(default=False),
+    enable_web_iq: bool = Form(default=False),
+    review_model: str = Form(default=""),
     file: UploadFile = File(...),
     regulation_file: UploadFile | None = File(default=None),
 ) -> dict[str, object]:
     """Office (.docx/.pptx/.xlsx) / PDF / MD / TXT を取り込んで新規審査案件を作成する。"""
     owner_id = _resolve_owner(request)
+    if review_model and review_model.strip():
+        try:
+            resolve_model_deployment(review_model.strip())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
     raw_bytes = await _read_upload_bounded(file)
     try:
         extracted_doc = await extract_text_from_upload(file.filename or "document.txt", raw_bytes)
@@ -231,12 +257,15 @@ async def upload_case(
             document=extracted_doc,
             custom_regulations=combined_reg,
             source_filename=file.filename or "",
+            source_binary=raw_bytes,
         )
         if auto_review:
             case = await run_review_for_case(
                 case.case_id,
                 owner_id,
                 enable_llm_review=enable_llm_review,
+                enable_web_iq=enable_web_iq,
+                review_model=review_model.strip() or None,
             )
     except RevisionConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
@@ -278,6 +307,8 @@ async def run_case_review_endpoint(
             owner_id,
             expected_revision=payload.expected_revision if payload else None,
             enable_llm_review=payload.enable_llm_review if payload else False,
+            enable_web_iq=payload.enable_web_iq if payload else False,
+            review_model=payload.review_model if payload else None,
         )
     except KeyError:
         raise HTTPException(status_code=404, detail="指定された審査案件が見つかりません。") from None
@@ -422,6 +453,7 @@ async def approve_case_endpoint(
             approver_auth_mode=auth_mode,
             approval_comment=payload.approval_comment,
             acknowledge_open_high=payload.acknowledge_open_high,
+            acknowledge_office_exceptions=payload.acknowledge_office_exceptions,
             expected_revision=payload.expected_revision,
         )
     except KeyError:
@@ -474,14 +506,31 @@ async def run_benchmark_endpoint(payload: BenchmarkRequest, request: Request) ->
     return {"report": report.model_dump()}
 
 
+_REVISION_HEADER = "X-Workbench-Case-Revision"
+
+
+def _export_headers(case_revision: int, filename_disposition: str, extra: dict[str, str] | None = None) -> dict[str, str]:
+    """エクスポート応答ヘッダー（出力した案件リビジョンを常に明示し、ブラウザから読めるよう公開する）。"""
+    headers = {"Content-Disposition": filename_disposition, _REVISION_HEADER: str(case_revision), **(extra or {})}
+    headers["Access-Control-Expose-Headers"] = ", ".join(
+        name for name in headers if name != "Access-Control-Expose-Headers"
+    )
+    return headers
+
+
 @router.get("/api/workbench/cases/{case_id}/export")
 @limiter.limit("60/minute")
 async def export_case_endpoint(
     case_id: str,
     request: Request,
-    format: Literal["xlsx", "docx", "pptx", "md"] = Query(default="xlsx"),
+    format: Literal["xlsx", "docx", "pptx", "md", "original"] = Query(default="xlsx"),
+    expected_revision: int | None = Query(default=None, ge=1),
 ) -> Response:
-    """指摘対応表 Excel (.xlsx) / 審査記録 Word (.docx) / 報告 PowerPoint (.pptx) / Markdown を出力する。"""
+    """指摘対応表 Excel / 審査記録 Word / 報告 PPTX / Markdown / 原本書式維持 Office を出力する。
+
+    `expected_revision` を指定した場合、画面表示中のリビジョンと最新の案件リビジョンが一致しなければ
+    409 を返し、利用者が見ていない状態の成果物を出力しない。
+    """
     owner_id = _resolve_owner(request)
     try:
         case = await get_review_case(case_id, owner_id)
@@ -489,35 +538,67 @@ async def export_case_endpoint(
         raise HTTPException(status_code=503, detail=str(exc)) from None
     if case is None:
         raise HTTPException(status_code=404, detail="指定された審査案件が見つかりません。")
+    if expected_revision is not None and case.revision != expected_revision:
+        raise HTTPException(
+            status_code=409,
+            detail="表示中のリビジョンと最新の案件リビジョンが一致しません。最新状態を読み込んで再出力してください。",
+        )
 
     pack = get_domain_pack(case.domain_id)
     stem = f"review-{case.domain_id}-{case.case_id}"
+
+    if format == "original":
+        try:
+            patch_res = await export_case_original_office(case, owner_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        except StorageUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        ext_clean = patch_res.ext.lstrip(".")
+        base_source = re.split(r"[\\/]", case.source_filename or "")[-1]
+        orig_stem = PurePath(base_source).stem if base_source else stem
+        return Response(
+            content=patch_res.patched_bytes,
+            media_type=patch_res.media_type,
+            headers=_export_headers(
+                case.revision,
+                _build_content_disposition(f"patched-{orig_stem}", ext_clean),
+                {
+                    "X-Workbench-Patched-Count": str(len(patch_res.patched_finding_ids)),
+                    "X-Workbench-Conflicted-Count": str(len(patch_res.conflicted_finding_ids)),
+                    "X-Workbench-Skipped-Formula-Count": str(len(patch_res.skipped_formula_finding_ids)),
+                    "X-Workbench-Unmapped-Count": str(len(patch_res.unmapped_finding_ids)),
+                    "X-Workbench-Appended-Notes": str(patch_res.appended_notes),
+                    "X-Workbench-Preserved-Format": ext_clean,
+                },
+            ),
+        )
 
     if format == "xlsx":
         payload_bytes = await asyncio.to_thread(export_case_xlsx, case, pack)
         return Response(
             content=payload_bytes,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": _build_content_disposition(stem, "xlsx")},
+            headers=_export_headers(case.revision, _build_content_disposition(stem, "xlsx")),
         )
     if format == "docx":
         payload_bytes = await asyncio.to_thread(export_case_docx, case, pack)
         return Response(
             content=payload_bytes,
             media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            headers={"Content-Disposition": _build_content_disposition(stem, "docx")},
+            headers=_export_headers(case.revision, _build_content_disposition(stem, "docx")),
         )
     if format == "pptx":
         payload_bytes = await asyncio.to_thread(export_case_pptx, case, pack)
         return Response(
             content=payload_bytes,
             media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
-            headers={"Content-Disposition": _build_content_disposition(stem, "pptx")},
+            headers=_export_headers(case.revision, _build_content_disposition(stem, "pptx")),
         )
 
     md_text = export_case_markdown(case, pack)
     return Response(
         content=md_text.encode("utf-8"),
         media_type="text/markdown; charset=utf-8",
-        headers={"Content-Disposition": _build_content_disposition(stem, "md")},
+        headers=_export_headers(case.revision, _build_content_disposition(stem, "md")),
     )
