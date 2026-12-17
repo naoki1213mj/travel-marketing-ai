@@ -2,7 +2,7 @@
   "id": "proposal_review",
   "version": "1.0.0",
   "name": "顧客提案書・Azure 見積り事前レビュー",
-  "short_name": "社内提案レビュー",
+  "short_name": "営業提案・見積り",
   "audience": "SE・ソリューションアーキテクト・営業（社内実務利用）",
   "description": "顧客提出前の提案書・構成案・見積りから、製品名誤記、Preview の GA 断言、根拠のない削減率主張、閉域誤表現、コスト前提漏れを検出します。",
   "accent_color": "#0f6cbd",

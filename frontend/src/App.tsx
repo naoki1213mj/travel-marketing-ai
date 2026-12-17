@@ -1,5 +1,12 @@
-import { Download, Network, PlusCircle } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react'
+import { ChevronDown, Download, Network, PlusCircle, Presentation, SendHorizontal, SlidersHorizontal } from 'lucide-react'
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent,
+} from 'react'
 import { ApprovalBanner } from './components/ApprovalBanner'
 import { ArtifactTabs } from './components/ArtifactTabs'
 import { AzureArchitectureModal, type ArchitectureSummary } from './components/AzureArchitectureModal'
@@ -34,6 +41,7 @@ import { exportAllAsJson, exportBrochureHtml, exportPlanMarkdown } from './lib/e
 import { buildPlanVersions } from './lib/plan-versions'
 import { classifyVideoWorkflowStatus, extractVideoStatusMessage, extractVideoUrl } from './lib/video-status'
 import { fetchArchitectureSummary, type ReviewCase } from './lib/workbench-client'
+import type { PendingHandoffDocument } from './lib/workbench-handoff'
 
 
 const AGENT_STEP_KEY: Record<string, string> = {
@@ -51,6 +59,67 @@ function extractPlanMarkdown(snapshot: { textContents: Array<{ agent?: string; c
   return snapshot.textContents.findLast(c => c.agent === 'plan-revision-agent' && c.content)?.content
     || snapshot.textContents.findLast(c => c.agent === 'marketing-plan-agent' && c.content)?.content
     || ''
+}
+
+// 審査案件タイトルの上限（backend の title max_length=120 に合わせる）
+const HANDOFF_TITLE_MAX_LENGTH = 120
+
+function normalizeHandoffTitle(raw: string | null | undefined, fallback: string): string {
+  const cleaned = (raw ?? '').replace(/[*_`]/g, '').replace(/\s+/g, ' ').trim()
+  return (cleaned || fallback).slice(0, HANDOFF_TITLE_MAX_LENGTH)
+}
+
+function extractMarkdownTitle(markdown: string): string | null {
+  return markdown.match(/^#\s+(.+?)\s*#*\s*$/m)?.[1] ?? null
+}
+
+const BROCHURE_BLOCK_SELECTOR = 'p, div, section, article, header, footer, main, aside, nav, address, li, dl, dt, dd, h1, h2, h3, h4, h5, h6, table, caption, ul, ol, blockquote, figure, figcaption, pre, details, summary'
+const BROCHURE_VISUAL_SELECTOR = 'img, svg, picture, canvas, video'
+
+function collapseInlineWhitespace(value: string | null | undefined): string {
+  return (value ?? '').replace(/\s+/g, ' ').trim()
+}
+
+/**
+ * ブローシャ HTML を審査用の読みやすいプレーンテキストへ変換する（DOMParser の文書は不活性でスクリプト・画像を実行/取得しない）。
+ * 表のセルは「 | 」、行とブロック要素は改行で区切り、`<td>1</td><td>20% OFF</td>` が「120% OFF」へ連結されないようにする。
+ */
+function brochureHtmlToHandoff(html: string): { title: string | null; text: string; hasVisualContent: boolean } {
+  const parsed = new DOMParser().parseFromString(html, 'text/html')
+  parsed.querySelectorAll('script, style, noscript, template').forEach((node) => node.remove())
+  const hasVisualContent = parsed.body.querySelector(BROCHURE_VISUAL_SELECTOR) !== null
+  // SVG は図形を捨て、<text> の文字だけを 1 行ずつ残す（キャッチコピーを SVG で描くブローシャ向け）
+  parsed.body.querySelectorAll('svg').forEach((svg) => {
+    const svgText = Array.from(svg.querySelectorAll('text'))
+      .map((node) => collapseInlineWhitespace(node.textContent))
+      .filter(Boolean)
+      .join('\n')
+    svg.replaceWith(svgText ? `\n${svgText}\n` : '')
+  })
+  const title = collapseInlineWhitespace(parsed.querySelector('h1')?.textContent) || parsed.title.trim() || null
+  parsed.body.querySelectorAll('br').forEach((node) => node.replaceWith('\n'))
+  // 画像のみのリスト項目・表セルに区切り記号（"-" や "|"）だけが残って空判定をすり抜けないよう、実テキストがある場合だけ装飾する
+  parsed.body.querySelectorAll('li').forEach((node) => {
+    if (collapseInlineWhitespace(node.textContent)) node.prepend('- ')
+  })
+  parsed.body.querySelectorAll(BROCHURE_BLOCK_SELECTOR).forEach((node) => node.append('\n'))
+  // 表は直前の文と連結しないよう改行で始め、入れ子の表は内側の行から確定させて外側のセルでは 1 セル 1 行に畳む
+  parsed.body.querySelectorAll('table').forEach((table) => table.prepend('\n'))
+  Array.from(parsed.body.querySelectorAll('tr')).reverse().forEach((row) => {
+    const cells = Array.from(row.children)
+      .filter((cell) => cell.localName === 'td' || cell.localName === 'th')
+      .map((cell) => collapseInlineWhitespace(cell.textContent))
+      .filter(Boolean)
+    row.replaceWith(cells.length > 0 ? `${cells.join(' | ')}\n` : '')
+  })
+  const lines = (parsed.body.textContent ?? '')
+    .split('\n')
+    .map((line) => line.replace(/[ \t\u00a0]+/g, ' ').trim())
+  const text = lines
+    .filter((line, index) => line !== '' || (index > 0 && lines[index - 1] !== ''))
+    .join('\n')
+    .trim()
+  return { title, text, hasVisualContent }
 }
 
 function App() {
@@ -86,16 +155,63 @@ function App() {
   )
   const [appMode, setAppMode] = useState<'pipeline' | 'workbench'>(() => {
     const searchParams = new URLSearchParams(window.location.search)
-    const modeParam = searchParams.get('mode')?.trim().toLowerCase()
-    if (searchParams.get('focus')?.trim() === '1' || modeParam === 'workbench' || searchParams.has('domain')) {
+    if (searchParams.get('focus')?.trim() === '1' || searchParams.has('domain')) {
       return 'workbench'
     }
-    return 'pipeline'
+    // 日常の主業務は審査。制作（旅行サンプル）は ?mode=pipeline を明示した場合だけ初期表示する
+    return searchParams.get('mode')?.trim().toLowerCase() === 'pipeline' ? 'pipeline' : 'workbench'
+  })
+  // 商談・管理モード: 業界切替・Pack Studio・PoC 評価・Azure 構成などの提案者向け導線。既定は日常業務向けの簡潔な UI
+  const [presenterMode, setPresenterMode] = useState(() => {
+    const searchParams = new URLSearchParams(window.location.search)
+    return searchParams.get('presenter')?.trim() === '1' || searchParams.get('demo')?.trim() === '1'
   })
   const [workbenchMounted, setWorkbenchMounted] = useState(() => appMode === 'workbench')
   const switchAppMode = (nextMode: 'pipeline' | 'workbench') => {
     if (nextMode === 'workbench') setWorkbenchMounted(true)
     setAppMode(nextMode)
+  }
+
+  // 制作パイプライン → 正式審査ワークベンチへの原稿引き渡し（id で再送・重複消費を防ぐ）
+  const handoffSeqRef = useRef(0)
+  const [handoffDocument, setHandoffDocument] = useState<PendingHandoffDocument | null>(null)
+  // ワークベンチが取り込み（審査）を終えるまでは次の引き渡しを受け付けない（制作画面へ戻っての二重送信を防ぐ）
+  const handoffPending = handoffDocument !== null
+  const handleSendToWorkbench = (title: string, documentText: string, sourceLabel: string) => {
+    if (handoffDocument !== null) return
+    handoffSeqRef.current += 1
+    setHandoffDocument({
+      id: handoffSeqRef.current,
+      title,
+      document: documentText,
+      domainId: 'travel',
+      sourceLabel,
+    })
+    switchAppMode('workbench')
+  }
+  const handleHandoffConsumed = useCallback((handoffId: number) => {
+    setHandoffDocument((prev) => (prev && prev.id === handoffId ? null : prev))
+  }, [])
+
+  // 表示設定（言語・テーマ）は常時並べず、ヘッダーの小さな開閉パネルにまとめる
+  const [displaySettingsOpen, setDisplaySettingsOpen] = useState(false)
+  const displaySettingsRef = useRef<HTMLDivElement | null>(null)
+  const displaySettingsButtonRef = useRef<HTMLButtonElement | null>(null)
+  useEffect(() => {
+    if (!displaySettingsOpen) return
+    const handlePointerDown = (event: Event) => {
+      if (event.target instanceof Node && displaySettingsRef.current?.contains(event.target)) return
+      setDisplaySettingsOpen(false)
+    }
+    document.addEventListener('pointerdown', handlePointerDown)
+    return () => document.removeEventListener('pointerdown', handlePointerDown)
+  }, [displaySettingsOpen])
+  const handleDisplaySettingsKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'Escape' || !displaySettingsOpen) return
+    // 完了後の Esc リセット（window リスナー）まで伝播させない
+    event.stopPropagation()
+    setDisplaySettingsOpen(false)
+    displaySettingsButtonRef.current?.focus()
   }
 
   // Azure 構成図モーダル: ?arch=open で初期表示（デモ・動画共有用）。構成サマリは初回表示時に 1 度だけ取得する
@@ -124,7 +240,7 @@ function App() {
       : appMode === 'workbench'
         ? t('mode.workbench')
         : t('mode.pipeline')
-    document.title = `${viewTitle} | Travel Marketing AI`
+    document.title = `${viewTitle} | ${t('app.unified_title')}`
   }, [appMode, locale, managerPortalRequest, t])
 
   // URL ハッシュ（承認ポータルの token を保持）を書き換えずにメイン領域へフォーカスを移す
@@ -145,15 +261,18 @@ function App() {
   } | null>(null)
   const [draftSourceConversationId, setDraftSourceConversationId] = useState<string | null>(null)
 
-  // Esc キーでリセット（モーダルを閉じる Esc では会話をリセットしない）
+  // Esc キーでリセット: 制作画面で完了済みの会話だけが対象。
+  // ワークベンチ表示中・他の要素が Esc を処理済み・表示設定やモーダルを開いている間は会話を消さない
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      if (appMode !== 'pipeline' || displaySettingsOpen) return
       if (document.querySelector('dialog[open]')) return
-      if (e.key === 'Escape' && state.status === 'completed') reset()
+      if (state.status === 'completed') reset()
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [state.status, reset])
+  }, [appMode, displaySettingsOpen, state.status, reset])
 
   useEffect(() => {
     let active = true
@@ -320,16 +439,34 @@ function App() {
   const voiceTalkToStartAvailable = isCapabilityAvailable(capabilities, 'voice_talk_to_start') ?? undefined
   const shouldPollConversationUpdates = Boolean(state.conversationId)
     && (state.managerApprovalPolling || state.backgroundUpdatesPending)
-  const workflowHeaderTags = [
-    t('panel.workflow.hint.progress'),
-    t('panel.workflow.hint.approval'),
-    t('panel.workflow.hint.rounds'),
-  ]
-  const previewHeaderTags = [
-    t('panel.preview.hint.version'),
-    t('panel.preview.hint.plan'),
-    t('panel.preview.hint.assets'),
-  ]
+  // 評価タブと JSON 一括出力は、商談・管理モードか評価記録が既にある場合だけ出す
+  const hasRecordedEvaluation = state.versions.some((version) => version.evaluations.length > 0)
+  const showEvaluationTools = presenterMode || hasRecordedEvaluation
+  const handleSendPlanToWorkbench = () => {
+    handleSendToWorkbench(
+      normalizeHandoffTitle(extractMarkdownTitle(displayedPlan), t('pipeline.handoff.default_plan_title')),
+      displayedPlan,
+      t('pipeline.handoff.source_plan'),
+    )
+  }
+  // 抽出に失敗したブローシャ HTML（同じ HTML を表示している間だけ警告を出す）
+  const [brochureExtractionFailedHtml, setBrochureExtractionFailedHtml] = useState<string | null>(null)
+  const brochureExtractionFailed = Boolean(previewHtml) && brochureExtractionFailedHtml === previewHtml
+  const handleSendBrochureToWorkbench = () => {
+    if (handoffPending) return
+    const { title, text, hasVisualContent } = brochureHtmlToHandoff(previewHtml)
+    if (!text) {
+      // 画像だけのブローシャを空の原稿として審査へ回さない
+      setBrochureExtractionFailedHtml(previewHtml)
+      return
+    }
+    setBrochureExtractionFailedHtml(null)
+    handleSendToWorkbench(
+      normalizeHandoffTitle(title, t('pipeline.handoff.default_brochure_title')),
+      text,
+      t(hasVisualContent ? 'pipeline.handoff.source_brochure_visual' : 'pipeline.handoff.source_brochure'),
+    )
+  }
   const hasActiveConversation = state.status !== 'idle'
     || Boolean(state.conversationId)
     || state.userMessages.length > 0
@@ -480,25 +617,13 @@ function App() {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-3">
             <h1 className="text-lg font-semibold tracking-tight">
-              {appMode === 'workbench' ? t('app.workbench_title') : t('app.title')}
+              {t('app.unified_title')}
             </h1>
             {!focusMode && (
               <nav
                 aria-label={t('mode.nav_label')}
                 className="inline-flex items-center rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] p-0.5 text-xs"
               >
-                <button
-                  type="button"
-                  onClick={() => switchAppMode('pipeline')}
-                  aria-current={appMode === 'pipeline' ? 'page' : undefined}
-                  className={`rounded-full px-3 py-1 font-semibold transition ${
-                    appMode === 'pipeline'
-                      ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  {t('mode.pipeline')}
-                </button>
                 <button
                   type="button"
                   onClick={() => switchAppMode('workbench')}
@@ -510,6 +635,18 @@ function App() {
                   }`}
                 >
                   {t('mode.workbench')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchAppMode('pipeline')}
+                  aria-current={appMode === 'pipeline' ? 'page' : undefined}
+                  className={`rounded-full px-3 py-1 font-semibold transition ${
+                    appMode === 'pipeline'
+                      ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {t('mode.pipeline')}
                 </button>
               </nav>
             )}
@@ -532,16 +669,66 @@ function App() {
             )}
             <button
               type="button"
-              aria-haspopup="dialog"
-              onClick={openArchitecture}
-              title={t('app.architecture.open_hint')}
-              className="inline-flex items-center gap-2 rounded-full border border-[var(--panel-border)] bg-[var(--panel-bg)] px-3 py-2 text-xs font-medium text-[var(--text-secondary)] transition hover:border-[var(--accent)]/40 hover:bg-[var(--panel-strong)] hover:text-[var(--text-primary)]"
+              aria-pressed={presenterMode}
+              onClick={() => setPresenterMode((prev) => !prev)}
+              title={t('app.presenter.toggle_hint')}
+              className={`inline-flex items-center gap-2 rounded-full border px-3 py-2 text-xs font-medium transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+                presenterMode
+                  ? 'border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent-strong)]'
+                  : 'border-[var(--panel-border)] bg-[var(--panel-bg)] text-[var(--text-secondary)] hover:border-[var(--accent)]/40 hover:bg-[var(--panel-strong)] hover:text-[var(--text-primary)]'
+              }`}
             >
-              <Network className="h-4 w-4" aria-hidden="true" />
-              <span>{t('app.architecture.open')}</span>
+              <Presentation className="h-4 w-4" aria-hidden="true" />
+              <span>{t('app.presenter.toggle')}</span>
             </button>
-            <LanguageSwitcher locale={locale} onChange={setLocale} t={t} />
-            <ThemeToggle theme={theme} onChange={setTheme} t={t} />
+            {presenterMode && (
+              <button
+                type="button"
+                aria-haspopup="dialog"
+                onClick={openArchitecture}
+                title={t('app.architecture.open_hint')}
+                className="inline-flex items-center gap-2 rounded-full border border-[var(--panel-border)] bg-[var(--panel-bg)] px-3 py-2 text-xs font-medium text-[var(--text-secondary)] transition hover:border-[var(--accent)]/40 hover:bg-[var(--panel-strong)] hover:text-[var(--text-primary)]"
+              >
+                <Network className="h-4 w-4" aria-hidden="true" />
+                <span>{t('app.architecture.open')}</span>
+              </button>
+            )}
+            <div
+              ref={displaySettingsRef}
+              className="relative"
+              onKeyDown={handleDisplaySettingsKeyDown}
+              onBlur={(e) => {
+                // Tab 等でフォーカスが表示設定の外へ出たらポップオーバーを閉じる
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDisplaySettingsOpen(false)
+              }}
+            >
+              <button
+                ref={displaySettingsButtonRef}
+                type="button"
+                aria-expanded={displaySettingsOpen}
+                aria-controls="display-settings-panel"
+                onClick={() => setDisplaySettingsOpen((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--panel-border)] bg-[var(--panel-bg)] px-3 py-2 text-xs font-medium text-[var(--text-secondary)] transition hover:border-[var(--accent)]/40 hover:bg-[var(--panel-strong)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+              >
+                <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
+                <span>{t('app.display_settings')}</span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${displaySettingsOpen ? 'rotate-180' : ''}`}
+                  aria-hidden="true"
+                />
+              </button>
+              {displaySettingsOpen && (
+                <div
+                  id="display-settings-panel"
+                  role="group"
+                  aria-label={t('app.display_settings')}
+                  className="absolute right-0 top-full z-30 mt-2 flex w-max flex-col items-stretch gap-2 rounded-[20px] border border-[var(--panel-border)] bg-[var(--panel-strong)] p-3 shadow-[0_18px_45px_rgba(15,23,42,0.16)] backdrop-blur"
+                >
+                  <LanguageSwitcher locale={locale} onChange={setLocale} t={t} />
+                  <ThemeToggle theme={theme} onChange={setTheme} t={t} />
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </header>
@@ -555,6 +742,9 @@ function App() {
             t={t}
             onActiveCaseChange={setActiveWorkbenchCase}
             onOpenArchitecture={openArchitecture}
+            presenterMode={presenterMode}
+            handoffDocument={handoffDocument}
+            onHandoffConsumed={handleHandoffConsumed}
           />
         </div>
       )}
@@ -562,17 +752,6 @@ function App() {
         <section className="flex min-h-[0] flex-col rounded-[28px] border border-[var(--panel-border)] bg-[var(--panel-bg)] shadow-[0_18px_55px_rgba(15,23,42,0.06)] backdrop-blur">
           <div className="border-b border-[var(--panel-border)] px-5 py-4">
             <h2 className="text-sm font-semibold uppercase tracking-[0.2em] text-[var(--text-muted)]">{t('panel.workflow')}</h2>
-            <p className="mt-2 text-sm text-[var(--text-secondary)]">{t('panel.workflow.subtitle')}</p>
-            <div className="mt-3 flex flex-wrap gap-2">
-              {workflowHeaderTags.map((tag) => (
-                <span
-                  key={tag}
-                  className="rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)]"
-                >
-                  {tag}
-                </span>
-              ))}
-            </div>
           </div>
 
           {/* 会話履歴（インラインパネル） */}
@@ -742,17 +921,6 @@ function App() {
         <section className="flex min-h-[0] flex-col rounded-[28px] border border-[var(--panel-border)] bg-[var(--panel-bg)] shadow-[0_18px_55px_rgba(15,23,42,0.06)] backdrop-blur">
           <div className="border-b border-[var(--panel-border)] px-5 py-4">
             <h2 className="text-sm font-semibold uppercase tracking-[0.2em] text-[var(--text-muted)]">{t('panel.preview')}</h2>
-            <p className="mt-2 text-sm text-[var(--text-secondary)]">{t('panel.preview.subtitle')}</p>
-            <div className="mt-3 flex flex-wrap gap-2">
-              {previewHeaderTags.map((tag) => (
-                <span
-                  key={tag}
-                  className="rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)]"
-                >
-                  {tag}
-                </span>
-              ))}
-            </div>
           </div>
 
           <div className="min-h-[0] flex-1 overflow-y-auto px-5 py-5">
@@ -807,12 +975,30 @@ function App() {
                     )}
                     <MarkdownView content={displayedPlan} />
                     {!state.pendingVersion && (
-                      <button
-                        onClick={() => exportPlanMarkdown(state.textContents)}
-                        className="mt-3 inline-flex items-center gap-1 rounded-full border border-[var(--panel-border)] px-4 py-2 text-sm text-[var(--text-secondary)] hover:bg-[var(--accent-soft)] transition-colors"
-                      >
-                        <Download className="h-3.5 w-3.5" /> {t('export.plan')}
-                      </button>
+                      <div className="mt-4 space-y-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleSendPlanToWorkbench}
+                            disabled={handoffPending}
+                            aria-describedby="pipeline-handoff-hint"
+                            className="inline-flex items-center gap-2 rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-[var(--accent-ink)] shadow-sm transition hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-60"
+                          >
+                            <SendHorizontal className="h-4 w-4" aria-hidden="true" />
+                            {handoffPending ? t('pipeline.handoff.pending') : t('pipeline.handoff.button')}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => exportPlanMarkdown(state.textContents)}
+                            className="inline-flex items-center gap-1 rounded-full border border-[var(--panel-border)] px-4 py-2 text-sm text-[var(--text-secondary)] hover:bg-[var(--accent-soft)] transition-colors"
+                          >
+                            <Download className="h-3.5 w-3.5" /> {t('export.plan')}
+                          </button>
+                        </div>
+                        <p id="pipeline-handoff-hint" className="text-xs leading-5 text-[var(--text-muted)]">
+                          {t('pipeline.handoff.hint')}
+                        </p>
+                      </div>
                     )}
                   </>
                 ) : (
@@ -837,7 +1023,7 @@ function App() {
               {
                 key: 'evaluation',
                 label: t('tab.evaluation'),
-                content: showEvaluationPanel ? (
+                content: !showEvaluationTools ? null : showEvaluationPanel ? (
                   <>
                     {pendingVersionNotice}
                     <EvaluationPanel
@@ -875,7 +1061,38 @@ function App() {
                   </div>
                 ),
               },
-              { key: 'brochure', label: t('tab.brochure'), content: <BrochurePreview contents={previewTextContents} t={t} /> },
+              { key: 'brochure', label: t('tab.brochure'), content: (
+                <>
+                  <BrochurePreview contents={previewTextContents} t={t} />
+                  {previewHtml && !state.pendingVersion && (
+                    <div className="mt-3 space-y-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleSendBrochureToWorkbench}
+                          disabled={handoffPending}
+                          aria-describedby="pipeline-brochure-handoff-hint"
+                          className="inline-flex items-center gap-2 rounded-full border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-4 py-2 text-sm font-semibold text-[var(--accent-strong)] transition hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          <SendHorizontal className="h-4 w-4" aria-hidden="true" />
+                          {handoffPending ? t('pipeline.handoff.pending') : t('pipeline.handoff.brochure_button')}
+                        </button>
+                        <p id="pipeline-brochure-handoff-hint" className="text-xs leading-5 text-[var(--text-muted)]">
+                          {t('pipeline.handoff.hint')}
+                        </p>
+                      </div>
+                      {brochureExtractionFailed && (
+                        <p
+                          role="alert"
+                          className="rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100"
+                        >
+                          {t('pipeline.handoff.brochure_empty')}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </>
+              ) },
               { key: 'images', label: t('tab.images'), content: <ImageGallery images={previewImages} t={t} /> },
               { key: 'video', label: t('tab.video') || '動画', content: (
                 <VideoPreview
@@ -903,12 +1120,14 @@ function App() {
                 >
                   {t('export.brochure')}
                 </button>
-                <button
-                  onClick={() => exportAllAsJson(state.textContents, state.images, state.conversationId)}
-                  className="rounded-full border border-[var(--panel-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-medium text-[var(--accent-strong)] transition-colors hover:opacity-90"
-                >
-                  {t('export.bundle')}
-                </button>
+                {showEvaluationTools && (
+                  <button
+                    onClick={() => exportAllAsJson(state.textContents, state.images, state.conversationId)}
+                    className="rounded-full border border-[var(--panel-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-medium text-[var(--accent-strong)] transition-colors hover:opacity-90"
+                  >
+                    {t('export.bundle')}
+                  </button>
+                )}
                 </div>
               </div>
               </>
