@@ -9,12 +9,12 @@
 ### 事前準備（5 分）
 - 顧客の公開パンフレット / 提案書サンプル（`.pptx` / `.docx` / `.xlsx` 等、原本書式維持を実演する場合は 1.2MB 以下が目安）や業界ガイドライン PDF があれば事前に取得。
 - ブラウザで対象業種の URL を開く（`&arch=open` を付けると Azure 構成モーダル直開きも可能）：
-  - 社内提案レビュー: `/?mode=workbench&domain=proposal_review`
-  - 小売・EC 審査: `/?mode=workbench&domain=retail_cpg`
-  - 製造業 B2B: `/?mode=workbench&domain=manufacturing`
-  - 旅行・観光: `/?mode=workbench&domain=travel`
-  - 保険・金融（募集文書）: `/?mode=workbench&domain=insurance_fin`
-  - 不動産（決定的計算チェック付き）: `/?mode=workbench&domain=real_estate`
+  - 営業提案・見積り: `/?domain=proposal_review`（商談ツール付きは `&presenter=1`）
+  - 小売・EC: `/?domain=retail_cpg`
+  - 製造業 B2B: `/?domain=manufacturing`
+  - 旅行・観光: `/?domain=travel`
+  - 保険・金融（募集文書）: `/?domain=insurance_fin`
+  - 不動産（決定的計算チェック付き）: `/?domain=real_estate`
 
 ### 実演タイムライン（実装と 100% 一致した実演順）
 

@@ -2,11 +2,14 @@ import {
   AlertTriangle,
   BadgeCheck,
   BarChart3,
+  Briefcase,
   Calculator,
   Check,
   CheckCheck,
   ChevronDown,
+  Clapperboard,
   Download,
+  Ellipsis,
   FileDiff,
   FilePlus2,
   FileSpreadsheet,
@@ -15,6 +18,9 @@ import {
   Globe,
   Info,
   ListChecks,
+  LogIn,
+  Network,
+  Pencil,
   Play,
   Presentation,
   RefreshCw,
@@ -29,7 +35,16 @@ import {
   Waypoints,
   X,
 } from 'lucide-react'
-import { useEffect, useId, useMemo, useRef, useState, type DragEvent as ReactDragEvent } from 'react'
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type DragEvent as ReactDragEvent,
+  type FocusEvent as ReactFocusEvent,
+} from 'react'
 import { useLiveAnnouncer } from '../hooks/useLiveAnnouncer'
 import { prefersReducedMotion, scrollElementIntoView } from '../lib/dom-motion'
 import {
@@ -61,7 +76,9 @@ import {
   WorkbenchApiError,
 } from '../lib/workbench-client'
 import { storedReplacement, submittedReplacement } from '../lib/workbench-decision'
+import type { PendingHandoffDocument } from '../lib/workbench-handoff'
 import { PackStudioModal } from './PackStudioModal'
+import { SalesDemoGuideModal } from './SalesDemoGuideModal'
 import { WorkbenchApprovalDialog, type OfficeExceptionGroups } from './WorkbenchApprovalDialog'
 import { WorkbenchBenchmarkPanel } from './WorkbenchBenchmarkPanel'
 import { WorkbenchDomainTabs } from './WorkbenchDomainTabs'
@@ -73,6 +90,12 @@ interface ReviewWorkbenchProps {
   initialDomainId?: string
   /** 画面に表示中か。非表示中 (パイプラインモード) は j/k ショートカットを無効化する */
   active?: boolean
+  /** 商談・管理者向けツール（業界切替タブ・Pack Studio・PoC 評価・ROI・AI 詳細設定・デモ台本・構成図）を表示するか */
+  presenterMode?: boolean
+  /** 制作パイプラインから「正式審査へ送る」で引き継がれた原稿 */
+  handoffDocument?: PendingHandoffDocument | null
+  /** 引き継ぎ消費完了時のコールバック */
+  onHandoffConsumed?: (handoffId: number) => void
   t: (key: string) => string
   /** 表示中の案件が変わるたびに通知する（構成図モーダルで今回の案件の実経路を示すため） */
   onActiveCaseChange?: (activeCase: ReviewCase | null) => void
@@ -160,10 +183,87 @@ const PILL_BASE =
 const PILL_IDLE =
   'border-[var(--panel-border)] bg-[var(--panel-strong)] text-[var(--text-secondary)] hover:border-[var(--accent)]/45 hover:text-[var(--text-primary)]'
 const PILL_ACTIVE = 'border-[var(--accent)]/55 bg-[var(--accent-soft)] text-[var(--accent-strong)]'
+const PILL_PRIMARY =
+  'inline-flex items-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-1.5 text-xs font-semibold text-[var(--accent-ink)] shadow-[0_8px_20px_rgba(14,116,144,0.22)] transition hover:opacity-95 disabled:opacity-45 disabled:shadow-none'
+const PILL_WARNING =
+  'inline-flex min-h-0 items-center gap-1 rounded-full border border-amber-500/45 bg-amber-500/10 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-amber-800 transition hover:bg-amber-500/20 dark:text-amber-300'
+const MENU_PANEL =
+  'absolute z-30 flex min-w-[220px] flex-col gap-0.5 rounded-2xl border border-[var(--panel-border)] bg-[var(--panel-bg)] p-1.5 shadow-[0_18px_44px_rgba(15,23,42,0.18)]'
+const MENU_ITEM =
+  'flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--panel-strong)] focus-visible:bg-[var(--panel-strong)] disabled:cursor-not-allowed disabled:opacity-50'
+
+const SEVERITY_LABEL: Record<SeverityLevel, { key: string; fallback: string }> = {
+  high: { key: 'workbench.severity.high', fallback: '重大' },
+  medium: { key: 'workbench.severity.medium', fallback: '注意' },
+  low: { key: 'workbench.severity.low', fallback: '参考' },
+}
+
+const HEX_COLOR = /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i
+const PRESENTER_ONLY_DRAWERS: ReadonlySet<DrawerKey> = new Set<DrawerKey>(['foundry', 'benchmark', 'roi'])
+const DEFAULT_HANDOFF_DOMAIN_ID = 'travel'
+
+type HandoffStatus = 'running' | 'done' | 'error'
+
+/** 保存済みの置換案・コメントが既定（修正案そのまま）から変わっているか */
+function hasSavedCustomization(finding: ReviewFinding): boolean {
+  if ((finding.reviewer_comment ?? '').trim()) return true
+  if (finding.delete_match || finding.custom_replacement == null) return false
+  return finding.custom_replacement !== (finding.suggested_replacement ?? '')
+}
+
+/**
+ * 「⋯」「その他の形式」などの小さなポップアップ（disclosure パターン）。
+ * 外側の押下・Esc・フォーカス離脱で閉じる。開閉状態は scopeKey（案件 ID）にひも付け、案件を切り替えたら持ち越さない。
+ */
+function useDisclosureMenu(scopeKey: string | null) {
+  const [openKey, setOpenKey] = useState<string | null>(null)
+  const open = scopeKey !== null && openKey === scopeKey
+  const containerRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const handlePointerDown = (event: PointerEvent) => {
+      const container = containerRef.current
+      if (container && event.target instanceof Node && !container.contains(event.target)) setOpenKey(null)
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      event.preventDefault()
+      setOpenKey(null)
+      triggerRef.current?.focus()
+    }
+    document.addEventListener('pointerdown', handlePointerDown)
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown)
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [open])
+
+  const toggle = () => setOpenKey((current) => (scopeKey !== null && current !== scopeKey ? scopeKey : null))
+
+  const close = (restoreFocus = false) => {
+    setOpenKey(null)
+    if (restoreFocus) triggerRef.current?.focus()
+  }
+
+  // Tab でメニュー外へ移動したら閉じる。Safari はボタンのクリックでフォーカスしない（relatedTarget=null）ため、その場合は押下判定に任せる
+  const handleBlur = (event: ReactFocusEvent<HTMLDivElement>) => {
+    const next = event.relatedTarget
+    if (!(next instanceof Node) || event.currentTarget.contains(next)) return
+    setOpenKey(null)
+  }
+
+  return { open, toggle, close, containerRef, triggerRef, handleBlur }
+}
 
 export function ReviewWorkbench({
   initialDomainId,
   active = true,
+  presenterMode = false,
+  handoffDocument = null,
+  onHandoffConsumed,
   t,
   onActiveCaseChange,
   onOpenArchitecture,
@@ -207,6 +307,35 @@ export function ReviewWorkbench({
   const [coverageExpandedCaseId, setCoverageExpandedCaseId] = useState<string | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [authRequired, setAuthRequired] = useState(false)
+  // 401 (要サインイン) で失敗した操作のエラーメッセージ。この表示中だけインラインのサインイン導線を出す
+  const [authFailureMessage, setAuthFailureMessage] = useState<string | null>(null)
+  const [presenterToolsOpen, setPresenterToolsOpen] = useState(true)
+  const [demoGuideOpen, setDemoGuideOpen] = useState(false)
+  const [editorOpenIds, setEditorOpenIds] = useState<Record<string, boolean>>({})
+  const [statusDetailsCaseId, setStatusDetailsCaseId] = useState<string | null>(null)
+  const [handoffBanner, setHandoffBanner] = useState<
+    { id: number; label: string; status: HandoffStatus; caseId: string | null } | null
+  >(null)
+  // 引き継ぎ審査の API 呼び出し中。入力欄・Pack 切替・デモ開始・審査操作をロックし、結果の確定前に原稿を書き換えさせない
+  const [handoffBusy, setHandoffBusy] = useState(false)
+  // 削除の受領など、晴眼の利用者にも見せる完了のお知らせ（スクリーンリーダー向けの announce と併用する）
+  const [infoBanner, setInfoBanner] = useState<string | null>(null)
+  // 商談モードを抜けたら、商談・管理者向けのドロワーとモーダルを閉じ、AI 詳細設定も既定 (OFF) に戻す（描画中に前回値と比べて同期する）
+  const [prevPresenterMode, setPrevPresenterMode] = useState(presenterMode)
+  if (prevPresenterMode !== presenterMode) {
+    setPrevPresenterMode(presenterMode)
+    if (!presenterMode) {
+      if (PRESENTER_ONLY_DRAWERS.has(activeDrawer)) setActiveDrawer('none')
+      setPackStudioOpen(false)
+      setDemoGuideOpen(false)
+      setEnableLlmReview(false)
+      setEnableWebIq(false)
+    }
+  }
+  // 日常ビューでは AI 文脈補助・Web IQ を送らない（商談モードの設定が持ち越された場合の二重ガード）
+  const llmReviewRequested = presenterMode && enableLlmReview
+  const webIqRequested = presenterMode && enableWebIq
+  const requestedReviewModel = llmReviewRequested ? selectedReviewModel || undefined : undefined
   const [selectedFindingId, setSelectedFindingId] = useState<string | null>(null)
   const [isDragOver, setIsDragOver] = useState(false)
   const [scrollRequest, setScrollRequest] = useState<
@@ -238,10 +367,27 @@ export function ReviewWorkbench({
   tRef.current = t
   const onActiveCaseChangeRef = useRef(onActiveCaseChange)
   onActiveCaseChangeRef.current = onActiveCaseChange
+  const onHandoffConsumedRef = useRef(onHandoffConsumed)
+  onHandoffConsumedRef.current = onHandoffConsumed
+  // 同じ引き継ぎ ID は 1 回だけ審査する（再描画・StrictMode の再実行・同一 ID の再送で二重作成しない）
+  const lastConsumedHandoffIdRef = useRef<number | null>(null)
+  // 引き継ぎ審査の多重実行を同期的に防ぐロック（state の反映を待たずに判定する）
+  const handoffInFlightRef = useRef(false)
+  const handoffRunnerRef = useRef<(handoff: PendingHandoffDocument) => Promise<void>>(async () => undefined)
+  const demoGuideButtonRef = useRef<HTMLButtonElement>(null)
+  const demoGuideWasOpenRef = useRef(false)
+  const focusRunReviewAfterDemoRef = useRef(false)
+  const runReviewButtonRef = useRef<HTMLButtonElement>(null)
   const keyNavRef = useRef<(direction: 1 | -1) => boolean>(() => false)
 
   const uid = useId()
   const tabIdFor = (domainId: string) => `${uid}-tab-${domainId}`
+  const workbenchPanelId = `${uid}-panel`
+  const presenterToolsId = `${uid}-presenter-tools`
+  const packSelectId = `${uid}-pack`
+  const caseMenuId = `${uid}-case-menu`
+  const exportMenuId = `${uid}-export-menu`
+  const statusDetailsId = `${uid}-status-details`
   const recentSelectId = `${uid}-recent`
   const customRegId = `${uid}-custom-reg`
   const regFileId = `${uid}-reg-file`
@@ -254,6 +400,7 @@ export function ReviewWorkbench({
   const binaryNoteId = `${uid}-binary-note`
   const coverageDetailId = `${uid}-coverage-detail`
   const manualChecklistTitleId = `${uid}-manual-checklist`
+  const approvalReminderId = `${uid}-approval-reminder`
 
   // i18n.ts に未登録の言語では日本語の既定文言で表示する
   const tx = (key: string, fallback: string): string => {
@@ -277,13 +424,19 @@ export function ReviewWorkbench({
     setRechecking(false)
     setDeleting(false)
     setExportingFormat(null)
+    // 実行中・失敗した引き継ぎ審査の案内と完了のお知らせは、次の操作を始めた時点で役目を終える
+    setHandoffBanner((banner) => (banner && banner.status !== 'done' ? null : banner))
+    setInfoBanner(null)
   }
 
   const handleApiError = (err: unknown, fallbackKey: string) => {
-    if (err instanceof WorkbenchApiError && err.requiresSignIn) {
+    const message = err instanceof Error ? err.message : tRef.current(fallbackKey)
+    const needsSignIn = err instanceof WorkbenchApiError && err.requiresSignIn
+    if (needsSignIn) {
       setAuthRequired(true)
     }
-    setErrorMessage(err instanceof Error ? err.message : tRef.current(fallbackKey))
+    setAuthFailureMessage(needsSignIn ? message : null)
+    setErrorMessage(message)
   }
 
   const refreshRecentCases = () => {
@@ -304,7 +457,10 @@ export function ReviewWorkbench({
     try {
       const ok = await signInForWorkbench()
       // 案件一覧とカスタム Pack の再取得は authRequired の変化を監視する effect が行う
-      if (ok) setAuthRequired(false)
+      if (ok) {
+        setAuthRequired(false)
+        setAuthFailureMessage(null)
+      }
     } catch (err: unknown) {
       handleApiError(err, 'workbench.error.load_domains')
     }
@@ -364,6 +520,28 @@ export function ReviewWorkbench({
     packStudioButtonRef.current?.focus()
   }, [packStudioOpen])
 
+  // デモ台本も閉じるとアンマウントするため、起動ボタン（「今すぐ開始」後は「審査を実行」）へフォーカスを戻す
+  useEffect(() => {
+    if (demoGuideOpen) {
+      demoGuideWasOpenRef.current = true
+      return
+    }
+    if (!demoGuideWasOpenRef.current) return
+    demoGuideWasOpenRef.current = false
+    const focusRun = focusRunReviewAfterDemoRef.current
+    focusRunReviewAfterDemoRef.current = false
+    const target = focusRun && runReviewButtonRef.current ? runReviewButtonRef.current : demoGuideButtonRef.current
+    target?.focus()
+  }, [demoGuideOpen])
+
+  // 制作パイプラインからの引き継ぎは ID ごとに 1 回だけ自動審査する。実行中に届いた次の引き継ぎは完了後に処理する
+  useEffect(() => {
+    if (!handoffDocument || handoffBusy || handoffInFlightRef.current) return
+    if (lastConsumedHandoffIdRef.current === handoffDocument.id) return
+    lastConsumedHandoffIdRef.current = handoffDocument.id
+    void handoffRunnerRef.current(handoffDocument)
+  }, [handoffDocument, handoffBusy])
+
   // 表示中の案件が参照する Pack が一覧に無い（削除済みカスタム Pack 等）場合は、別の Pack を代わりに表示しない
   const activeCasePackMissing = Boolean(
     activeCase && domains.length > 0 && !domains.some((d) => d.id === activeCase.domain_id),
@@ -419,6 +597,7 @@ export function ReviewWorkbench({
     }
     setDraftReplacements(nextRep)
     setDraftComments(nextCom)
+    setEditorOpenIds({})
   }
 
   const toggleDrawer = (key: Exclude<DrawerKey, 'none'>) => {
@@ -440,19 +619,19 @@ export function ReviewWorkbench({
   }
 
   const handleSelectDomain = (domainId: string) => {
+    if (handoffInFlightRef.current) return
     userNavigatedRef.current += 1
     selectDomain(domainId)
   }
 
-  const handleLoadSample = () => {
-    if (!selectedPack) return
+  const loadSampleFromPack = (pack: DomainPackSummary) => {
     cancelPendingOperations()
-    setTitle(selectedPack.sample_title)
-    setDocumentText(selectedPack.sample_document)
-    setCustomRegulations(selectedPack.sample_custom_regulation)
+    setTitle(pack.sample_title)
+    setDocumentText(pack.sample_document)
+    setCustomRegulations(pack.sample_custom_regulation)
     setRegulationFile(null)
     if (regFileInputRef.current) regFileInputRef.current.value = ''
-    if (selectedPack.sample_custom_regulation) {
+    if (pack.sample_custom_regulation) {
       setActiveDrawer('custom_reg')
     }
     setActiveCase(null)
@@ -461,6 +640,23 @@ export function ReviewWorkbench({
     setFindingFilter('all')
     resetApprovalDraft()
     setErrorMessage(null)
+  }
+
+  const handleLoadSample = () => {
+    if (selectedPack && !handoffInFlightRef.current) loadSampleFromPack(selectedPack)
+  }
+
+  // 3 分デモ台本の「今すぐ開始」: 業種の Pack を選び、サンプル原稿を読み込んで「審査を実行」の 1 クリック手前まで進める
+  const handleStartDemo = (domainId: string) => {
+    const pack = domains.find((d) => d.id === domainId)
+    // Pack の読込前・未公開や引き継ぎ審査の実行中は、デモを始めないままモーダルを閉じない
+    if (!pack || handoffInFlightRef.current) return
+    userNavigatedRef.current += 1
+    selectDomain(domainId)
+    loadSampleFromPack(pack)
+    focusRunReviewAfterDemoRef.current = true
+    announce(`「${pack.short_name}」のデモ原稿を読み込みました。「${t('workbench.action.run_review')}」で審査を開始できます。`, 300)
+    setDemoGuideOpen(false)
   }
 
   const commitLoadedCase = (nextCase: ReviewCase) => {
@@ -475,6 +671,7 @@ export function ReviewWorkbench({
   }
 
   const handleRunReview = async () => {
+    if (handoffInFlightRef.current) return
     if (!documentText.trim()) {
       setErrorMessage(t('workbench.error.empty_document'))
       return
@@ -486,7 +683,6 @@ export function ReviewWorkbench({
     try {
       const regFile = regulationFile
       const caseTitle = title.trim() || selectedPack?.sample_title || 'Review Case'
-      const reviewModel = enableLlmReview ? selectedReviewModel || undefined : undefined
       const created = regFile
         ? await uploadWorkbenchCase({
             domain_id: selectedDomainId,
@@ -494,9 +690,9 @@ export function ReviewWorkbench({
             custom_regulations: customRegulations,
             file: new File([documentText], 'draft.md', { type: 'text/markdown' }),
             regulationFile: regFile,
-            enable_llm_review: enableLlmReview,
-            enable_web_iq: enableWebIq,
-            review_model: reviewModel,
+            enable_llm_review: llmReviewRequested,
+            enable_web_iq: webIqRequested,
+            review_model: requestedReviewModel,
           })
         : await createWorkbenchCase({
             domain_id: selectedDomainId,
@@ -504,9 +700,9 @@ export function ReviewWorkbench({
             document: documentText,
             custom_regulations: customRegulations,
             auto_review: true,
-            enable_llm_review: enableLlmReview,
-            enable_web_iq: enableWebIq,
-            review_model: reviewModel,
+            enable_llm_review: llmReviewRequested,
+            enable_web_iq: webIqRequested,
+            review_model: requestedReviewModel,
           })
       if (gen !== requestGenRef.current) return
       setCustomRegulations(created.custom_regulations)
@@ -525,9 +721,85 @@ export function ReviewWorkbench({
     }
   }
 
+  // 制作パイプラインからの引き継ぎ: 新規案件として即時に正式審査する。
+  // 審査 API が成功するまでは入力中の原稿・独自規程・添付・表示中の案件に一切触れず、失敗時はそのまま残す
+  const runHandoffReview = async (handoff: PendingHandoffDocument) => {
+    const domainId = handoff.domainId || DEFAULT_HANDOFF_DOMAIN_ID
+    const caseTitle = handoff.title.trim() || 'Review Case'
+    const label = handoff.sourceLabel?.trim() || tx('workbench.handoff.source_default', '企画書制作テンプレートより引き継ぎ')
+    const hasActiveCaseUnsavedEdits = Boolean(
+      activeCase &&
+        (activeCase.findings.some((f) => isFindingDraftDirty(f)) ||
+          customRegulations !== (activeCase.custom_regulations ?? '') ||
+          regulationFile !== null),
+    )
+    const hasUnsavedDraft =
+      (!activeCase && (documentText.trim().length > 0 || customRegulations.trim().length > 0 || regulationFile !== null)) ||
+      hasActiveCaseUnsavedEdits
+    if (
+      hasUnsavedDraft &&
+      !window.confirm(
+        tx(
+          'workbench.handoff.confirm_replace',
+          '未保存の編集・入力内容があります。制作画面からの引き継ぎ原稿で新しい審査案件を作成しますか？',
+        ),
+      )
+    ) {
+      setInfoBanner(
+        `${label} — ${tx('workbench.handoff.declined', '引き継ぎを取りやめました。入力中の原稿はそのまま残っています。')}`,
+      )
+      onHandoffConsumedRef.current?.(handoff.id)
+      return
+    }
+    cancelPendingOperations()
+    const gen = requestGenRef.current
+    handoffInFlightRef.current = true
+    setHandoffBusy(true)
+    setPackStudioOpen(false)
+    setDemoGuideOpen(false)
+    setErrorMessage(null)
+    setHandoffBanner({ id: handoff.id, label, status: 'running', caseId: null })
+    try {
+      const created = await createWorkbenchCase({
+        domain_id: domainId,
+        title: caseTitle,
+        document: handoff.document,
+        // 直前の案件の独自規程や添付を引き継ぎ原稿の審査へ混ぜない
+        custom_regulations: '',
+        auto_review: true,
+        enable_llm_review: llmReviewRequested,
+        enable_web_iq: webIqRequested,
+        review_model: requestedReviewModel,
+      })
+      if (gen !== requestGenRef.current) return
+      userNavigatedRef.current += 1
+      setSelectedDomainId(domainId)
+      setTitle(created.title || caseTitle)
+      setDocumentText(created.original_document || handoff.document)
+      setCustomRegulations(created.custom_regulations ?? '')
+      setRegulationFile(null)
+      if (regFileInputRef.current) regFileInputRef.current.value = ''
+      setActiveDrawer((current) => (current === 'custom_reg' ? 'none' : current))
+      commitLoadedCase(created)
+      // 赤入れをすぐ見せるため、引き継ぎ審査の直後はビジュアル赤入れを開く
+      setDocTab('visual')
+      setHandoffBanner({ id: handoff.id, label, status: 'done', caseId: created.case_id })
+      announce(t('workbench.announce.review_complete').replace('{n}', String(created.findings.length)))
+    } catch (err: unknown) {
+      if (gen !== requestGenRef.current) return
+      handleApiError(err, 'workbench.error.review_failed')
+      setHandoffBanner({ id: handoff.id, label, status: 'error', caseId: null })
+    } finally {
+      handoffInFlightRef.current = false
+      setHandoffBusy(false)
+      onHandoffConsumedRef.current?.(handoff.id)
+    }
+  }
+  handoffRunnerRef.current = runHandoffReview
+
   // B4: 既存案件は同じ case_id のまま再審査し、取込済み Office 原本 (書式維持出力の元データ) を失わない
   const handleReRunReview = async () => {
-    if (!activeCase || loading || mutating || applying || approving) return
+    if (!activeCase || loading || mutating || applying || approving || handoffInFlightRef.current) return
     const targetCaseId = activeCase.case_id
     const expectedRevision = activeCase.revision
     cancelPendingOperations()
@@ -537,9 +809,9 @@ export function ReviewWorkbench({
     try {
       const updated = await reRunWorkbenchReview(targetCaseId, {
         expected_revision: expectedRevision,
-        enable_llm_review: enableLlmReview,
-        enable_web_iq: enableWebIq,
-        review_model: enableLlmReview ? selectedReviewModel || undefined : undefined,
+        enable_llm_review: llmReviewRequested,
+        enable_web_iq: webIqRequested,
+        review_model: requestedReviewModel,
       })
       if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
       commitLoadedCase(updated)
@@ -604,7 +876,10 @@ export function ReviewWorkbench({
       // 削除済み案件の原稿・独自規程を画面に残さない
       handleNewCase()
       const message = t('workbench.announce.case_deleted').replace('{title}', targetTitle)
-      announce(result.binary_deleted ? `${message} ${t('workbench.announce.case_deleted_binary')}` : message)
+      const receipt = result.binary_deleted ? `${message} ${t('workbench.announce.case_deleted_binary')}` : message
+      announce(receipt)
+      // 読み上げだけでなく、画面上にも削除の受領を残す（閉じるまで表示）
+      setInfoBanner(receipt)
     } catch (err: unknown) {
       if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
       handleApiError(err, 'workbench.error.delete_failed')
@@ -614,7 +889,7 @@ export function ReviewWorkbench({
   }
 
   const handleFileUpload = async (file: File | undefined) => {
-    if (!file) return
+    if (!file || handoffInFlightRef.current) return
     cancelPendingOperations()
     const gen = requestGenRef.current
     setLoading(true)
@@ -627,9 +902,9 @@ export function ReviewWorkbench({
         custom_regulations: customRegulations,
         file,
         regulationFile: regFile,
-        enable_llm_review: enableLlmReview,
-        enable_web_iq: enableWebIq,
-        review_model: enableLlmReview ? selectedReviewModel || undefined : undefined,
+        enable_llm_review: llmReviewRequested,
+        enable_web_iq: webIqRequested,
+        review_model: requestedReviewModel,
       })
       if (gen !== requestGenRef.current) return
       setTitle(created.title)
@@ -651,7 +926,7 @@ export function ReviewWorkbench({
   }
 
   const handleResumeCase = async (caseId: string) => {
-    if (!caseId) return
+    if (!caseId || handoffInFlightRef.current) return
     userNavigatedRef.current += 1
     cancelPendingOperations()
     const gen = requestGenRef.current
@@ -672,6 +947,7 @@ export function ReviewWorkbench({
       setSelectedFindingId(null)
       setExportSummary(null)
       setDocTab(loaded.last_diff ? 'diff' : 'original')
+      setActiveDrawer((current) => (current === 'custom_reg' ? 'none' : current))
       setAuthRequired(getLastWorkbenchAuthNeedsSignIn())
     } catch (err: unknown) {
       if (gen !== requestGenRef.current) return
@@ -804,6 +1080,7 @@ export function ReviewWorkbench({
       setActiveCase((prev) => (!prev || prev.case_id !== targetCaseId || updated.revision >= prev.revision ? updated : prev))
       setExportSummary(null)
       setDocTab('diff')
+      setActiveDrawer((current) => (current === 'custom_reg' ? 'none' : current))
       refreshRecentCases()
       announce(
         t('workbench.announce.applied').replace('{changed}', String(updated.apply_audit?.changed_lines ?? 0)),
@@ -915,6 +1192,7 @@ export function ReviewWorkbench({
 
   // 原稿を再編集（取込済みテキストは保持したまま案件を閉じる）
   const handleResetCase = () => {
+    if (handoffInFlightRef.current) return
     cancelPendingOperations()
     setActiveCase(null)
     setSelectedFindingId(null)
@@ -926,6 +1204,7 @@ export function ReviewWorkbench({
 
   // 新規案件（原稿・タイトル・独自規程・添付規程ファイルもすべてクリア）
   const handleNewCase = () => {
+    if (handoffInFlightRef.current) return
     handleResetCase()
     setTitle('')
     setDocumentText('')
@@ -1026,6 +1305,7 @@ export function ReviewWorkbench({
       applyDomainPacks(res)
       const has = (domainId: string | null) => Boolean(domainId) && res.domains.some((d) => d.id === domainId)
       const currentId = selectedDomainIdRef.current
+      if (handoffInFlightRef.current) return
       if (selectId && has(selectId) && userNavigatedRef.current === navBefore) {
         selectDomain(selectId)
       } else if (!has(currentId) && activeCaseDomainIdRef.current !== currentId) {
@@ -1114,7 +1394,7 @@ export function ReviewWorkbench({
     return () => document.removeEventListener('keydown', onKeyDown)
   }, [active])
 
-  const canDropFile = !activeCase && !loading
+  const canDropFile = !activeCase && !loading && !handoffBusy
 
   const handleDragEnter = (event: ReactDragEvent<HTMLElement>) => {
     if (!canDropFile || !dragHasFiles(event)) return
@@ -1150,8 +1430,10 @@ export function ReviewWorkbench({
     void handleFileUpload(file)
   }
 
-  const busy = loading || mutating || applying || approving || rechecking || deleting
+  const busy = loading || mutating || applying || approving || rechecking || deleting || handoffBusy
   const exportDisabled = exportingFormat !== null || busy
+  const caseMenu = useDisclosureMenu(activeCase?.case_id ?? null)
+  const exportMenu = useDisclosureMenu(activeCase?.case_id ?? null)
   const canRecheckRevised = Boolean(
     activeCase && (activeCase.apply_audit || activeCase.status === 'applied' || activeCase.status === 'approved'),
   )
@@ -1164,7 +1446,7 @@ export function ReviewWorkbench({
   const coverageUnitKey = coverage ? COVERAGE_UNIT_KEY[coverage.source_format] : undefined
   const coverageUnit = coverageUnitKey ? t(coverageUnitKey) : (coverage?.unit_label ?? '')
   const coverageHasDetails = Boolean(
-    coverage && (coverage.exclusions.length > 0 || coverage.preserved_original_reason || manualCustomRules.length > 0),
+    (coverage && (coverage.exclusions.length > 0 || coverage.preserved_original_reason)) || manualCustomRules.length > 0,
   )
   const coverageExpanded = coverageHasDetails && coverageExpandedCaseId === activeCase?.case_id
   const canExportOriginal = Boolean(activeCase?.has_preserved_source_binary && activeCase.source_binary_ext)
@@ -1217,11 +1499,81 @@ export function ReviewWorkbench({
 
   const exportButtonClass =
     'inline-flex items-center gap-1 rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--accent)]/50 disabled:cursor-not-allowed disabled:opacity-50'
+  const primaryExportButtonClass =
+    'inline-flex items-center gap-1 rounded-full border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-2.5 py-1.5 text-xs font-semibold text-[var(--accent-strong)] transition hover:border-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50'
+
+  const severityLabel = (severity: SeverityLevel): string =>
+    tx(SEVERITY_LABEL[severity].key, SEVERITY_LABEL[severity].fallback)
+  const isEditorOpen = (finding: ReviewFinding): boolean =>
+    editorOpenIds[finding.finding_id] ?? hasSavedCustomization(finding)
+  const toggleEditor = (finding: ReviewFinding) =>
+    setEditorOpenIds((prev) => ({
+      ...prev,
+      [finding.finding_id]: !(prev[finding.finding_id] ?? hasSavedCustomization(finding)),
+    }))
+
+  const packAccent = selectedPack && HEX_COLOR.test(selectedPack.accent_color) ? selectedPack.accent_color : 'var(--accent)'
+  const presenterTabsVisible = presenterMode && presenterToolsOpen
+  const tabPanelActive = presenterTabsVisible && Boolean(selectedPack)
+  const authPromptVisible = Boolean(authRequired && errorMessage && errorMessage === authFailureMessage)
+  const showSignInPill = authRequired && !authPromptVisible
+  const moreActionsLabel = tx('workbench.action.more_actions', 'その他の操作')
+  // 完了の案内はその案件の表示中だけ出す。実行中・失敗の案内は表示中の案件に関係なく必ず見せる
+  const handoffBannerVisible = Boolean(
+    handoffBanner &&
+      (handoffBanner.status !== 'done' ||
+        (handoffBanner.caseId !== null && handoffBanner.caseId === activeCase?.case_id)),
+  )
+  const handoffStatusText =
+    handoffBanner?.status === 'done'
+      ? tx('workbench.handoff.done', '正式審査を完了しました')
+      : handoffBanner?.status === 'error'
+        ? tx('workbench.handoff.error', '正式審査を開始できませんでした。入力中の原稿と表示中の案件はそのまま残っています。')
+        : tx('workbench.handoff.running', '正式審査を実行中…')
+
+  const statusDetailsAvailable = Boolean(activeCase?.apply_audit || latestValidApproval)
+  const statusDetailsExpanded = statusDetailsAvailable && statusDetailsCaseId === activeCase?.case_id
+  const showStatusStrip = Boolean(
+    activeCase &&
+      (activeCase.apply_audit ||
+        revisedRecheck ||
+        activeCase.approval_chain_valid === false ||
+        latestValidApproval ||
+        hasInvalidatedApproval ||
+        coverage ||
+        manualCustomRules.length > 0),
+  )
+  const toggleCoverageDetails = () => setCoverageExpandedCaseId(coverageExpanded ? null : (activeCase?.case_id ?? null))
+  const imageOnlyLabel = coverage
+    ? t('workbench.coverage.image_only')
+        .replace('{n}', String(coverage.empty_or_image_only_units))
+        .replace('{unit}', coverageUnit)
+    : ''
+
+  const runExportFromMenu = (format: ExportFormat) => {
+    exportMenu.close(true)
+    void handleExport(format)
+  }
+
+  const customRegButton = (
+    <button
+      type="button"
+      aria-expanded={activeDrawer === 'custom_reg'}
+      onClick={() => toggleDrawer('custom_reg')}
+      className={`${PILL_BASE} ${activeDrawer === 'custom_reg' ? PILL_ACTIVE : PILL_IDLE}`}
+    >
+      <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+      <span>{t('workbench.action.custom_reg')}</span>
+      {(customRegulations.trim() || regulationFile) && (
+        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
+      )}
+    </button>
+  )
 
   return (
     <div className="wb-root flex min-w-0 flex-1 flex-col gap-4">
       {/* 閉じている間はマウントしない（未使用時の保存済み Pack 取得や隠れた <dialog> / file input を残さない） */}
-      {packStudioOpen && (
+      {presenterMode && packStudioOpen && (
         <PackStudioModal
           open={packStudioOpen}
           onClose={() => setPackStudioOpen(false)}
@@ -1234,6 +1586,16 @@ export function ReviewWorkbench({
             void reloadDomains()
             announce('カスタムルールパックを削除しました。')
           }}
+        />
+      )}
+      {presenterMode && demoGuideOpen && (
+        <SalesDemoGuideModal
+          open={demoGuideOpen}
+          onClose={() => setDemoGuideOpen(false)}
+          onStartDemo={handleStartDemo}
+          domains={domains}
+          initialDomainId={selectedPack?.id}
+          startBlocked={handoffBusy}
         />
       )}
       {activeCase && (
@@ -1268,17 +1630,21 @@ export function ReviewWorkbench({
         {announcement}
       </div>
 
-      {/* 2 段コマンドバー: 1 段目 = Domain Pack タブ + 案件切替 / 2 段目 = 進捗レール + 操作 */}
-      <section className="min-w-0 rounded-[24px] border border-[var(--panel-border)] bg-[var(--panel-bg)] px-3 pb-3 pt-1.5 shadow-[0_12px_36px_rgba(15,23,42,0.05)] sm:px-4">
-        <div className="flex min-w-0 items-end gap-3 border-b border-[var(--panel-border)]">
-          <WorkbenchDomainTabs
-            domains={domains}
-            selectedDomainId={selectedPack?.id ?? selectedDomainId}
-            onSelect={handleSelectDomain}
-            ariaLabel={t('workbench.domains.label')}
-            tabId={tabIdFor}
-          />
-          <div className="flex shrink-0 items-center gap-2 pb-2">
+      {/* 日常ヘッダー 1 行: 左 = Pack・案件 / 中央 = 4 段階レール / 右 = 案件の状態に応じた主操作 */}
+      <section
+        aria-label={tx('workbench.toolbar.label', '審査ワークベンチの操作')}
+        className="min-w-0 rounded-[24px] border border-[var(--panel-border)] bg-[var(--panel-bg)] px-3 py-2.5 shadow-[0_12px_36px_rgba(15,23,42,0.05)] sm:px-4"
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          tabIndex={-1}
+          accept={INTAKE_EXTENSIONS.join(',')}
+          className="hidden"
+          onChange={(e) => void handleFileUpload(e.target.files?.[0])}
+        />
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             {activeCasePackMissing && activeCase ? (
               <span
                 title={activeCase.domain_id}
@@ -1291,11 +1657,33 @@ export function ReviewWorkbench({
                 <span className="min-w-0 truncate font-mono font-normal">{activeCase.domain_id}</span>
               </span>
             ) : (
-              selectedPack && (
-                <span className="hidden max-w-[220px] truncate text-[11px] text-[var(--text-muted)] 2xl:inline">
-                  {selectedPack.audience} · v{selectedPack.version}
-                </span>
-              )
+              <div
+                style={{ '--pack-accent': packAccent } as CSSProperties}
+                className="relative inline-flex min-w-0 items-center"
+              >
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute left-3 h-2 w-2 rounded-full bg-[var(--pack-accent)]"
+                />
+                <label htmlFor={packSelectId} className="visually-hidden">
+                  {t('workbench.domains.label')}
+                </label>
+                <select
+                  id={packSelectId}
+                  value={selectedPack?.id ?? ''}
+                  onChange={(e) => handleSelectDomain(e.target.value)}
+                  disabled={domains.length === 0 || handoffBusy}
+                  title={selectedPack ? `${selectedPack.name} · ${selectedPack.audience}` : undefined}
+                  className="wb-field-auto-select min-w-0 truncate rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] py-1 pl-7 pr-3 text-xs font-semibold text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
+                >
+                  {domains.length === 0 && <option value="">{t('workbench.domains.label')}</option>}
+                  {domains.map((pack) => (
+                    <option key={pack.id} value={pack.id}>
+                      {pack.is_custom ? `${pack.short_name}（Custom）` : pack.short_name}
+                    </option>
+                  ))}
+                </select>
+              </div>
             )}
             {recentCases.length > 0 && (
               <>
@@ -1306,7 +1694,7 @@ export function ReviewWorkbench({
                   id={recentSelectId}
                   value={activeCase?.case_id ?? ''}
                   onChange={(e) => void handleResumeCase(e.target.value)}
-                  disabled={loading}
+                  disabled={loading || handoffBusy}
                   className="wb-field-auto-select min-w-0 truncate rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] px-3 py-1 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
                 >
                   <option value="">
@@ -1321,196 +1709,74 @@ export function ReviewWorkbench({
               </>
             )}
             {activeCase && (
-              <>
-                <button type="button" onClick={handleNewCase} className={`${PILL_BASE} ${PILL_IDLE} py-1`}>
-                  <FilePlus2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{t('workbench.action.new_case')}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleDeleteCase()}
-                  disabled={busy}
-                  className={`${PILL_BASE} border-[var(--panel-border)] bg-[var(--panel-strong)] py-1 text-[var(--text-secondary)] hover:border-rose-500/45 hover:text-rose-700 dark:hover:text-rose-300`}
-                >
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{deleting ? t('workbench.status.deleting') : t('workbench.action.delete_case')}</span>
-                </button>
-              </>
+              <button
+                type="button"
+                onClick={handleNewCase}
+                disabled={handoffBusy}
+                className={`${PILL_BASE} ${PILL_IDLE} py-1`}
+              >
+                <FilePlus2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t('workbench.action.new_case')}</span>
+              </button>
             )}
           </div>
-        </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 pt-3">
-          <WorkbenchProgressRail
-            stage={workflowStage}
-            decided={counts.accepted + counts.rejected}
-            total={counts.total}
-            t={t}
-          />
+          <div className="min-w-0 flex-1 basis-[300px]">
+            <WorkbenchProgressRail
+              stage={workflowStage}
+              decided={counts.accepted + counts.rejected}
+              total={counts.total}
+              t={t}
+            />
+          </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
+            {showSignInPill && (
               <button
                 type="button"
-                aria-expanded={activeDrawer === 'custom_reg'}
-                onClick={() => toggleDrawer('custom_reg')}
-                className={`${PILL_BASE} ${activeDrawer === 'custom_reg' ? PILL_ACTIVE : PILL_IDLE}`}
+                onClick={() => void handleSignIn()}
+                className={`${PILL_BASE} ${PILL_IDLE} py-1`}
               >
-                <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{t('workbench.action.custom_reg')}</span>
-                {(customRegulations.trim() || regulationFile) && (
-                  <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
-                )}
+                <LogIn className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t('workbench.auth.sign_in')}</span>
               </button>
-
-              {/* Foundry 拡張: AI 文脈補助 / Web IQ はワンクリックで切替、詳細はドロワーで設定 */}
-              <div
-                role="group"
-                aria-label={t('workbench.foundry.group_label')}
-                className="inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] p-0.5"
-              >
-                <button
-                  type="button"
-                  aria-pressed={enableLlmReview}
-                  onClick={() => setEnableLlmReview((v) => !v)}
-                  className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition ${
-                    enableLlmReview
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent-strong)]'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{t('workbench.action.llm_toggle')}</span>
-                </button>
-                {enableLlmReview && reviewModels.length > 0 && activeDrawer !== 'foundry' && (
-                  <>
-                    <label htmlFor={inlineModelId} className="visually-hidden">
-                      {t('workbench.model.select_label')}
-                    </label>
-                    <select
-                      id={inlineModelId}
-                      value={selectedReviewModel}
-                      onChange={(e) => setSelectedReviewModel(e.target.value)}
-                      disabled={loading}
-                      className="wb-field-auto-select min-w-0 truncate rounded-full border border-[var(--accent)]/40 bg-[var(--panel-bg)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
-                    >
-                      {renderModelOptions()}
-                    </select>
-                  </>
+            )}
+            {!activeCase ? (
+              <>
+                {customRegButton}
+                {/* 原稿が空のときはドロップ欄の「ファイルを選択」「サンプルで体験」が同じ役割を持つため重複させない */}
+                {documentText.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={loading || handoffBusy}
+                    className={`${PILL_BASE} ${PILL_IDLE}`}
+                  >
+                    <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{t('workbench.action.upload_file')}</span>
+                  </button>
                 )}
                 <button
+                  ref={runReviewButtonRef}
                   type="button"
-                  aria-pressed={enableWebIq}
-                  onClick={() => setEnableWebIq((v) => !v)}
-                  className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition ${
-                    enableWebIq
-                      ? 'bg-amber-500/15 text-amber-900 dark:text-amber-200'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
+                  onClick={() => void handleRunReview()}
+                  disabled={loading || handoffBusy || !documentText.trim()}
+                  className={PILL_PRIMARY}
                 >
-                  <Globe className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{t('workbench.action.web_iq_toggle')}</span>
+                  <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{loading ? t('workbench.status.reviewing') : t('workbench.action.run_review')}</span>
                 </button>
-                <button
-                  type="button"
-                  aria-expanded={activeDrawer === 'foundry'}
-                  title={t('workbench.action.foundry_settings')}
-                  onClick={() => toggleDrawer('foundry')}
-                  className={`inline-flex items-center gap-1 rounded-full px-2 py-1 text-xs font-medium transition ${
-                    activeDrawer === 'foundry'
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent-strong)]'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  <Settings2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span className="visually-hidden">
-                    {t('workbench.action.foundry_settings')}
-                    {foundryActiveCount > 0 &&
-                      t('workbench.foundry.active_suffix').replace('{n}', String(foundryActiveCount))}
-                  </span>
-                  {foundryActiveCount > 0 && (
-                    <span
-                      aria-hidden="true"
-                      className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold tabular-nums text-[var(--accent-ink)]"
-                    >
-                      {foundryActiveCount}
-                    </span>
-                  )}
-                </button>
-              </div>
-
-              <button
-                ref={packStudioButtonRef}
-                type="button"
-                aria-haspopup="dialog"
-                title={t('workbench.action.pack_studio')}
-                onClick={() => setPackStudioOpen(true)}
-                className={`${PILL_BASE} ${PILL_IDLE}`}
-              >
-                <Wand2 className="h-3.5 w-3.5 text-[var(--accent-strong)]" aria-hidden="true" />
-                <span>{t('workbench.action.pack_studio')}</span>
-              </button>
-
-              <button
-                type="button"
-                aria-expanded={activeDrawer === 'benchmark'}
-                title={t('workbench.action.benchmark')}
-                onClick={() => toggleDrawer('benchmark')}
-                className={`${PILL_BASE} ${activeDrawer === 'benchmark' ? PILL_ACTIVE : PILL_IDLE}`}
-              >
-                <BarChart3 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span className="max-2xl:sr-only">{t('workbench.action.benchmark')}</span>
-              </button>
-              <button
-                type="button"
-                aria-expanded={activeDrawer === 'roi'}
-                title={t('workbench.action.roi')}
-                onClick={() => toggleDrawer('roi')}
-                className={`${PILL_BASE} ${activeDrawer === 'roi' ? PILL_ACTIVE : PILL_IDLE}`}
-              >
-                <Calculator className="h-3.5 w-3.5" aria-hidden="true" />
-                <span className="max-2xl:sr-only">{t('workbench.action.roi')}</span>
-              </button>
-            </div>
-
-            <span aria-hidden="true" className="hidden h-6 w-px bg-[var(--panel-border)] sm:block" />
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={handleLoadSample}
-                disabled={!selectedPack || loading}
-                title={t('workbench.action.load_sample')}
-                className={`${PILL_BASE} ${PILL_IDLE}`}
-              >
-                <FileText className="h-3.5 w-3.5" aria-hidden="true" />
-                <span className="max-2xl:sr-only">{t('workbench.action.load_sample')}</span>
-              </button>
-              <input
-                ref={fileInputRef}
-                type="file"
-                tabIndex={-1}
-                accept={INTAKE_EXTENSIONS.join(',')}
-                className="hidden"
-                onChange={(e) => void handleFileUpload(e.target.files?.[0])}
-              />
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                disabled={loading}
-                title={t('workbench.action.upload_file')}
-                className={`${PILL_BASE} ${PILL_IDLE}`}
-              >
-                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                <span className="max-2xl:sr-only">{t('workbench.action.upload_file')}</span>
-              </button>
-              {activeCase && canRecheckRevised && (
+              </>
+            ) : canRecheckRevised ? (
+              <>
+                {/* 反映後は独自規程の追加を主操作から外すが、開いたままのドロワーは閉じられるよう切替を残す */}
+                {activeDrawer === 'custom_reg' && customRegButton}
                 <button
                   type="button"
                   onClick={() => void handleRecheckRevised()}
                   disabled={busy}
                   title={t('workbench.action.recheck_revised_hint')}
-                  className={`${PILL_BASE} ${PILL_ACTIVE}`}
+                  className={PILL_PRIMARY}
                 >
                   <ListChecks
                     className={`h-3.5 w-3.5 ${rechecking ? 'motion-safe:animate-pulse' : ''}`}
@@ -1518,33 +1784,329 @@ export function ReviewWorkbench({
                   />
                   <span>{rechecking ? t('workbench.status.rechecking') : t('workbench.action.recheck_revised')}</span>
                 </button>
-              )}
-              {activeCase ? (
+              </>
+            ) : (
+              <>
+                {customRegButton}
                 <button
                   type="button"
                   onClick={() => void handleReRunReview()}
                   disabled={busy}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-1.5 text-xs font-semibold text-[var(--accent-ink)] shadow-[0_8px_20px_rgba(14,116,144,0.22)] transition hover:opacity-95 disabled:opacity-45 disabled:shadow-none"
+                  className={PILL_PRIMARY}
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'motion-safe:animate-spin' : ''}`} aria-hidden="true" />
                   <span>{loading ? t('workbench.status.reviewing') : t('workbench.action.rerun_review')}</span>
                 </button>
-              ) : (
+              </>
+            )}
+            {/* 削除などの破壊的操作は「新規案件」の隣に置かず、「⋯」の中に分けて置く */}
+            {activeCase && (
+              <div ref={caseMenu.containerRef} onBlur={caseMenu.handleBlur} className="relative">
                 <button
+                  ref={caseMenu.triggerRef}
                   type="button"
-                  onClick={() => void handleRunReview()}
-                  disabled={loading || !documentText.trim()}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-1.5 text-xs font-semibold text-[var(--accent-ink)] shadow-[0_8px_20px_rgba(14,116,144,0.22)] transition hover:opacity-95 disabled:opacity-45 disabled:shadow-none"
+                  aria-expanded={caseMenu.open}
+                  aria-controls={caseMenu.open ? caseMenuId : undefined}
+                  aria-label={moreActionsLabel}
+                  aria-busy={deleting || undefined}
+                  title={moreActionsLabel}
+                  onClick={caseMenu.toggle}
+                  className={`${PILL_BASE} ${caseMenu.open ? PILL_ACTIVE : PILL_IDLE} px-2`}
                 >
-                  <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{loading ? t('workbench.status.reviewing') : t('workbench.action.run_review')}</span>
+                  <Ellipsis className="h-4 w-4" aria-hidden="true" />
                 </button>
-              )}
-            </div>
+                {caseMenu.open && (
+                  <div id={caseMenuId} role="group" aria-label={moreActionsLabel} className={`${MENU_PANEL} right-0 top-full mt-1.5`}>
+                    <button
+                      type="button"
+                      disabled={handoffBusy}
+                      onClick={() => {
+                        caseMenu.close()
+                        handleResetCase()
+                      }}
+                      className={MENU_ITEM}
+                    >
+                      <RotateCcw className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>{t('workbench.action.edit_original')}</span>
+                    </button>
+                    {canRecheckRevised && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          caseMenu.close(true)
+                          void handleReRunReview()
+                        }}
+                        className={MENU_ITEM}
+                      >
+                        <RefreshCw className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>{tx('workbench.action.rerun_from_original', '原稿から再審査')}</span>
+                      </button>
+                    )}
+                    <hr className="my-1 border-[var(--panel-border)]" />
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        caseMenu.close(true)
+                        void handleDeleteCase()
+                      }}
+                      className={`${MENU_ITEM} text-rose-700 hover:bg-rose-500/10 dark:text-rose-300`}
+                    >
+                      <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>{deleting ? t('workbench.status.deleting') : t('workbench.action.delete_case')}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
-        {enableWebIq && activeDrawer !== 'foundry' && <div className="mt-3">{webIqNotice}</div>}
+        {handoffBannerVisible && handoffBanner && (
+          <div
+            className={`mt-2.5 flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs ${
+              handoffBanner.status === 'error'
+                ? 'border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-200'
+                : 'border-[var(--accent)]/35 bg-[var(--accent-soft)] text-[var(--accent-strong)]'
+            }`}
+          >
+            <p className="flex min-w-0 items-center gap-2">
+              {handoffBanner.status === 'running' ? (
+                <RefreshCw className="h-3.5 w-3.5 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
+              ) : handoffBanner.status === 'error' ? (
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              ) : (
+                <BadgeCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span className="min-w-0 break-words font-medium">{`${handoffBanner.label} — ${handoffStatusText}`}</span>
+            </p>
+            {handoffBanner.status !== 'running' && (
+              <button
+                type="button"
+                aria-label={tx('workbench.handoff.dismiss', '引き継ぎのお知らせを閉じる')}
+                onClick={() => setHandoffBanner(null)}
+                className="inline-flex shrink-0 items-center justify-center rounded-full p-0.5 hover:opacity-75"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* 削除の受領などの完了のお知らせ。読み上げ（announce）に加えて、閉じるまで画面に残す */}
+        {infoBanner && (
+          <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-3 py-1.5 text-xs text-[var(--accent-strong)]">
+            <p className="flex min-w-0 items-center gap-2">
+              <Info className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="min-w-0 break-words font-medium">{infoBanner}</span>
+            </p>
+            <button
+              type="button"
+              aria-label={tx('workbench.info.dismiss', 'お知らせを閉じる')}
+              onClick={() => setInfoBanner(null)}
+              className="inline-flex shrink-0 items-center justify-center rounded-full p-0.5 hover:opacity-75"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
+        {/* 商談・管理ツール: 営業・SE・管理者向けの操作は presenterMode のときだけ表示する */}
+        {presenterMode && (
+          <div className="mt-2.5 rounded-2xl border border-dashed border-[var(--accent)]/35 bg-[var(--panel-strong)]/50">
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 py-1.5">
+              <button
+                type="button"
+                aria-expanded={presenterToolsOpen}
+                aria-controls={presenterToolsOpen ? presenterToolsId : undefined}
+                onClick={() => setPresenterToolsOpen((open) => !open)}
+                className="inline-flex min-h-0 items-center gap-1.5 text-xs font-semibold text-[var(--accent-strong)] hover:opacity-85"
+              >
+                <Briefcase className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{tx('workbench.presenter.title', '商談・管理ツール')}</span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${presenterToolsOpen ? 'rotate-180' : ''}`}
+                  aria-hidden="true"
+                />
+              </button>
+              <span className="text-[11px] text-[var(--text-muted)]">
+                {tx('workbench.presenter.hint', '営業・SE・管理者向け。日常の審査画面には表示されません。')}
+              </span>
+            </div>
+            {presenterToolsOpen && (
+              <div id={presenterToolsId} className="border-t border-[var(--panel-border)] px-2 pb-2.5 sm:px-3">
+                <div className="flex min-w-0 items-end gap-3 border-b border-[var(--panel-border)]">
+                  <WorkbenchDomainTabs
+                    domains={domains}
+                    selectedDomainId={selectedPack?.id ?? selectedDomainId}
+                    onSelect={handleSelectDomain}
+                    ariaLabel={t('workbench.domains.label')}
+                    tabId={tabIdFor}
+                    panelId={tabPanelActive ? workbenchPanelId : undefined}
+                  />
+                  {selectedPack && !activeCasePackMissing && (
+                    <span className="hidden max-w-[220px] shrink-0 truncate pb-2 text-[11px] text-[var(--text-muted)] 2xl:inline">
+                      {selectedPack.audience} · v{selectedPack.version}
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 pt-2.5">
+                  <button
+                    ref={demoGuideButtonRef}
+                    type="button"
+                    aria-haspopup="dialog"
+                    disabled={handoffBusy}
+                    onClick={() => setDemoGuideOpen(true)}
+                    className={`${PILL_BASE} ${PILL_ACTIVE}`}
+                  >
+                    <Clapperboard className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{tx('workbench.action.demo_guide', '3分デモ台本・URL')}</span>
+                  </button>
+                  <button
+                    ref={packStudioButtonRef}
+                    type="button"
+                    aria-haspopup="dialog"
+                    disabled={handoffBusy}
+                    title={t('workbench.action.pack_studio')}
+                    onClick={() => setPackStudioOpen(true)}
+                    className={`${PILL_BASE} ${PILL_IDLE}`}
+                  >
+                    <Wand2 className="h-3.5 w-3.5 text-[var(--accent-strong)]" aria-hidden="true" />
+                    <span>{t('workbench.action.pack_studio')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-expanded={activeDrawer === 'benchmark'}
+                    onClick={() => toggleDrawer('benchmark')}
+                    className={`${PILL_BASE} ${activeDrawer === 'benchmark' ? PILL_ACTIVE : PILL_IDLE}`}
+                  >
+                    <BarChart3 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{t('workbench.action.benchmark')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-expanded={activeDrawer === 'roi'}
+                    onClick={() => toggleDrawer('roi')}
+                    className={`${PILL_BASE} ${activeDrawer === 'roi' ? PILL_ACTIVE : PILL_IDLE}`}
+                  >
+                    <Calculator className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{t('workbench.action.roi')}</span>
+                  </button>
+                  {onOpenArchitecture && (
+                    <button
+                      type="button"
+                      aria-haspopup="dialog"
+                      onClick={onOpenArchitecture}
+                      className={`${PILL_BASE} ${PILL_IDLE}`}
+                    >
+                      <Network className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{tx('workbench.action.architecture', 'Azure 構成図')}</span>
+                    </button>
+                  )}
+
+                  <span aria-hidden="true" className="mx-1 hidden h-6 w-px bg-[var(--panel-border)] sm:block" />
+
+                  {/* AI 詳細設定: AI 文脈補助 / Web IQ はワンクリックで切替、詳細は Foundry 拡張設定ドロワーで行う */}
+                  <span className="text-[11px] font-semibold text-[var(--text-muted)]">
+                    {tx('workbench.presenter.ai_settings', 'AI 詳細設定')}
+                  </span>
+                  <div
+                    role="group"
+                    aria-label={t('workbench.foundry.group_label')}
+                    className="inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-full border border-[var(--panel-border)] bg-[var(--panel-bg)] p-0.5"
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={enableLlmReview}
+                      onClick={() => setEnableLlmReview((v) => !v)}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition ${
+                        enableLlmReview
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent-strong)]'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{t('workbench.action.llm_toggle')}</span>
+                    </button>
+                    {enableLlmReview && reviewModels.length > 0 && activeDrawer !== 'foundry' && (
+                      <>
+                        <label htmlFor={inlineModelId} className="visually-hidden">
+                          {t('workbench.model.select_label')}
+                        </label>
+                        <select
+                          id={inlineModelId}
+                          value={selectedReviewModel}
+                          onChange={(e) => setSelectedReviewModel(e.target.value)}
+                          disabled={loading}
+                          className="wb-field-auto-select min-w-0 truncate rounded-full border border-[var(--accent)]/40 bg-[var(--panel-bg)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
+                        >
+                          {renderModelOptions()}
+                        </select>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      aria-pressed={enableWebIq}
+                      onClick={() => setEnableWebIq((v) => !v)}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition ${
+                        enableWebIq
+                          ? 'bg-amber-500/15 text-amber-900 dark:text-amber-200'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <Globe className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{t('workbench.action.web_iq_toggle')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-expanded={activeDrawer === 'foundry'}
+                      title={t('workbench.action.foundry_settings')}
+                      onClick={() => toggleDrawer('foundry')}
+                      className={`inline-flex items-center gap-1 rounded-full px-2 py-1 text-xs font-medium transition ${
+                        activeDrawer === 'foundry'
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent-strong)]'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <Settings2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span className="visually-hidden">
+                        {t('workbench.action.foundry_settings')}
+                        {foundryActiveCount > 0 &&
+                          t('workbench.foundry.active_suffix').replace('{n}', String(foundryActiveCount))}
+                      </span>
+                      {foundryActiveCount > 0 && (
+                        <span
+                          aria-hidden="true"
+                          className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold tabular-nums text-[var(--accent-ink)]"
+                        >
+                          {foundryActiveCount}
+                        </span>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Web IQ は外部検索のため、商談ツールを閉じていても ON の間は必ずデータ境界の注意を表示する */}
+        {enableWebIq && !(presenterMode && activeDrawer === 'foundry') && (
+          <div className="mt-3 flex flex-wrap items-start gap-2">
+            <div className="min-w-0 flex-1">{webIqNotice}</div>
+            {!presenterMode && (
+              <button
+                type="button"
+                onClick={() => setEnableWebIq(false)}
+                className={`${PILL_BASE} ${PILL_IDLE} shrink-0 py-1`}
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{tx('workbench.webiq.turn_off', 'Web IQ を OFF にする')}</span>
+              </button>
+            )}
+          </div>
+        )}
 
         {activeDrawer === 'custom_reg' && (
           <div className="wb-drawer mt-3 border-t border-[var(--panel-border)] pt-3">
@@ -1579,8 +2141,9 @@ export function ReviewWorkbench({
                   ref={regFileInputRef}
                   type="file"
                   accept=".txt,.md,.docx,.pptx,.xlsx,.pdf"
+                  disabled={handoffBusy}
                   onChange={(e) => setRegulationFile(e.target.files?.[0] ?? null)}
-                  className="max-w-full text-xs text-[var(--text-secondary)]"
+                  className="max-w-full text-xs text-[var(--text-secondary)] disabled:opacity-50"
                 />
               </div>
             </div>
@@ -1589,8 +2152,9 @@ export function ReviewWorkbench({
               rows={3}
               value={customRegulations}
               onChange={(e) => setCustomRegulations(e.target.value)}
+              disabled={handoffBusy}
               placeholder={t('workbench.custom_reg.placeholder')}
-              className="wb-field-auto-textarea mt-2 resize-none rounded-xl border border-[var(--panel-border)] bg-[var(--panel-strong)] px-3 py-2 text-xs leading-relaxed text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+              className="wb-field-auto-textarea mt-2 resize-none rounded-xl border border-[var(--panel-border)] bg-[var(--panel-strong)] px-3 py-2 text-xs leading-relaxed text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-60"
             />
             {customRegPending && (
               <div className="mt-2 flex flex-wrap items-start justify-between gap-2 text-[11px] leading-relaxed text-[var(--text-secondary)]">
@@ -1611,7 +2175,7 @@ export function ReviewWorkbench({
           </div>
         )}
 
-        {activeDrawer === 'foundry' && (
+        {presenterMode && activeDrawer === 'foundry' && (
           <div className="wb-drawer mt-3 border-t border-[var(--panel-border)] pt-3">
             <p className="text-xs font-semibold text-[var(--text-primary)]">{t('workbench.foundry.title')}</p>
             <div className="mt-2 grid gap-3 lg:grid-cols-2">
@@ -1684,34 +2248,36 @@ export function ReviewWorkbench({
           </div>
         )}
 
-        {activeDrawer === 'benchmark' && selectedPack && (
+        {presenterMode && activeDrawer === 'benchmark' && selectedPack && (
           <div className="wb-drawer">
             <WorkbenchBenchmarkPanel domainId={selectedPack.id} packName={selectedPack.name} t={t} />
           </div>
         )}
 
-        {activeDrawer === 'roi' && (
+        {presenterMode && activeDrawer === 'roi' && (
           <div className="wb-drawer">
             <WorkbenchRoiDrawer t={t} />
           </div>
         )}
 
-        {(errorMessage || authRequired) && !approvalDialogOpen && (
+        {errorMessage && !approvalDialogOpen && (
           <div
             role="alert"
             className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
           >
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>{errorMessage || t('workbench.auth.sign_in')}</span>
+              <span className="min-w-0 break-words">{errorMessage}</span>
             </div>
-            {authRequired && (
+            {/* サインインが必要な操作が実際に 401 で失敗したときだけ、その場でサインインへ誘導する */}
+            {authPromptVisible && (
               <button
                 type="button"
                 onClick={() => void handleSignIn()}
-                className="rounded-full bg-[var(--accent)] px-3 py-1 text-xs font-semibold text-[var(--accent-ink)] hover:opacity-90"
+                className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent)] px-3 py-1 text-xs font-semibold text-[var(--accent-ink)] hover:opacity-90"
               >
-                {t('workbench.auth.sign_in')}
+                <LogIn className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t('workbench.auth.sign_in')}</span>
               </button>
             )}
           </div>
@@ -1720,8 +2286,9 @@ export function ReviewWorkbench({
 
       {/* メイン 2 ペイン: デスクトップはビューポート固定の独立スクロール、モバイルは 1 列 */}
       <div
-        role={selectedPack ? 'tabpanel' : undefined}
-        aria-labelledby={selectedPack ? tabIdFor(selectedPack.id) : undefined}
+        id={workbenchPanelId}
+        role={tabPanelActive ? 'tabpanel' : undefined}
+        aria-labelledby={tabPanelActive && selectedPack ? tabIdFor(selectedPack.id) : undefined}
         className="grid min-w-0 flex-1 grid-cols-1 gap-4 xl:h-[calc(100vh-244px)] xl:min-h-[560px] xl:flex-none xl:grid-cols-[minmax(0,1.02fr)_minmax(0,0.98fr)] xl:grid-rows-[minmax(0,1fr)]"
       >
         {/* 左ペイン: 案件原稿・局所差分（未審査時はファイルのドラッグ＆ドロップ取込に対応） */}
@@ -1740,9 +2307,10 @@ export function ReviewWorkbench({
               type="text"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
+              disabled={handoffBusy}
               placeholder={selectedPack?.sample_title || t('workbench.title.placeholder')}
               aria-label={t('workbench.title.label')}
-              className="min-w-0 flex-1 bg-transparent text-sm font-semibold text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+              className="min-w-0 flex-1 bg-transparent text-sm font-semibold text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-60"
             />
             {activeCase && (
               <div
@@ -1756,12 +2324,15 @@ export function ReviewWorkbench({
                     type="button"
                     aria-pressed={docTab === tabKey}
                     onClick={() => setDocTab(tabKey)}
-                    className={`rounded-full px-3 py-1 font-semibold transition ${
+                    className={`inline-flex items-center gap-1 rounded-full px-3 py-1 font-semibold transition ${
                       docTab === tabKey
                         ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
-                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        : tabKey === 'visual'
+                          ? 'text-[var(--accent-strong)] hover:bg-[var(--accent-soft)]'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                     }`}
                   >
+                    {tabKey === 'visual' && <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />}
                     {t(`workbench.tab.${tabKey}`)}
                   </button>
                 ))}
@@ -1769,203 +2340,302 @@ export function ReviewWorkbench({
             )}
           </div>
 
-          {activeCase?.apply_audit && (
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--panel-border)] bg-[var(--panel-strong)] px-4 py-2 text-xs tabular-nums text-[var(--text-secondary)] sm:px-5">
-              <span>
-                {t('workbench.audit.summary')
-                  .replace('{changed}', String(activeCase.apply_audit.changed_lines))
-                  .replace('{unchanged}', String(activeCase.apply_audit.unchanged_lines))
-                  .replace('{appended}', String(activeCase.apply_audit.appended_notes))}
-              </span>
-              <button
-                type="button"
-                onClick={handleResetCase}
-                className="inline-flex items-center gap-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              >
-                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{t('workbench.action.edit_original')}</span>
-              </button>
-            </div>
-          )}
+          {/* 案件の状態は 1 行に要約し、ハッシュや反映内訳などの技術情報は「技術詳細」で開く。
+              審査対象外・手動確認の警告だけは折りたたまず、要約行に必ず出す */}
+          {showStatusStrip && activeCase && (
+            <div className="border-b border-[var(--panel-border)] px-4 py-2 text-xs text-[var(--text-secondary)] sm:px-5">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                {activeCase.approval_chain_valid === false && (
+                  <span className="inline-flex min-w-0 items-center gap-1.5 rounded-full border border-rose-500/40 bg-rose-500/12 px-2 py-0.5 text-[11px] font-semibold text-rose-800 dark:text-rose-300">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span className="min-w-0 break-words">
+                      {t('workbench.approval.tampered_badge')}
+                      {activeCase.approval_chain_message ? ` — ${activeCase.approval_chain_message}` : ''}
+                    </span>
+                  </span>
+                )}
 
-          {revisedRecheck && (
-            <div
-              role="group"
-              aria-label={t('workbench.recheck.label')}
-              className="border-b border-[var(--accent)]/30 bg-[var(--accent-soft)] px-4 py-2 text-xs text-[var(--accent-strong)] sm:px-5"
-            >
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                <span className="inline-flex items-center gap-1.5 font-semibold tabular-nums">
-                  <ListChecks className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  {t('workbench.recheck.summary')
-                    .replace('{resolved}', String(revisedRecheck.resolved_count))
-                    .replace('{remaining}', String(revisedRecheck.remaining_count))
-                    .replace('{new}', String(revisedRecheck.new_count))}
-                </span>
-                {revisedRecheck.excluded_llm_finding_count > 0 && (
-                  <span className="text-[11px] tabular-nums text-[var(--text-secondary)]">
-                    {t('workbench.recheck.excluded_llm').replace(
+                {latestValidApproval && activeCase.approval_chain_valid !== false && (
+                  <span className="inline-flex min-w-0 items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
+                    <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span className="min-w-0 break-words">
+                      {t('workbench.approval.valid_badge')} · {latestValidApproval.approver_name} (rev.
+                      {latestValidApproval.approved_revision})
+                    </span>
+                  </span>
+                )}
+
+                {hasInvalidatedApproval && (
+                  <span className="inline-flex min-w-0 items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span className="min-w-0 break-words">{t('workbench.approval.invalidated_badge')}</span>
+                  </span>
+                )}
+
+                {activeCase.apply_audit && (
+                  <span className="inline-flex items-center gap-1.5 font-medium tabular-nums text-[var(--text-primary)]">
+                    <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-strong)]" aria-hidden="true" />
+                    {tx('workbench.status.applied_short', '局所反映済 · 変更 {n} 行').replace(
                       '{n}',
-                      String(revisedRecheck.excluded_llm_finding_count),
+                      String(activeCase.apply_audit.changed_lines),
                     )}
                   </span>
                 )}
-              </div>
-              {recheckNewFindings.length > 0 && (
-                <div className="mt-1.5 space-y-1">
-                  <ul
-                    aria-label={t('workbench.recheck.new_findings_label')}
-                    className="space-y-0.5 text-[11px] text-[var(--text-primary)]"
+
+                {revisedRecheck && (
+                  <div
+                    role="group"
+                    aria-label={t('workbench.recheck.label')}
+                    className={`flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[var(--accent-strong)] ${
+                      recheckNewFindings.length > 0 ? 'basis-full' : ''
+                    }`}
                   >
-                    {(showAllRecheckNew
-                      ? recheckNewFindings
-                      : recheckNewFindings.slice(0, MAX_RECHECK_NEW_FINDINGS_SHOWN)
-                    ).map((f) => (
-                      <li key={f.finding_id} className="flex min-w-0 items-baseline gap-1.5">
-                        <span
-                          className={`shrink-0 rounded-full border px-1.5 text-[10px] font-semibold ${SEVERITY_STYLES[f.severity]}`}
+                    <span className="inline-flex items-center gap-1.5 font-semibold tabular-nums">
+                      <ListChecks className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      {t('workbench.recheck.summary')
+                        .replace('{resolved}', String(revisedRecheck.resolved_count))
+                        .replace('{remaining}', String(revisedRecheck.remaining_count))
+                        .replace('{new}', String(revisedRecheck.new_count))}
+                    </span>
+                    {revisedRecheck.excluded_llm_finding_count > 0 && (
+                      <span className="text-[11px] tabular-nums text-[var(--text-secondary)]">
+                        {t('workbench.recheck.excluded_llm').replace(
+                          '{n}',
+                          String(revisedRecheck.excluded_llm_finding_count),
+                        )}
+                      </span>
+                    )}
+                    {recheckNewFindings.length > 0 && (
+                      <div className="basis-full space-y-1 rounded-xl border border-[var(--accent)]/30 bg-[var(--accent-soft)] px-2.5 py-1.5">
+                        <ul
+                          aria-label={t('workbench.recheck.new_findings_label')}
+                          className="space-y-0.5 text-[11px] text-[var(--text-primary)]"
                         >
-                          {f.severity.toUpperCase()}
-                        </span>
-                        <span className="shrink-0 font-mono text-[var(--text-muted)]">{f.location}</span>
-                        <span className="min-w-0 break-words">
-                          {f.title}
-                          {f.original_excerpt ? `（「${f.original_excerpt}」）` : ''}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                  {recheckNewFindings.length > MAX_RECHECK_NEW_FINDINGS_SHOWN && (
-                    <button
-                      type="button"
-                      onClick={() => setShowAllRecheckNew((v) => !v)}
-                      className="text-[11px] font-semibold text-[var(--accent-strong)] underline hover:opacity-80"
-                    >
-                      {showAllRecheckNew
-                        ? '折りたたむ'
-                        : `ほか ${recheckNewFindings.length - MAX_RECHECK_NEW_FINDINGS_SHOWN} 件をすべて表示`}
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-
-          {activeCase?.approval_chain_valid === false && (
-            <div className="flex items-center gap-2 border-b border-rose-500/40 bg-rose-500/12 px-4 py-2 text-xs font-semibold text-rose-800 dark:text-rose-300 sm:px-5">
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>
-                {t('workbench.approval.tampered_badge')}
-                {activeCase.approval_chain_message ? ` — ${activeCase.approval_chain_message}` : ''}
-              </span>
-            </div>
-          )}
-
-          {latestValidApproval && activeCase?.approval_chain_valid !== false && (
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/30 bg-emerald-500/10 px-4 py-2 text-xs text-emerald-800 dark:text-emerald-300 sm:px-5">
-              <span className="font-semibold">
-                {t('workbench.approval.valid_badge')} · {latestValidApproval.approver_name} (rev.{latestValidApproval.approved_revision})
-              </span>
-              <span className="font-mono text-[11px] opacity-80">
-                sha256:{latestValidApproval.chain_hash.slice(0, 16)}…
-              </span>
-            </div>
-          )}
-
-          {hasInvalidatedApproval && (
-            <div className="flex items-center gap-2 border-b border-amber-500/35 bg-amber-500/10 px-4 py-2 text-xs font-medium text-amber-800 dark:text-amber-300 sm:px-5">
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>{t('workbench.approval.invalidated_badge')}</span>
-            </div>
-          )}
-
-          {coverage && (
-            <div
-              role="group"
-              aria-label={t('workbench.coverage.label')}
-              className="border-b border-[var(--panel-border)] px-4 py-2 text-xs text-[var(--text-secondary)] sm:px-5"
-            >
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-                <span className="inline-flex items-center gap-1.5 font-semibold tabular-nums text-[var(--text-primary)]">
-                  <ScanSearch className="h-3.5 w-3.5 shrink-0 text-[var(--accent-strong)]" aria-hidden="true" />
-                  {t('workbench.coverage.read_range')
-                    .replace('{extracted}', String(coverage.extracted_units))
-                    .replace('{total}', String(coverage.total_units))
-                    .replace('{unit}', coverageUnit)}
-                </span>
-                {coverage.empty_or_image_only_units > 0 && (
-                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-amber-800 dark:text-amber-300">
-                    <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
-                    {t('workbench.coverage.image_only')
-                      .replace('{n}', String(coverage.empty_or_image_only_units))
-                      .replace('{unit}', coverageUnit)}
-                  </span>
+                          {(showAllRecheckNew
+                            ? recheckNewFindings
+                            : recheckNewFindings.slice(0, MAX_RECHECK_NEW_FINDINGS_SHOWN)
+                          ).map((f) => (
+                            <li key={f.finding_id} className="flex min-w-0 items-baseline gap-1.5">
+                              <span
+                                className={`shrink-0 rounded-full border px-1.5 text-[10px] font-semibold ${SEVERITY_STYLES[f.severity]}`}
+                              >
+                                {severityLabel(f.severity)}
+                              </span>
+                              <span className="shrink-0 font-mono text-[var(--text-muted)]">{f.location}</span>
+                              <span className="min-w-0 break-words">
+                                {f.title}
+                                {f.original_excerpt ? `（「${f.original_excerpt}」）` : ''}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                        {recheckNewFindings.length > MAX_RECHECK_NEW_FINDINGS_SHOWN && (
+                          <button
+                            type="button"
+                            onClick={() => setShowAllRecheckNew((v) => !v)}
+                            className="text-[11px] font-semibold text-[var(--accent-strong)] underline hover:opacity-80"
+                          >
+                            {showAllRecheckNew
+                              ? '折りたたむ'
+                              : `ほか ${recheckNewFindings.length - MAX_RECHECK_NEW_FINDINGS_SHOWN} 件をすべて表示`}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 )}
-                {coverage.custom_rule_total > 0 && (
-                  <span className="tabular-nums">
-                    {t('workbench.coverage.custom_rules')
-                      .replace('{auto}', String(coverage.custom_rule_auto_evaluated))
-                      .replace('{manual}', String(coverage.custom_rule_manual_count))}
-                  </span>
+
+                {(coverage || manualCustomRules.length > 0) && (
+                  <div
+                    role="group"
+                    aria-label={t('workbench.coverage.label')}
+                    className={`flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 ${coverageExpanded ? 'basis-full' : ''}`}
+                  >
+                    {coverage && (
+                      <span className="inline-flex items-center gap-1.5 font-semibold tabular-nums text-[var(--text-primary)]">
+                        <ScanSearch className="h-3.5 w-3.5 shrink-0 text-[var(--accent-strong)]" aria-hidden="true" />
+                        {t('workbench.coverage.read_range')
+                          .replace('{extracted}', String(coverage.extracted_units))
+                          .replace('{total}', String(coverage.total_units))
+                          .replace('{unit}', coverageUnit)}
+                      </span>
+                    )}
+                    {coverage &&
+                      coverage.empty_or_image_only_units > 0 &&
+                      (coverageHasDetails ? (
+                        <button
+                          type="button"
+                          aria-expanded={coverageExpanded}
+                          aria-controls={coverageExpanded ? coverageDetailId : undefined}
+                          onClick={toggleCoverageDetails}
+                          className={PILL_WARNING}
+                        >
+                          <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          {imageOnlyLabel}
+                        </button>
+                      ) : (
+                        <span className={PILL_WARNING}>
+                          <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          {imageOnlyLabel}
+                        </span>
+                      ))}
+                    {/* ヘッダー・フッターや画像内の文字など審査対象外の範囲は、空ページ数とは独立に必ず明示する */}
+                    {coverage && coverage.exclusions.length > 0 && (
+                      <button
+                        type="button"
+                        aria-expanded={coverageExpanded}
+                        aria-controls={coverageExpanded ? coverageDetailId : undefined}
+                        onClick={toggleCoverageDetails}
+                        className={PILL_WARNING}
+                      >
+                        <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        {tx('workbench.coverage.exclusions_pill', '審査対象外あり')}
+                      </button>
+                    )}
+                    {manualCustomRules.length > 0 ? (
+                      <button
+                        type="button"
+                        aria-expanded={coverageExpanded}
+                        aria-controls={coverageExpanded ? coverageDetailId : undefined}
+                        onClick={toggleCoverageDetails}
+                        className={PILL_WARNING}
+                      >
+                        <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        {tx('workbench.coverage.manual_pill', '手動確認 {n} 件').replace(
+                          '{n}',
+                          String(manualCustomRules.length),
+                        )}
+                      </button>
+                    ) : (
+                      coverage &&
+                      coverage.custom_rule_total > 0 && (
+                        <span className="tabular-nums">
+                          {t('workbench.coverage.custom_rules')
+                            .replace('{auto}', String(coverage.custom_rule_auto_evaluated))
+                            .replace('{manual}', String(coverage.custom_rule_manual_count))}
+                        </span>
+                      )
+                    )}
+                    {coverageHasDetails && (
+                      <button
+                        type="button"
+                        aria-expanded={coverageExpanded}
+                        aria-controls={coverageExpanded ? coverageDetailId : undefined}
+                        onClick={toggleCoverageDetails}
+                        className="inline-flex min-h-0 items-center gap-1 text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      >
+                        <span>{t('workbench.coverage.details')}</span>
+                        <ChevronDown
+                          className={`h-3.5 w-3.5 transition-transform ${coverageExpanded ? 'rotate-180' : ''}`}
+                          aria-hidden="true"
+                        />
+                      </button>
+                    )}
+                    {coverageExpanded && (
+                      <div id={coverageDetailId} className="grid basis-full gap-2.5 text-[11px] leading-relaxed">
+                        {coverage && (coverage.exclusions.length > 0 || coverage.preserved_original_reason) && (
+                          <section>
+                            <h3 className="font-semibold text-[var(--text-primary)]">
+                              {t('workbench.coverage.exclusions_title')}
+                            </h3>
+                            <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                              {coverage.exclusions.map((item) => (
+                                <li key={item} className="break-words">
+                                  {item}
+                                </li>
+                              ))}
+                              {coverage.preserved_original_reason && (
+                                <li className="break-words">{coverage.preserved_original_reason}</li>
+                              )}
+                            </ul>
+                          </section>
+                        )}
+                        {manualCustomRules.length > 0 && (
+                          <section>
+                            <h3 id={manualChecklistTitleId} className="font-semibold text-[var(--text-primary)]">
+                              {t('workbench.coverage.manual_title').replace('{n}', String(manualCustomRules.length))}
+                            </h3>
+                            {coverage && coverage.custom_rule_total > 0 && (
+                              <p className="mt-0.5 tabular-nums text-[var(--text-secondary)]">
+                                {t('workbench.coverage.custom_rules')
+                                  .replace('{auto}', String(coverage.custom_rule_auto_evaluated))
+                                  .replace('{manual}', String(coverage.custom_rule_manual_count))}
+                              </p>
+                            )}
+                            <p className="mt-0.5 text-[var(--text-muted)]">{t('workbench.coverage.manual_hint')}</p>
+                            <ol
+                              aria-labelledby={manualChecklistTitleId}
+                              className="mt-1.5 max-h-48 space-y-1 overflow-y-auto rounded-xl border border-[var(--panel-border)] bg-[var(--panel-strong)] p-2"
+                            >
+                              {manualCustomRules.map((rule, idx) => (
+                                <li key={`${idx}-${rule}`} className="flex min-w-0 items-start gap-2">
+                                  <span
+                                    aria-hidden="true"
+                                    className="mt-0.5 h-3 w-3 shrink-0 rounded-[3px] border border-[var(--text-muted)]"
+                                  />
+                                  <span className="min-w-0 break-words text-[var(--text-primary)]">{rule}</span>
+                                </li>
+                              ))}
+                            </ol>
+                          </section>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 )}
-                {coverageHasDetails && (
+
+                {statusDetailsAvailable && (
                   <button
                     type="button"
-                    aria-expanded={coverageExpanded}
-                    aria-controls={coverageDetailId}
-                    onClick={() => setCoverageExpandedCaseId(coverageExpanded ? null : (activeCase?.case_id ?? null))}
+                    aria-expanded={statusDetailsExpanded}
+                    aria-controls={statusDetailsExpanded ? statusDetailsId : undefined}
+                    onClick={() => setStatusDetailsCaseId(statusDetailsExpanded ? null : activeCase.case_id)}
                     className="ml-auto inline-flex min-h-0 items-center gap-1 text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                   >
-                    <span>{t('workbench.coverage.details')}</span>
+                    <span>{tx('workbench.status.details', '技術詳細')}</span>
                     <ChevronDown
-                      className={`h-3.5 w-3.5 transition-transform ${coverageExpanded ? 'rotate-180' : ''}`}
+                      className={`h-3.5 w-3.5 transition-transform ${statusDetailsExpanded ? 'rotate-180' : ''}`}
                       aria-hidden="true"
                     />
                   </button>
                 )}
               </div>
-              {coverageExpanded && (
-                <div id={coverageDetailId} className="mt-2 grid gap-2.5 text-[11px] leading-relaxed">
-                  {(coverage.exclusions.length > 0 || coverage.preserved_original_reason) && (
-                    <section>
-                      <h3 className="font-semibold text-[var(--text-primary)]">
-                        {t('workbench.coverage.exclusions_title')}
-                      </h3>
-                      <ul className="mt-1 list-disc space-y-0.5 pl-4">
-                        {coverage.exclusions.map((item) => (
-                          <li key={item} className="break-words">
-                            {item}
-                          </li>
-                        ))}
-                        {coverage.preserved_original_reason && (
-                          <li className="break-words">{coverage.preserved_original_reason}</li>
-                        )}
-                      </ul>
-                    </section>
+
+              {statusDetailsExpanded && (
+                <dl
+                  id={statusDetailsId}
+                  className="mt-2 grid gap-x-4 gap-y-1 rounded-xl border border-[var(--panel-border)] bg-[var(--panel-strong)] px-3 py-2 text-[11px] leading-relaxed sm:grid-cols-[auto_minmax(0,1fr)]"
+                >
+                  {activeCase.apply_audit && (
+                    <>
+                      <dt className="font-semibold text-[var(--text-primary)]">
+                        {tx('workbench.status.apply_breakdown', '局所反映の内訳')}
+                      </dt>
+                      <dd className="min-w-0 break-words tabular-nums">
+                        {t('workbench.audit.summary')
+                          .replace('{changed}', String(activeCase.apply_audit.changed_lines))
+                          .replace('{unchanged}', String(activeCase.apply_audit.unchanged_lines))
+                          .replace('{appended}', String(activeCase.apply_audit.appended_notes))}
+                        {` （適用 ${activeCase.apply_audit.applied_finding_ids.length} 件 / 競合 ${activeCase.apply_audit.conflicted_finding_ids?.length ?? 0} 件 / 対象外 ${activeCase.apply_audit.skipped_finding_ids.length} 件）`}
+                      </dd>
+                    </>
                   )}
-                  {manualCustomRules.length > 0 && (
-                    <section>
-                      <h3 id={manualChecklistTitleId} className="font-semibold text-[var(--text-primary)]">
-                        {t('workbench.coverage.manual_title').replace('{n}', String(manualCustomRules.length))}
-                      </h3>
-                      <p className="mt-0.5 text-[var(--text-muted)]">{t('workbench.coverage.manual_hint')}</p>
-                      <ol
-                        aria-labelledby={manualChecklistTitleId}
-                        className="mt-1.5 max-h-48 space-y-1 overflow-y-auto rounded-xl border border-[var(--panel-border)] bg-[var(--panel-strong)] p-2"
-                      >
-                        {manualCustomRules.map((rule, idx) => (
-                          <li key={`${idx}-${rule}`} className="flex min-w-0 items-start gap-2">
-                            <span
-                              aria-hidden="true"
-                              className="mt-0.5 h-3 w-3 shrink-0 rounded-[3px] border border-[var(--text-muted)]"
-                            />
-                            <span className="min-w-0 break-words text-[var(--text-primary)]">{rule}</span>
-                          </li>
-                        ))}
-                      </ol>
-                    </section>
+                  {latestValidApproval && (
+                    <>
+                      <dt className="font-semibold text-[var(--text-primary)]">
+                        {tx('workbench.status.approval_record', '承認記録')}
+                      </dt>
+                      <dd className="min-w-0 break-words tabular-nums">
+                        {latestValidApproval.approver_name} · rev.{latestValidApproval.approved_revision} ·{' '}
+                        {latestValidApproval.approved_at.replace('T', ' ').slice(0, 16)}
+                      </dd>
+                      <dt className="font-semibold text-[var(--text-primary)]">
+                        {tx('workbench.status.chain_hash', '整合性ハッシュ')}
+                      </dt>
+                      <dd className="min-w-0 break-all font-mono">sha256:{latestValidApproval.chain_hash.slice(0, 16)}…</dd>
+                    </>
                   )}
-                </div>
+                </dl>
               )}
             </div>
           )}
@@ -2002,7 +2672,7 @@ export function ReviewWorkbench({
                     <button
                       type="button"
                       onClick={handleLoadSample}
-                      disabled={!selectedPack || loading}
+                      disabled={!selectedPack || loading || handoffBusy}
                       className={`${PILL_BASE} ${PILL_ACTIVE}`}
                     >
                       <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
@@ -2011,7 +2681,7 @@ export function ReviewWorkbench({
                     <button
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
-                      disabled={loading}
+                      disabled={loading || handoffBusy}
                       className={`${PILL_BASE} ${PILL_IDLE}`}
                     >
                       <Upload className="h-3.5 w-3.5" aria-hidden="true" />
@@ -2022,9 +2692,10 @@ export function ReviewWorkbench({
                 <textarea
                   value={documentText}
                   onChange={(e) => setDocumentText(e.target.value)}
+                  disabled={handoffBusy}
                   placeholder={t('workbench.document.placeholder')}
                   aria-label={t('workbench.document.label')}
-                  className="min-h-[300px] w-full flex-1 resize-none rounded-2xl border border-[var(--panel-border)] bg-[var(--panel-strong)] p-4 font-mono text-xs leading-relaxed text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                  className="min-h-[300px] w-full flex-1 resize-none rounded-2xl border border-[var(--panel-border)] bg-[var(--panel-strong)] p-4 font-mono text-xs leading-relaxed text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-60"
                 />
               </div>
             ) : docTab === 'visual' ? (
@@ -2172,7 +2843,7 @@ export function ReviewWorkbench({
                   </button>
                 )}
               </div>
-              {(activeCase.evidence_sources.length > 0 || onOpenArchitecture) && (
+              {(activeCase.evidence_sources.length > 0 || (presenterMode && onOpenArchitecture)) && (
                 <div className="flex flex-wrap items-start justify-between gap-1.5">
                   {activeCase.evidence_sources.length > 0 && (
                     <ul
@@ -2215,7 +2886,7 @@ export function ReviewWorkbench({
                       })}
                     </ul>
                   )}
-                  {onOpenArchitecture && (
+                  {presenterMode && onOpenArchitecture && (
                     <button
                       type="button"
                       aria-haspopup="dialog"
@@ -2254,10 +2925,17 @@ export function ReviewWorkbench({
               filteredFindings.map((finding, index) => {
                 const isSelected = selectedFindingId === finding.finding_id
                 const decisionDisabled = busy
+                const editorOpen = isEditorOpen(finding)
+                const editorId = `${uid}-editor-${finding.finding_id}`
+                const replacementPreview = (draftReplacements[finding.finding_id] ?? '').trim()
+                const commentPreview = (draftComments[finding.finding_id] ?? '').trim()
+                const customized = hasSavedCustomization(finding) || isFindingDraftDirty(finding)
+                const deletionChosen = finding.decision === 'accepted' && Boolean(finding.delete_match)
                 return (
                   <article
                     key={finding.finding_id}
                     id={`wb-finding-${finding.finding_id}`}
+                    data-finding-id={finding.finding_id}
                     aria-current={isSelected ? 'true' : undefined}
                     onClick={() => selectFinding(finding, 'card')}
                     className={`wb-finding-card ${index >= DEFERRED_FINDING_INDEX ? 'wb-deferred-finding' : ''} min-w-0 scroll-my-3 rounded-2xl border p-3.5 transition sm:p-4 ${
@@ -2267,19 +2945,17 @@ export function ReviewWorkbench({
                     }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-mono text-xs font-semibold text-[var(--text-primary)]">
-                          {finding.finding_id}
-                        </span>
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                         <span className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${SEVERITY_STYLES[finding.severity]}`}>
-                          {finding.severity.toUpperCase()}
+                          {severityLabel(finding.severity)}
                         </span>
-                        <span className="text-xs text-[var(--text-muted)]">{finding.location}</span>
                         {finding.requires_evidence && (
                           <span className="rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
                             {t('workbench.finding.requires_evidence')}
                           </span>
                         )}
+                        <span className="text-xs text-[var(--text-muted)]">{finding.location}</span>
+                        <span className="font-mono text-[10px] text-[var(--text-muted)]">{finding.finding_id}</span>
                       </div>
                       <span className="text-[11px] text-[var(--text-muted)]">
                         {t(evidenceLabelKey(finding.evidence_source, finding.evidence_state))}
@@ -2296,65 +2972,63 @@ export function ReviewWorkbench({
                       <div className="mt-1 break-words text-[var(--text-secondary)]">{finding.suggested_guidance}</div>
                     </div>
 
-                    <div className="wb-finding-fields mt-3">
-                      <input
-                        type="text"
-                        value={draftReplacements[finding.finding_id] ?? ''}
-                        onChange={(e) =>
-                          setDraftReplacements((prev) => ({ ...prev, [finding.finding_id]: e.target.value }))
-                        }
-                        onClick={(e) => e.stopPropagation()}
-                        placeholder={t('workbench.finding.replacement_placeholder')}
-                        aria-label={`${finding.finding_id} replacement`}
-                        className="min-w-0 rounded-xl border border-[var(--panel-border)] bg-[var(--panel-bg)] px-3 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                      />
-                      <input
-                        type="text"
-                        value={draftComments[finding.finding_id] ?? ''}
-                        onChange={(e) =>
-                          setDraftComments((prev) => ({ ...prev, [finding.finding_id]: e.target.value }))
-                        }
-                        onClick={(e) => e.stopPropagation()}
-                        placeholder={t('workbench.finding.comment_placeholder')}
-                        aria-label={`${finding.finding_id} comment`}
-                        className="min-w-0 rounded-xl border border-[var(--panel-border)] bg-[var(--panel-bg)] px-3 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                      />
-                    </div>
+                    {/* 採用で本文に入る置換案を常に見せ、入力欄は「編集して採用」で開く */}
+                    {!editorOpen && (replacementPreview || commentPreview) && !deletionChosen && (
+                      <div className="mt-2 space-y-0.5 text-xs">
+                        {replacementPreview && (
+                          <p className="flex min-w-0 items-baseline gap-1.5">
+                            <span className="shrink-0 text-[var(--text-muted)]">
+                              {tx('workbench.finding.replacement_preview', '修正案')}
+                            </span>
+                            <span className="min-w-0 break-words font-medium text-emerald-800 dark:text-emerald-300">
+                              → {replacementPreview}
+                            </span>
+                            {customized && (
+                              <span className="shrink-0 rounded-full border border-[var(--panel-border)] px-1.5 text-[10px] font-medium text-[var(--text-muted)]">
+                                {tx('workbench.finding.edited', '編集済み')}
+                              </span>
+                            )}
+                          </p>
+                        )}
+                        {commentPreview && (
+                          <p className="flex min-w-0 items-baseline gap-1.5">
+                            <span className="shrink-0 text-[var(--text-muted)]">
+                              {tx('workbench.finding.comment_preview', 'コメント')}
+                            </span>
+                            <span className="min-w-0 break-words text-[var(--text-secondary)]">{commentPreview}</span>
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {editorOpen && (
+                      <div id={editorId} className="wb-finding-fields mt-3">
+                        <input
+                          type="text"
+                          value={draftReplacements[finding.finding_id] ?? ''}
+                          onChange={(e) =>
+                            setDraftReplacements((prev) => ({ ...prev, [finding.finding_id]: e.target.value }))
+                          }
+                          onClick={(e) => e.stopPropagation()}
+                          placeholder={t('workbench.finding.replacement_placeholder')}
+                          aria-label={`${finding.finding_id} replacement`}
+                          className="min-w-0 rounded-xl border border-[var(--panel-border)] bg-[var(--panel-bg)] px-3 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                        />
+                        <input
+                          type="text"
+                          value={draftComments[finding.finding_id] ?? ''}
+                          onChange={(e) =>
+                            setDraftComments((prev) => ({ ...prev, [finding.finding_id]: e.target.value }))
+                          }
+                          onClick={(e) => e.stopPropagation()}
+                          placeholder={t('workbench.finding.comment_placeholder')}
+                          aria-label={`${finding.finding_id} comment`}
+                          className="min-w-0 rounded-xl border border-[var(--panel-border)] bg-[var(--panel-bg)] px-3 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                        />
+                      </div>
+                    )}
 
                     <div className="wb-finding-actions mt-3">
-                      <button
-                        type="button"
-                        disabled={decisionDisabled}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void handleDecision(finding, 'rejected', false)
-                        }}
-                        className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition disabled:opacity-50 ${
-                          finding.decision === 'rejected'
-                            ? 'border-slate-500 bg-slate-600 text-white'
-                            : 'border-[var(--panel-border)] bg-[var(--panel-bg)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                        }`}
-                      >
-                        <X className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>{t('workbench.decision.reject')}</span>
-                      </button>
-                      {finding.line_number != null && (
-                        <button
-                          type="button"
-                          disabled={decisionDisabled}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            void handleDecision(finding, 'accepted', true)
-                          }}
-                          className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition disabled:opacity-50 ${
-                            finding.decision === 'accepted' && finding.delete_match
-                              ? 'border-rose-600 bg-rose-600 text-white'
-                              : 'border-rose-500/35 bg-rose-500/10 text-rose-700 hover:bg-rose-500/20 dark:text-rose-300'
-                          }`}
-                        >
-                          <span>{t('workbench.decision.delete_accept')}</span>
-                        </button>
-                      )}
                       <button
                         type="button"
                         disabled={decisionDisabled}
@@ -2370,6 +3044,56 @@ export function ReviewWorkbench({
                       >
                         <Check className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>{t('workbench.decision.accept')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-expanded={editorOpen}
+                        aria-controls={editorOpen ? editorId : undefined}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          toggleEditor(finding)
+                        }}
+                        className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition ${
+                          editorOpen
+                            ? 'border-[var(--accent)]/55 bg-[var(--accent-soft)] text-[var(--accent-strong)]'
+                            : 'border-[var(--panel-border)] bg-[var(--panel-bg)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{tx('workbench.decision.edit_accept', '編集して採用')}</span>
+                      </button>
+                      {finding.line_number != null && (
+                        <button
+                          type="button"
+                          disabled={decisionDisabled}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void handleDecision(finding, 'accepted', true)
+                          }}
+                          className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition disabled:opacity-50 ${
+                            deletionChosen
+                              ? 'border-rose-600 bg-rose-600 text-white'
+                              : 'border-rose-500/35 bg-rose-500/10 text-rose-700 hover:bg-rose-500/20 dark:text-rose-300'
+                          }`}
+                        >
+                          <span>{t('workbench.decision.delete_accept')}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={decisionDisabled}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void handleDecision(finding, 'rejected', false)
+                        }}
+                        className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition disabled:opacity-50 ${
+                          finding.decision === 'rejected'
+                            ? 'border-slate-500 bg-slate-600 text-white'
+                            : 'border-[var(--panel-border)] bg-[var(--panel-bg)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{t('workbench.decision.reject')}</span>
                       </button>
                     </div>
                   </article>
@@ -2495,15 +3219,32 @@ export function ReviewWorkbench({
                 <button
                   type="button"
                   aria-haspopup="dialog"
+                  aria-describedby={manualCustomRules.length > 0 ? approvalReminderId : undefined}
                   onClick={openApprovalDialog}
-                  disabled={applying || approving || loading || rechecking || deleting}
+                  disabled={applying || approving || loading || rechecking || deleting || handoffBusy}
                   className="inline-flex items-center gap-1.5 rounded-full border border-emerald-600/45 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-500/20 disabled:opacity-45 dark:text-emerald-300"
                 >
                   <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>{t('workbench.approval.button')}</span>
                 </button>
+                {/* 自動判定できない持ち込み規程は、承認の直前にも見落とさないよう件数を添える */}
+                {manualCustomRules.length > 0 && (
+                  <p
+                    id={approvalReminderId}
+                    className="inline-flex min-w-0 items-center gap-1 rounded-full border border-amber-500/45 bg-amber-500/10 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-amber-800 dark:text-amber-300"
+                  >
+                    <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    <span className="min-w-0 break-words">
+                      {tx('workbench.approval.manual_reminder', '承認前に手動確認 {n} 件をご確認ください').replace(
+                        '{n}',
+                        String(manualCustomRules.length),
+                      )}
+                    </span>
+                  </p>
+                )}
               </div>
 
+              {/* 出力は主要 2 形式（原本書式 / Word 赤入れ）だけを常時表示し、監査用の他形式は「その他の形式」にまとめる */}
               <div
                 role="group"
                 aria-label={t('workbench.export.group_label')}
@@ -2515,7 +3256,7 @@ export function ReviewWorkbench({
                     type="button"
                     disabled={exportDisabled}
                     onClick={() => void handleExport('original')}
-                    className="inline-flex items-center gap-1 rounded-full border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-2.5 py-1.5 text-xs font-semibold text-[var(--accent-strong)] transition hover:border-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
+                    className={primaryExportButtonClass}
                   >
                     <BadgeCheck className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>{t('workbench.export.original_button').replace('{ext}', originalExtLabel)}</span>
@@ -2537,48 +3278,75 @@ export function ReviewWorkbench({
                 <button
                   type="button"
                   disabled={exportDisabled}
-                  onClick={() => void handleExport('xlsx')}
-                  className={exportButtonClass}
-                >
-                  <FileSpreadsheet className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Excel</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={exportDisabled}
-                  onClick={() => void handleExport('docx')}
-                  className={exportButtonClass}
-                >
-                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Word</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={exportDisabled}
                   onClick={() => void handleExport('docx_redline')}
                   title={t('workbench.export.redline_hint')}
-                  className={exportButtonClass}
+                  className={canExportOriginal ? exportButtonClass : primaryExportButtonClass}
                 >
                   <FileDiff className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" aria-hidden="true" />
                   <span>{t('workbench.export.redline_button')}</span>
                 </button>
-                <button
-                  type="button"
-                  disabled={exportDisabled}
-                  onClick={() => void handleExport('pptx')}
-                  className={exportButtonClass}
-                >
-                  <Presentation className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>PPTX</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={exportDisabled}
-                  onClick={() => void handleExport('md')}
-                  className={exportButtonClass}
-                >
-                  <span>MD</span>
-                </button>
+                <div ref={exportMenu.containerRef} onBlur={exportMenu.handleBlur} className="relative">
+                  <button
+                    ref={exportMenu.triggerRef}
+                    type="button"
+                    aria-expanded={exportMenu.open}
+                    aria-controls={exportMenu.open ? exportMenuId : undefined}
+                    onClick={exportMenu.toggle}
+                    className={exportButtonClass}
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{tx('workbench.export.more', 'その他の形式')}</span>
+                    <ChevronDown
+                      className={`h-3.5 w-3.5 transition-transform ${exportMenu.open ? 'rotate-180' : ''}`}
+                      aria-hidden="true"
+                    />
+                  </button>
+                  {exportMenu.open && (
+                    <div
+                      id={exportMenuId}
+                      role="group"
+                      aria-label={tx('workbench.export.more_label', 'その他の出力形式')}
+                      className={`${MENU_PANEL} bottom-full right-0 mb-1.5`}
+                    >
+                      <button
+                        type="button"
+                        disabled={exportDisabled}
+                        onClick={() => runExportFromMenu('xlsx')}
+                        className={MENU_ITEM}
+                      >
+                        <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>{tx('workbench.export.more_xlsx', 'Excel 指摘対応表')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={exportDisabled}
+                        onClick={() => runExportFromMenu('docx')}
+                        className={MENU_ITEM}
+                      >
+                        <FileText className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>{tx('workbench.export.more_docx', 'Word 審査記録')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={exportDisabled}
+                        onClick={() => runExportFromMenu('pptx')}
+                        className={MENU_ITEM}
+                      >
+                        <Presentation className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>{tx('workbench.export.more_pptx', '報告 PPTX')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={exportDisabled}
+                        onClick={() => runExportFromMenu('md')}
+                        className={MENU_ITEM}
+                      >
+                        <FileText className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>Markdown</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
           )}

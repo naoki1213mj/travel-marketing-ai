@@ -1,8 +1,9 @@
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import type { ReactNode } from 'react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
 import type { ReviewCase } from './lib/workbench-client'
+import type { PendingHandoffDocument } from './lib/workbench-handoff'
 
 const mockUseSSE = vi.fn()
 const mockVoiceInputProps = vi.fn()
@@ -30,19 +31,11 @@ vi.mock('./hooks/useI18n', () => ({
         'app.title': 'Travel Marketing AI',
         'status.running': 'Running',
         'panel.workflow': 'Workflow',
-        'panel.workflow.subtitle': 'Workflow subtitle',
-        'panel.workflow.hint.progress': 'Progress hint',
-        'panel.workflow.hint.approval': 'Approval hint',
-        'panel.workflow.hint.rounds': 'Rounds hint',
         'panel.composer': 'Composer',
         'panel.composer.subtitle': 'Composer subtitle',
         'action.new_conversation': 'New conversation',
         'action.new_conversation.confirm': 'Confirm new conversation',
         'panel.preview': 'Preview',
-        'panel.preview.subtitle': 'Preview subtitle',
-        'panel.preview.hint.version': 'Version hint',
-        'panel.preview.hint.plan': 'Plan hint',
-        'panel.preview.hint.assets': 'Assets hint',
         'tab.plan': 'Plan',
         'tab.evaluation': 'Evaluation',
         'tab.brochure': 'Brochure',
@@ -84,7 +77,8 @@ vi.mock('./lib/capabilities', () => ({
 vi.mock('./components/ArtifactTabs', () => ({
   ArtifactTabs: ({ tabs }: { tabs: Array<{ key: string; content: ReactNode }> }) => (
     <div>
-      {tabs.map((tab) => (
+      {/* 実装と同じく content=null のタブは表示しない */}
+      {tabs.filter((tab) => tab.content !== null).map((tab) => (
         <div key={tab.key} data-testid={`tab-${tab.key}`}>
           {tab.content}
         </div>
@@ -153,7 +147,7 @@ vi.mock('./components/BrochurePreview', () => ({ BrochurePreview: () => null }))
 vi.mock('./components/ConversationHistory', () => ({ ConversationHistory: () => null }))
 vi.mock('./components/ImageGallery', () => ({ ImageGallery: () => null }))
 vi.mock('./components/InputForm', () => ({ InputForm: () => null }))
-vi.mock('./components/LanguageSwitcher', () => ({ LanguageSwitcher: () => null }))
+vi.mock('./components/LanguageSwitcher', () => ({ LanguageSwitcher: () => <div data-testid="language-switcher" /> }))
 vi.mock('./components/MarkdownView', () => ({ MarkdownView: ({ content }: { content: string }) => <div>{content}</div> }))
 vi.mock('./components/PdfUpload', () => ({ PdfUpload: () => null }))
 vi.mock('./components/PipelineStepper', () => ({ PipelineStepper: () => null }))
@@ -174,7 +168,7 @@ vi.mock('./components/RefineChat', () => ({
   },
 }))
 vi.mock('./components/SettingsPanel', () => ({ SettingsPanel: () => null }))
-vi.mock('./components/ThemeToggle', () => ({ ThemeToggle: () => null }))
+vi.mock('./components/ThemeToggle', () => ({ ThemeToggle: () => <div data-testid="theme-toggle" /> }))
 vi.mock('./components/VideoPreview', () => ({
   VideoPreview: (props: { videoUrl?: string; statusMessage?: string; backgroundPending?: boolean }) => {
     mockVideoPreviewProps(props)
@@ -201,14 +195,34 @@ vi.mock('./components/WorkflowAccordion', () => ({ WorkflowAccordion: () => null
 vi.mock('./components/ReviewWorkbench', () => ({
   ReviewWorkbench: ({
     active,
+    presenterMode,
+    handoffDocument,
+    onHandoffConsumed,
     onActiveCaseChange,
     onOpenArchitecture,
   }: {
     active?: boolean
+    presenterMode?: boolean
+    handoffDocument?: PendingHandoffDocument | null
+    onHandoffConsumed?: (handoffId: number) => void
     onActiveCaseChange?: (activeCase: ReviewCase | null) => void
     onOpenArchitecture?: () => void
   }) => (
-    <div data-testid="review-workbench" data-active={String(active)}>
+    <div
+      data-testid="review-workbench"
+      data-active={String(active)}
+      data-presenter-mode={String(presenterMode)}
+      data-handoff-id={handoffDocument ? String(handoffDocument.id) : ''}
+      data-handoff-title={handoffDocument?.title ?? ''}
+      data-handoff-domain={handoffDocument?.domainId ?? ''}
+      data-handoff-source={handoffDocument?.sourceLabel ?? ''}
+    >
+      <pre data-testid="handoff-document">{handoffDocument?.document ?? ''}</pre>
+      {handoffDocument ? (
+        <button type="button" onClick={() => onHandoffConsumed?.(handoffDocument.id)}>
+          mock-consume-handoff
+        </button>
+      ) : null}
       <button type="button" onClick={() => onActiveCaseChange?.(mockWorkbenchCase)}>
         mock-open-case
       </button>
@@ -294,6 +308,12 @@ describe('App', () => {
     mockVideoPreviewProps.mockClear()
     mockRefineChatProps.mockClear()
     mockFetchArchitectureSummary.mockClear()
+    // 既定起動は審査ワークベンチのため、制作パイプラインの検証は ?mode=pipeline で明示的に開く
+    window.history.replaceState({}, '', '/?mode=pipeline')
+  })
+
+  afterEach(() => {
+    window.history.replaceState({}, '', '/')
   })
 
   it('opens the Azure architecture modal from the header in both modes and highlights the live workbench case path', async () => {
@@ -308,6 +328,7 @@ describe('App', () => {
       saveEvaluation: vi.fn(),
     })
     mockFetchArchitectureSummary.mockResolvedValueOnce({ storage_backend: 'cosmos', default_model: 'arch-test-model' })
+    window.history.replaceState({}, '', '/?mode=pipeline&presenter=1')
 
     render(<App />)
     const dialog = document.querySelector('dialog.arch-modal') as HTMLDialogElement
@@ -380,9 +401,9 @@ describe('App', () => {
       render(<App />)
       expect(screen.queryByRole('navigation', { name: 'mode.nav_label' })).not.toBeInTheDocument()
       expect(screen.queryByRole('button', { name: 'mode.pipeline' })).not.toBeInTheDocument()
-      expect(screen.getByRole('heading', { level: 1, name: 'app.workbench_title' })).toBeInTheDocument()
+      expect(screen.getByRole('heading', { level: 1, name: 'app.unified_title' })).toBeInTheDocument()
       expect(within(screen.getByRole('main')).getByTestId('review-workbench')).toHaveAttribute('data-active', 'true')
-      expect(document.title).toBe('mode.workbench | Travel Marketing AI')
+      expect(document.title).toBe('mode.workbench | app.unified_title')
     } finally {
       window.history.replaceState({}, '', originalUrl)
     }
@@ -399,6 +420,7 @@ describe('App', () => {
       restoreConversation: vi.fn(),
       saveEvaluation: vi.fn(),
     })
+    window.history.replaceState({}, '', '/')
 
     render(<App />)
 
@@ -411,15 +433,376 @@ describe('App', () => {
     expect(main).toHaveFocus()
     expect(window.location.hash).toBe('')
 
+    // 主業務（審査）を先頭に置き、制作（旅行サンプル）は 2 番目
     const nav = screen.getByRole('navigation', { name: 'mode.nav_label' })
-    expect(within(nav).getByRole('button', { name: 'mode.pipeline' })).toHaveAttribute('aria-current', 'page')
-    expect(document.title).toBe('mode.pipeline | Travel Marketing AI')
-
-    fireEvent.click(within(nav).getByRole('button', { name: 'mode.workbench' }))
+    expect(within(nav).getAllByRole('button').map((button) => button.textContent)).toEqual(['mode.workbench', 'mode.pipeline'])
     expect(within(nav).getByRole('button', { name: 'mode.workbench' })).toHaveAttribute('aria-current', 'page')
-    expect(within(nav).getByRole('button', { name: 'mode.pipeline' })).not.toHaveAttribute('aria-current')
-    expect(document.title).toBe('mode.workbench | Travel Marketing AI')
-    expect(within(main).getByTestId('review-workbench')).toHaveAttribute('data-active', 'true')
+    expect(document.title).toBe('mode.workbench | app.unified_title')
+
+    fireEvent.click(within(nav).getByRole('button', { name: 'mode.pipeline' }))
+    expect(within(nav).getByRole('button', { name: 'mode.pipeline' })).toHaveAttribute('aria-current', 'page')
+    expect(within(nav).getByRole('button', { name: 'mode.workbench' })).not.toHaveAttribute('aria-current')
+    expect(document.title).toBe('mode.pipeline | app.unified_title')
+    // ビューを切り替えても製品名（h1）は変わらない
+    expect(screen.getByRole('heading', { level: 1, name: 'app.unified_title' })).toBeInTheDocument()
+    expect(within(main).getByTestId('review-workbench')).toHaveAttribute('data-active', 'false')
+  })
+
+  it('opens Review Workbench by default with the industry-neutral product title and a clean staff header', () => {
+    mockUseSSE.mockReturnValue({
+      state: buildState({}),
+      sendMessage: vi.fn(),
+      approve: vi.fn(),
+      reset: vi.fn(),
+      restoreVersion: vi.fn(),
+      updateSettings: vi.fn(),
+      restoreConversation: vi.fn(),
+      saveEvaluation: vi.fn(),
+    })
+    window.history.replaceState({}, '', '/')
+
+    render(<App />)
+
+    expect(screen.getByRole('heading', { level: 1, name: 'app.unified_title' })).toBeInTheDocument()
+    const workbench = within(screen.getByRole('main')).getByTestId('review-workbench')
+    expect(workbench).toHaveAttribute('data-active', 'true')
+    expect(workbench).toHaveAttribute('data-presenter-mode', 'false')
+    expect(document.title).toBe('mode.workbench | app.unified_title')
+    expect(document.title).not.toContain('Travel Marketing AI')
+    expect(screen.getByRole('button', { name: 'app.presenter.toggle' })).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.queryByRole('button', { name: 'app.architecture.open' })).not.toBeInTheDocument()
+    // 言語・テーマは表示設定パネルを開くまで並べない
+    expect(screen.queryByTestId('language-switcher')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('theme-toggle')).not.toBeInTheDocument()
+  })
+
+  it('reveals presenter-only controls when the Sales & Admin toggle is switched on', () => {
+    mockUseSSE.mockReturnValue({
+      state: buildState({}),
+      sendMessage: vi.fn(),
+      approve: vi.fn(),
+      reset: vi.fn(),
+      restoreVersion: vi.fn(),
+      updateSettings: vi.fn(),
+      restoreConversation: vi.fn(),
+      saveEvaluation: vi.fn(),
+    })
+    window.history.replaceState({}, '', '/')
+
+    render(<App />)
+
+    const toggle = screen.getByRole('button', { name: 'app.presenter.toggle' })
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'app.architecture.open' })).toBeInTheDocument()
+    expect(screen.getByTestId('review-workbench')).toHaveAttribute('data-presenter-mode', 'true')
+
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.queryByRole('button', { name: 'app.architecture.open' })).not.toBeInTheDocument()
+  })
+
+  it('starts in presenter mode from the ?demo=1 query parameter', () => {
+    mockUseSSE.mockReturnValue({
+      state: buildState({}),
+      sendMessage: vi.fn(),
+      approve: vi.fn(),
+      reset: vi.fn(),
+      restoreVersion: vi.fn(),
+      updateSettings: vi.fn(),
+      restoreConversation: vi.fn(),
+      saveEvaluation: vi.fn(),
+    })
+    window.history.replaceState({}, '', '/?demo=1')
+
+    render(<App />)
+
+    expect(screen.getByRole('button', { name: 'app.presenter.toggle' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'app.architecture.open' })).toBeInTheDocument()
+  })
+
+  it('keeps language and theme in a display settings disclosure that closes on Escape and outside click', () => {
+    const reset = vi.fn()
+    mockUseSSE.mockReturnValue({
+      state: buildState({ status: 'completed' }),
+      sendMessage: vi.fn(),
+      approve: vi.fn(),
+      reset,
+      restoreVersion: vi.fn(),
+      updateSettings: vi.fn(),
+      restoreConversation: vi.fn(),
+      saveEvaluation: vi.fn(),
+    })
+
+    render(<App />)
+
+    const trigger = screen.getByRole('button', { name: 'app.display_settings' })
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(trigger)
+    expect(trigger).toHaveAttribute('aria-expanded', 'true')
+    const panel = screen.getByRole('group', { name: 'app.display_settings' })
+    expect(within(panel).getByTestId('language-switcher')).toBeInTheDocument()
+    expect(within(panel).getByTestId('theme-toggle')).toBeInTheDocument()
+
+    // パネル内の Esc は閉じるだけで、完了後の Esc リセットへは伝播させない
+    fireEvent.keyDown(trigger, { key: 'Escape' })
+    expect(screen.queryByRole('group', { name: 'app.display_settings' })).not.toBeInTheDocument()
+    expect(trigger).toHaveFocus()
+    expect(reset).not.toHaveBeenCalled()
+
+    fireEvent.click(trigger)
+    fireEvent.pointerDown(screen.getByRole('main'))
+    expect(screen.queryByRole('group', { name: 'app.display_settings' })).not.toBeInTheDocument()
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+  })
+
+  it('hands the drafted plan off to the formal Review Workbench in one click', () => {
+    mockUseSSE.mockReturnValue({
+      state: buildState({
+        status: 'completed',
+        conversationId: 'conv-handoff',
+        textContents: [
+          { agent: 'marketing-plan-agent', content: '# **春の沖縄** キャンペーン\n\n## 概要\n家族向けの 3 泊 4 日プラン' },
+        ],
+        versions: [
+          {
+            textContents: [
+              { agent: 'marketing-plan-agent', content: '# **春の沖縄** キャンペーン\n\n## 概要\n家族向けの 3 泊 4 日プラン' },
+            ],
+            images: [],
+            toolEvents: [],
+            metrics: null,
+            evaluations: [],
+          },
+        ],
+        currentVersion: 1,
+        userMessages: ['沖縄の春プランを企画して'],
+      }),
+      sendMessage: vi.fn(),
+      approve: vi.fn(),
+      reset: vi.fn(),
+      startNewConversation: vi.fn(),
+      restoreVersion: vi.fn(),
+      updateSettings: vi.fn(),
+      restoreConversation: vi.fn(),
+      saveEvaluation: vi.fn(),
+    })
+
+    render(<App />)
+
+    expect(screen.queryByTestId('review-workbench')).not.toBeInTheDocument()
+    fireEvent.click(within(screen.getByTestId('tab-plan')).getByRole('button', { name: 'pipeline.handoff.button' }))
+
+    const workbench = screen.getByTestId('review-workbench')
+    expect(workbench).toHaveAttribute('data-active', 'true')
+    expect(within(screen.getByRole('navigation', { name: 'mode.nav_label' })).getByRole('button', { name: 'mode.workbench' }))
+      .toHaveAttribute('aria-current', 'page')
+    expect(workbench).toHaveAttribute('data-handoff-id', '1')
+    expect(workbench).toHaveAttribute('data-handoff-title', '春の沖縄 キャンペーン')
+    expect(workbench).toHaveAttribute('data-handoff-domain', 'travel')
+    expect(workbench).toHaveAttribute('data-handoff-source', 'pipeline.handoff.source_plan')
+    expect(screen.getByTestId('handoff-document').textContent).toBe('# **春の沖縄** キャンペーン\n\n## 概要\n家族向けの 3 泊 4 日プラン')
+
+    // ワークベンチが取り込んだら引き渡しペイロードを解放する
+    fireEvent.click(screen.getByRole('button', { name: 'mock-consume-handoff' }))
+    expect(workbench).toHaveAttribute('data-handoff-id', '')
+  })
+
+  it('hands brochure copy off to Review Workbench as clean readable text', () => {
+    mockUseSSE.mockReturnValue({
+      state: buildState({
+        status: 'completed',
+        conversationId: 'conv-brochure-handoff',
+        textContents: [
+          { agent: 'marketing-plan-agent', content: '# Plan v1' },
+          {
+            agent: 'brochure-gen-agent',
+            content_type: 'html',
+            content: '<html><head><title>Doc</title><style>.x{color:red}</style></head><body><h1>沖縄ブローシャ</h1><p>海と<br>空の  旅</p><ul><li>特典A</li><li>特典B</li></ul><script>alert(1)</script></body></html>',
+          },
+        ],
+        versions: [
+          {
+            textContents: [{ agent: 'marketing-plan-agent', content: '# Plan v1' }],
+            images: [],
+            toolEvents: [],
+            metrics: null,
+            evaluations: [],
+          },
+        ],
+        currentVersion: 1,
+        userMessages: ['沖縄'],
+      }),
+      sendMessage: vi.fn(),
+      approve: vi.fn(),
+      reset: vi.fn(),
+      startNewConversation: vi.fn(),
+      restoreVersion: vi.fn(),
+      updateSettings: vi.fn(),
+      restoreConversation: vi.fn(),
+      saveEvaluation: vi.fn(),
+    })
+
+    render(<App />)
+
+    fireEvent.click(within(screen.getByTestId('tab-brochure')).getByRole('button', { name: 'pipeline.handoff.brochure_button' }))
+
+    const workbench = screen.getByTestId('review-workbench')
+    expect(workbench).toHaveAttribute('data-active', 'true')
+    expect(workbench).toHaveAttribute('data-handoff-title', '沖縄ブローシャ')
+    expect(workbench).toHaveAttribute('data-handoff-source', 'pipeline.handoff.source_brochure')
+    expect(screen.getByTestId('handoff-document').textContent).toBe('沖縄ブローシャ\n海と\n空の 旅\n- 特典A\n- 特典B')
+  })
+
+  function mockCompletedPipelineWithBrochure(brochureHtml: string, reset = vi.fn()) {
+    mockUseSSE.mockReturnValue({
+      state: buildState({
+        status: 'completed',
+        conversationId: 'conv-brochure-edge',
+        textContents: [
+          { agent: 'marketing-plan-agent', content: '# 春の沖縄 キャンペーン\n\n家族向けプラン' },
+          { agent: 'brochure-gen-agent', content_type: 'html', content: brochureHtml },
+        ],
+        versions: [
+          {
+            textContents: [{ agent: 'marketing-plan-agent', content: '# 春の沖縄 キャンペーン\n\n家族向けプラン' }],
+            images: [],
+            toolEvents: [],
+            metrics: null,
+            evaluations: [],
+          },
+        ],
+        currentVersion: 1,
+        userMessages: ['沖縄'],
+      }),
+      sendMessage: vi.fn(),
+      approve: vi.fn(),
+      reset,
+      startNewConversation: vi.fn(),
+      restoreVersion: vi.fn(),
+      updateSettings: vi.fn(),
+      restoreConversation: vi.fn(),
+      saveEvaluation: vi.fn(),
+    })
+  }
+
+  it('keeps brochure table cells separated and SVG text, and flags visuals as text-only in the handoff label', () => {
+    mockCompletedPipelineWithBrochure(
+      '<html><body><h1>春の沖縄</h1><svg viewBox="0 0 10 10"><rect width="10" height="10"/><text x="0" y="5">今だけ</text></svg>'
+        + '<table><tr><th>泊数</th><th>割引</th></tr><tr><td>1</td><td>20% OFF</td></tr></table><img src="hero.png" alt="海"></body></html>',
+    )
+
+    render(<App />)
+
+    fireEvent.click(within(screen.getByTestId('tab-brochure')).getByRole('button', { name: 'pipeline.handoff.brochure_button' }))
+
+    const handoffText = screen.getByTestId('handoff-document').textContent
+    expect(handoffText).toBe('春の沖縄\n\n今だけ\n\n泊数 | 割引\n1 | 20% OFF')
+    expect(handoffText).not.toContain('120% OFF')
+    expect(screen.getByTestId('review-workbench')).toHaveAttribute('data-handoff-source', 'pipeline.handoff.source_brochure_visual')
+  })
+
+  it('warns visibly instead of handing off an image-only brochure with no extractable text', () => {
+    mockCompletedPipelineWithBrochure(
+      '<html><head><title></title></head><body><img src="hero.png" alt="海"><svg><rect width="10" height="10"/></svg><table><tr><td><img src="a.png"></td><td><img src="b.png"></td></tr></table><ul><li><img src="c.png"></li></ul></body></html>',
+    )
+
+    render(<App />)
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    fireEvent.click(within(screen.getByTestId('tab-brochure')).getByRole('button', { name: 'pipeline.handoff.brochure_button' }))
+
+    expect(within(screen.getByTestId('tab-brochure')).getByRole('alert')).toHaveTextContent('pipeline.handoff.brochure_empty')
+    expect(screen.queryByTestId('review-workbench')).not.toBeInTheDocument()
+    expect(within(screen.getByRole('navigation', { name: 'mode.nav_label' })).getByRole('button', { name: 'mode.pipeline' }))
+      .toHaveAttribute('aria-current', 'page')
+  })
+
+  it('ignores further handoff clicks until the pending handoff is consumed', () => {
+    mockCompletedPipelineWithBrochure('<html><body><h1>沖縄ブローシャ</h1><p>海の旅</p></body></html>')
+
+    render(<App />)
+
+    fireEvent.click(within(screen.getByTestId('tab-plan')).getByRole('button', { name: 'pipeline.handoff.button' }))
+    const workbench = screen.getByTestId('review-workbench')
+    expect(workbench).toHaveAttribute('data-handoff-id', '1')
+
+    // 審査完了前に制作画面へ戻っても、両方の送信ボタンは送信中のまま押せない
+    const nav = screen.getByRole('navigation', { name: 'mode.nav_label' })
+    fireEvent.click(within(nav).getByRole('button', { name: 'mode.pipeline' }))
+    const pendingPlanButton = within(screen.getByTestId('tab-plan')).getByRole('button', { name: 'pipeline.handoff.pending' })
+    const pendingBrochureButton = within(screen.getByTestId('tab-brochure')).getByRole('button', { name: 'pipeline.handoff.pending' })
+    expect(pendingPlanButton).toBeDisabled()
+    expect(pendingBrochureButton).toBeDisabled()
+    fireEvent.click(pendingPlanButton)
+    fireEvent.click(pendingBrochureButton)
+    expect(workbench).toHaveAttribute('data-handoff-id', '1')
+    expect(workbench).toHaveAttribute('data-handoff-title', '春の沖縄 キャンペーン')
+    expect(within(nav).getByRole('button', { name: 'mode.pipeline' })).toHaveAttribute('aria-current', 'page')
+
+    fireEvent.click(screen.getByRole('button', { name: 'mock-consume-handoff' }))
+    expect(workbench).toHaveAttribute('data-handoff-id', '')
+    fireEvent.click(within(screen.getByTestId('tab-brochure')).getByRole('button', { name: 'pipeline.handoff.brochure_button' }))
+    expect(workbench).toHaveAttribute('data-handoff-id', '2')
+    expect(workbench).toHaveAttribute('data-handoff-source', 'pipeline.handoff.source_brochure')
+  })
+
+  it('resets a completed pipeline on Escape only in Create mode when nothing else handled the key', () => {
+    const reset = vi.fn()
+    mockCompletedPipelineWithBrochure('<html><body><p>本文</p></body></html>', reset)
+    window.history.replaceState({}, '', '/')
+
+    render(<App />)
+
+    // 審査ワークベンチ表示中の Esc は、裏の制作会話を消さない
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+    expect(reset).not.toHaveBeenCalled()
+
+    fireEvent.click(within(screen.getByRole('navigation', { name: 'mode.nav_label' })).getByRole('button', { name: 'mode.pipeline' }))
+
+    // 他の要素が Esc を処理済み（defaultPrevented）の場合もリセットしない
+    const preventEscape = (event: KeyboardEvent) => event.preventDefault()
+    window.addEventListener('keydown', preventEscape, { capture: true })
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+    window.removeEventListener('keydown', preventEscape, { capture: true })
+    expect(reset).not.toHaveBeenCalled()
+
+    // 表示設定を開いている間もリセットしない
+    const trigger = screen.getByRole('button', { name: 'app.display_settings' })
+    fireEvent.click(trigger)
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+    expect(reset).not.toHaveBeenCalled()
+    fireEvent.click(trigger)
+
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+    expect(reset).toHaveBeenCalledTimes(1)
+  })
+
+  it('closes display settings when focus leaves the disclosure', () => {
+    mockUseSSE.mockReturnValue({
+      state: buildState({ status: 'idle' }),
+      sendMessage: vi.fn(),
+      approve: vi.fn(),
+      reset: vi.fn(),
+      restoreVersion: vi.fn(),
+      updateSettings: vi.fn(),
+      restoreConversation: vi.fn(),
+      saveEvaluation: vi.fn(),
+    })
+
+    render(<App />)
+
+    const trigger = screen.getByRole('button', { name: 'app.display_settings' })
+    fireEvent.click(trigger)
+    const panel = screen.getByRole('group', { name: 'app.display_settings' })
+
+    // パネル内へのフォーカス移動では閉じない
+    fireEvent.blur(trigger, { relatedTarget: within(panel).getByTestId('theme-toggle') })
+    expect(screen.getByRole('group', { name: 'app.display_settings' })).toBeInTheDocument()
+
+    fireEvent.blur(trigger, { relatedTarget: screen.getByRole('button', { name: 'app.presenter.toggle' }) })
+    expect(screen.queryByRole('group', { name: 'app.display_settings' })).not.toBeInTheDocument()
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
   })
 
   it('keeps the live pending version selected while a newer version is generating', () => {
@@ -798,7 +1181,7 @@ describe('App', () => {
     expect(screen.getByTestId('evaluation-panel')).toHaveAttribute('data-evaluations', '1')
   })
 
-  it('renders explicit workflow and preview header hints', () => {
+  it('keeps pipeline pane headers free of tutorial hint chips and hides evaluation tools for daily staff', () => {
     mockUseSSE.mockReturnValue({
       state: buildState({
         status: 'completed',
@@ -853,12 +1236,21 @@ describe('App', () => {
 
     render(<App />)
 
-    expect(screen.getByText('Progress hint')).toBeInTheDocument()
-    expect(screen.getByText('Approval hint')).toBeInTheDocument()
-    expect(screen.getByText('Rounds hint')).toBeInTheDocument()
-    expect(screen.getByText('Version hint')).toBeInTheDocument()
-    expect(screen.getByText('Plan hint')).toBeInTheDocument()
-    expect(screen.getByText('Assets hint')).toBeInTheDocument()
+    for (const key of [
+      'panel.workflow.subtitle',
+      'panel.workflow.hint.progress',
+      'panel.workflow.hint.approval',
+      'panel.workflow.hint.rounds',
+      'panel.preview.subtitle',
+      'panel.preview.hint.version',
+      'panel.preview.hint.plan',
+      'panel.preview.hint.assets',
+    ]) {
+      expect(screen.queryByText(key)).not.toBeInTheDocument()
+    }
+    // 評価記録がなく商談・管理モードでもなければ、評価タブと JSON 一括出力は出さない
+    expect(screen.queryByTestId('tab-evaluation')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'export.bundle' })).not.toBeInTheDocument()
   })
 
   it('passes voice capability gates to the Talk to start control', () => {
@@ -959,6 +1351,7 @@ describe('App', () => {
       restoreConversation: vi.fn(),
       saveEvaluation: vi.fn(),
     })
+    window.history.replaceState({}, '', '/?mode=pipeline&presenter=1')
 
     render(<App />)
 
@@ -966,6 +1359,8 @@ describe('App', () => {
       'data-query',
       '北海道プランを改善して\n\n価格を強く出しすぎないで',
     )
+    // 商談・管理モードでは評価記録がなくても評価タブと JSON 一括出力を出す
+    expect(screen.getByRole('button', { name: 'export.bundle' })).toBeInTheDocument()
   })
 
   it('sends evaluation refinements with explicit refine context', () => {

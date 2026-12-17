@@ -8,6 +8,8 @@ interface WorkbenchDomainTabsProps {
   onSelect: (domainId: string) => void
   ariaLabel: string
   tabId: (domainId: string) => string
+  /** タブが切り替える審査ペイン（tabpanel）の id。描画中のときだけ渡す */
+  panelId?: string
 }
 
 const HEX_COLOR = /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i
@@ -17,7 +19,14 @@ const HEX_COLOR = /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i
  * タブ選択は進行中の案件を切り替える副作用を持つため「選択は明示的な有効化 (Enter / Space / クリック)」とし、
  * 矢印キー・Home・End はフォーカス移動のみ行う。
  */
-export function WorkbenchDomainTabs({ domains, selectedDomainId, onSelect, ariaLabel, tabId }: WorkbenchDomainTabsProps) {
+export function WorkbenchDomainTabs({
+  domains,
+  selectedDomainId,
+  onSelect,
+  ariaLabel,
+  tabId,
+  panelId,
+}: WorkbenchDomainTabsProps) {
   const scrollerRef = useRef<HTMLDivElement>(null)
   const hasSelected = domains.some((d) => d.id === selectedDomainId)
 
@@ -89,6 +98,7 @@ export function WorkbenchDomainTabs({ domains, selectedDomainId, onSelect, ariaL
             type="button"
             role="tab"
             aria-selected={isSelected}
+            aria-controls={panelId}
             tabIndex={isSelected || (!hasSelected && index === 0) ? 0 : -1}
             onClick={() => onSelect(pack.id)}
             style={{ '--pack-accent': accent } as CSSProperties}

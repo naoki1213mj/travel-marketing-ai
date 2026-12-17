@@ -149,6 +149,15 @@ const findJsonBody = (suffix: string): Record<string, unknown> | undefined => {
   return call ? (JSON.parse(String((call[1] as RequestInit).body)) as Record<string, unknown>) : undefined
 }
 
+// 日常ビュー（Pack 選択 <select>）と商談ビュー（業種タブ）のどちらでも Pack 一覧の読込完了を待てる
+const waitForPacks = () => waitFor(() => expect(screen.getAllByText('社内提案レビュー').length).toBeGreaterThan(0))
+const loadSample = () => fireEvent.click(screen.getByRole('button', { name: 'workbench.intake.try_sample' }))
+const openMoreExports = () => fireEvent.click(screen.getByRole('button', { name: /その他の形式/ }))
+const openCaseMenu = () => fireEvent.click(screen.getByRole('button', { name: 'その他の操作' }))
+const findingCard = (findingId: string) => document.getElementById(`wb-finding-${findingId}`) as HTMLElement
+const openFindingEditor = (findingId: string) =>
+  fireEvent.click(within(findingCard(findingId)).getByRole('button', { name: '編集して採用' }))
+
 describe('ReviewWorkbench', () => {
   beforeEach(() => {
     mockFetch.mockReset()
@@ -204,12 +213,10 @@ describe('ReviewWorkbench', () => {
 
     render(<ReviewWorkbench t={t} />)
 
-    await waitFor(() => {
-      expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument()
-    })
+    await waitForPacks()
 
     // サンプル読込 -> 審査実行
-    fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+    loadSample()
     fireEvent.click(screen.getByText('workbench.action.run_review'))
 
     await waitFor(() => {
@@ -227,7 +234,8 @@ describe('ReviewWorkbench', () => {
       expect(screen.getByText('+Microsoft Foundry を導入します。')).toBeInTheDocument()
     })
 
-    // 認証付き fetch で Excel ダウンロードが実行されること
+    // 認証付き fetch で Excel ダウンロードが実行されること（監査用の他形式は「その他の形式」から選ぶ）
+    openMoreExports()
     fireEvent.click(screen.getByRole('button', { name: /Excel/i }))
     await waitFor(() => {
       const exportCall = mockFetch.mock.calls.find((call) => String(call[0]).includes('/export?format=xlsx'))
@@ -322,10 +330,10 @@ describe('ReviewWorkbench', () => {
       return new Response('{}', { status: 200 })
     })
 
-    render(<ReviewWorkbench t={t} />)
-    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+    render(<ReviewWorkbench t={t} presenterMode />)
+    await waitForPacks()
 
-    fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+    loadSample()
     fireEvent.click(screen.getByText('workbench.action.run_review'))
     await waitFor(() => expect(screen.getByText('REV-002')).toBeInTheDocument())
 
@@ -371,10 +379,10 @@ describe('ReviewWorkbench', () => {
       return new Response('{}', { status: 200 })
     })
 
-    const { container } = render(<ReviewWorkbench t={t} />)
-    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+    const { container } = render(<ReviewWorkbench t={t} presenterMode />)
+    await waitForPacks()
 
-    fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+    loadSample()
     const regInput = container.querySelector('input[type="file"][accept*=".pdf"]:not(.hidden)') as HTMLInputElement
     const policyFile = new File(['割引は10%まで'], 'policy.txt', { type: 'text/plain' })
     fireEvent.change(regInput, { target: { files: [policyFile] } })
@@ -390,7 +398,8 @@ describe('ReviewWorkbench', () => {
       expect(fd.get('regulation_file')).toBeTruthy()
     })
 
-    // 置換案を手動編集すると自動一括採用ボタンの対象から外れること
+    // 置換案を手動編集すると自動一括採用ボタンの対象から外れること（入力欄は「編集して採用」で開く）
+    openFindingEditor('REV-001')
     const repInput = screen.getByLabelText('REV-001 replacement')
     fireEvent.change(repInput, { target: { value: '手動編集済み名称' } })
     expect(screen.queryByRole('button', { name: /workbench\.action\.accept_auto_fixable/ })).not.toBeInTheDocument()
@@ -403,7 +412,7 @@ describe('ReviewWorkbench', () => {
         : undefined,
     )
 
-    render(<ReviewWorkbench t={t} />)
+    render(<ReviewWorkbench t={t} presenterMode />)
     await waitFor(() => expect(screen.getAllByRole('tab')).toHaveLength(6))
 
     for (const pack of PHASE3_DOMAINS.domains) {
@@ -416,7 +425,7 @@ describe('ReviewWorkbench', () => {
     }
 
     // 最後に選んだ Pack (real_estate) で審査が送信されること
-    fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+    loadSample()
     fireEvent.click(screen.getByText('workbench.action.run_review'))
     await waitFor(() => expect(findJsonBody('/api/workbench/cases')?.domain_id).toBe('real_estate'))
   })
@@ -470,9 +479,9 @@ describe('ReviewWorkbench', () => {
 
     try {
       render(<ReviewWorkbench t={templatedT} />)
-      await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+      await waitForPacks()
 
-      fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+      loadSample()
       fireEvent.click(screen.getByText('workbench.action.run_review'))
 
       const originalButton = await screen.findByRole('button', { name: 'Preserve format (.PPTX)' })
@@ -515,8 +524,8 @@ describe('ReviewWorkbench', () => {
     )
 
     render(<ReviewWorkbench t={t} />)
-    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
-    fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+    await waitForPacks()
+    loadSample()
     fireEvent.click(screen.getByText('workbench.action.run_review'))
 
     const noteToggle = await screen.findByRole('button', { name: /workbench\.export\.original_unavailable/ })
@@ -534,8 +543,8 @@ describe('ReviewWorkbench', () => {
         : undefined,
     )
 
-    render(<ReviewWorkbench t={t} />)
-    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+    render(<ReviewWorkbench t={t} presenterMode />)
+    await waitForPacks()
 
     const webIqToggle = screen.getByRole('button', { name: /workbench\.action\.web_iq_toggle/ })
     expect(webIqToggle).toHaveAttribute('aria-pressed', 'false')
@@ -545,7 +554,7 @@ describe('ReviewWorkbench', () => {
     expect(webIqToggle).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByText('workbench.webiq.notice')).toBeInTheDocument()
 
-    fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+    loadSample()
     fireEvent.click(screen.getByText('workbench.action.run_review'))
     await waitFor(() => expect(findJsonBody('/api/workbench/cases')).toBeTruthy())
     const body = findJsonBody('/api/workbench/cases')
@@ -565,15 +574,15 @@ describe('ReviewWorkbench', () => {
       return undefined
     })
 
-    const { container } = render(<ReviewWorkbench t={t} />)
-    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+    const { container } = render(<ReviewWorkbench t={t} presenterMode />)
+    await waitForPacks()
 
     expect(screen.queryByRole('combobox', { name: 'workbench.model.select_label' })).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /workbench\.action\.llm_toggle/ }))
 
     const modelSelect = screen.getByRole('combobox', { name: 'workbench.model.select_label' })
     expect(modelSelect).toHaveValue('gpt-5-4-mini')
-    expect(screen.getAllByRole('option')).toHaveLength(4)
+    expect(within(modelSelect).getAllByRole('option')).toHaveLength(4)
     expect(
       screen.getByRole('option', { name: 'Microsoft-Decision-1.1 · workbench.model.role.decision_specialist' }),
     ).toBeInTheDocument()
@@ -582,7 +591,7 @@ describe('ReviewWorkbench', () => {
     ).toBeInTheDocument()
 
     fireEvent.change(modelSelect, { target: { value: 'Microsoft-Decision-1.1' } })
-    fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+    loadSample()
     fireEvent.click(screen.getByText('workbench.action.run_review'))
 
     await waitFor(() => expect(findJsonBody('/api/workbench/cases')).toBeTruthy())
@@ -638,8 +647,8 @@ describe('ReviewWorkbench Phase 3 hardening', () => {
       return undefined
     })
 
-    const { container } = render(<ReviewWorkbench t={t} />)
-    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+    const { container } = render(<ReviewWorkbench t={t} presenterMode />)
+    await waitForPacks()
 
     const docInput = container.querySelector('input[type="file"].hidden') as HTMLInputElement
     fireEvent.change(docInput, { target: { files: [new File(['pptx-bytes'], 'deck.pptx')] } })
@@ -714,8 +723,8 @@ describe('ReviewWorkbench Phase 3 hardening', () => {
 
     try {
       render(<ReviewWorkbench t={t} />)
-      await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
-      fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+      await waitForPacks()
+      loadSample()
       fireEvent.click(screen.getByText('workbench.action.run_review'))
 
       fireEvent.click(await screen.findByRole('button', { name: /workbench\.export\.original_button/ }))
@@ -723,12 +732,14 @@ describe('ReviewWorkbench Phase 3 hardening', () => {
       const originalCall = mockFetch.mock.calls.find((c) => String(c[0]).includes('/export?format=original'))
       expect(String(originalCall?.[0])).toContain('expected_revision=2')
 
-      // 採否の更新中は全出力ボタンを無効化
+      // 採否の更新中は全出力ボタンを無効化（「その他の形式」の中の監査用出力も含む）
       fireEvent.click(screen.getByText('workbench.decision.accept'))
       await waitFor(() => expect(mockFetch.mock.calls.some((c) => String(c[0]).includes('/findings/REV-001'))).toBe(true))
+      openMoreExports()
       expect(screen.getByRole('button', { name: /Excel/ })).toBeDisabled()
-      expect(screen.getByRole('button', { name: 'MD' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: /Markdown/ })).toBeDisabled()
       expect(screen.getByRole('button', { name: /workbench\.export\.original_button/ })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'workbench.export.redline_button' })).toBeDisabled()
 
       // リビジョンが進んだら旧リビジョンの書式維持サマリは表示しない
       releasePatch()
@@ -773,8 +784,8 @@ describe('ReviewWorkbench Phase 3 hardening', () => {
     })
 
     render(<ReviewWorkbench t={t} />)
-    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
-    fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+    await waitForPacks()
+    loadSample()
     fireEvent.click(screen.getByText('workbench.action.run_review'))
     const approveOpener = await screen.findByRole('button', { name: /workbench\.approval\.button/ })
 
@@ -824,8 +835,8 @@ describe('ReviewWorkbench Phase 3 hardening', () => {
     )
 
     render(<ReviewWorkbench t={t} />)
-    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
-    fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+    await waitForPacks()
+    loadSample()
     fireEvent.click(screen.getByText('workbench.action.run_review'))
 
     const sources = await screen.findByRole('list', { name: 'workbench.evidence.sources_label' })
@@ -862,8 +873,8 @@ describe('ReviewWorkbench Phase 3 hardening', () => {
 
     try {
       render(<ReviewWorkbench t={templatedT} />)
-      await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
-      fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+      await waitForPacks()
+      loadSample()
       fireEvent.click(screen.getByText('workbench.action.run_review'))
       await screen.findByText('REV-002')
       const firstCard = document.getElementById('wb-finding-REV-001') as HTMLElement
@@ -893,6 +904,10 @@ describe('ReviewWorkbench Phase 3 hardening', () => {
       expect(firstCard).toHaveAttribute('aria-current', 'true')
       fireEvent.keyDown(document.body, { key: 'ArrowDown', altKey: true })
       expect(secondCard).toHaveAttribute('aria-current', 'true')
+      // 入力欄は「編集して採用」で開き、入力中の j/k は指摘移動に使わない
+      expect(screen.queryByLabelText('REV-002 comment')).not.toBeInTheDocument()
+      openFindingEditor('REV-002')
+      expect(secondCard).toHaveAttribute('aria-current', 'true')
       fireEvent.keyDown(screen.getByLabelText('REV-002 comment'), { key: 'k' })
       expect(secondCard).toHaveAttribute('aria-current', 'true')
     } finally {
@@ -908,7 +923,7 @@ describe('ReviewWorkbench Phase 3 hardening', () => {
     )
 
     render(<ReviewWorkbench t={t} />)
-    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+    await waitForPacks()
     const pane = screen.getByLabelText('workbench.document.label').closest('section') as HTMLElement
     const transfer = (files: File[]) => ({ files, types: ['Files'], dropEffect: 'none' })
 
@@ -1002,8 +1017,8 @@ describe('ReviewWorkbench Phase 3.5 practitioner upgrades', () => {
 
     try {
       render(<ReviewWorkbench t={templatedT} />)
-      await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
-      fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+      await waitForPacks()
+      loadSample()
       fireEvent.click(screen.getByText('workbench.action.run_review'))
 
       // 原本バイナリのないテキスト案件でも Word 赤入れは出力できる
@@ -1066,14 +1081,16 @@ describe('ReviewWorkbench Phase 3.5 practitioner upgrades', () => {
     )
 
     render(<ReviewWorkbench t={templatedT} />)
-    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
-    fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+    await waitForPacks()
+    loadSample()
     fireEvent.click(screen.getByText('workbench.action.run_review'))
 
     const strip = await screen.findByRole('group', { name: 'workbench.coverage.label' })
     expect(strip).toHaveTextContent('21/24 pages read')
     expect(strip).toHaveTextContent('3 image-only pages skipped')
-    expect(strip).toHaveTextContent('auto 3 / manual 2')
+    // 手動確認の件数は折りたたみ中も要約行のピルで必ず見える（内訳は詳細に移して重複表示しない）
+    expect(within(strip).getByRole('button', { name: '手動確認 2 件' })).toBeInTheDocument()
+    expect(strip).not.toHaveTextContent('auto 3 / manual 2')
     expect(within(strip).queryByText(exclusion)).not.toBeInTheDocument()
     // 修正版がまだないため 2 稿目の再チェックは出さない
     expect(screen.queryByRole('button', { name: 'workbench.action.recheck_revised' })).not.toBeInTheDocument()
@@ -1084,6 +1101,7 @@ describe('ReviewWorkbench Phase 3.5 practitioner upgrades', () => {
     expect(toggle).toHaveAttribute('aria-expanded', 'true')
     expect(within(strip).getByText(exclusion)).toBeInTheDocument()
     expect(within(strip).getByText('PDF 原本への直接書き戻しは非対応です')).toBeInTheDocument()
+    expect(strip).toHaveTextContent('auto 3 / manual 2')
 
     const checklist = within(strip).getByRole('list', { name: 'Manual checklist (2)' })
     const items = within(checklist).getAllByRole('listitem')
@@ -1135,8 +1153,12 @@ describe('ReviewWorkbench Phase 3.5 practitioner upgrades', () => {
 
     render(<ReviewWorkbench t={templatedT} />)
     const recent = await screen.findByLabelText('workbench.recent.label')
+    // 反映済み案件では独自規程の切替が主操作から外れるため、開いていたドロワーを残さない
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.action.custom_reg' }))
+    expect(screen.getByLabelText('workbench.custom_reg.label')).toBeInTheDocument()
     fireEvent.change(recent, { target: { value: 'case-123' } })
     await screen.findByText('+Microsoft Foundry を導入します。')
+    expect(screen.queryByLabelText('workbench.custom_reg.label')).not.toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'workbench.action.recheck_revised' }))
     const banner = await screen.findByRole('group', { name: 'workbench.recheck.label' })
@@ -1188,33 +1210,54 @@ describe('ReviewWorkbench Phase 3.5 practitioner upgrades', () => {
 
     try {
       render(
-        <ReviewWorkbench t={templatedT} onActiveCaseChange={onActiveCaseChange} onOpenArchitecture={onOpenArchitecture} />,
+        <ReviewWorkbench
+          t={templatedT}
+          presenterMode
+          onActiveCaseChange={onActiveCaseChange}
+          onOpenArchitecture={onOpenArchitecture}
+        />,
       )
-      await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
-      fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+      await waitForPacks()
+      loadSample()
       fireEvent.click(screen.getByText('workbench.action.run_review'))
       await screen.findByText('REV-001')
       await waitFor(() => expect(onActiveCaseChange).toHaveBeenLastCalledWith(expect.objectContaining({ case_id: 'case-123' })))
 
-      // 根拠ソース欄から構成図（今回の判定経路）を開ける
+      // 根拠ソース欄から構成図（今回の判定経路）を開ける（商談モードのみ）
       fireEvent.click(screen.getByRole('button', { name: 'workbench.evidence.open_architecture' }))
       expect(onOpenArchitecture).toHaveBeenCalledTimes(1)
 
-      const deleteButton = screen.getByRole('button', { name: 'workbench.action.delete_case' })
-      fireEvent.click(deleteButton)
+      // 破壊的な削除は「新規案件」の隣ではなく「⋯」メニューの中にある
+      expect(screen.queryByRole('button', { name: 'workbench.action.delete_case' })).not.toBeInTheDocument()
+      openCaseMenu()
+      fireEvent.click(screen.getByRole('button', { name: 'workbench.action.delete_case' }))
       expect(confirmSpy).toHaveBeenLastCalledWith('Delete 提案書ドラフト permanently?')
       expect(deleteCalls()).toHaveLength(0)
       expect(screen.getByText('REV-001')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'その他の操作' })).toHaveFocus()
 
-      fireEvent.click(deleteButton)
+      openCaseMenu()
+      fireEvent.click(screen.getByRole('button', { name: 'workbench.action.delete_case' }))
       await waitFor(() => expect(screen.queryByText('REV-001')).not.toBeInTheDocument())
       expect(deleteCalls()).toHaveLength(1)
       expect(String(deleteCalls()[0][0])).toMatch(/\/api\/workbench\/cases\/case-123$/)
       expect((deleteCalls()[0][1] as RequestInit).headers).toMatchObject({ Authorization: 'Bearer test-token' })
       expect(screen.getByRole('status')).toHaveTextContent('Deleted 提案書ドラフト. Original removed.')
+      // 読み上げ専用の領域だけでなく、晴眼の利用者にも見える削除の受領バナーを出す（閉じられる）
+      const visibleReceipts = screen
+        .getAllByText('Deleted 提案書ドラフト. Original removed.')
+        .filter((el) => !el.closest('.visually-hidden'))
+      expect(visibleReceipts).toHaveLength(1)
+      fireEvent.click(screen.getByRole('button', { name: 'お知らせを閉じる' }))
+      expect(
+        screen
+          .queryAllByText('Deleted 提案書ドラフト. Original removed.')
+          .filter((el) => !el.closest('.visually-hidden')),
+      ).toHaveLength(0)
       // 削除済み案件の原稿を画面に残さず、一覧も再取得する
       expect(screen.getByLabelText('workbench.document.label')).toHaveValue('')
       expect(screen.queryByRole('button', { name: 'workbench.action.delete_case' })).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'その他の操作' })).not.toBeInTheDocument()
       expect(onActiveCaseChange).toHaveBeenLastCalledWith(null)
       const deleteIndex = mockFetch.mock.calls.findIndex((c) => (c[1] as RequestInit | undefined)?.method === 'DELETE')
       expect(
@@ -1245,8 +1288,8 @@ describe('ReviewWorkbench Phase 4 UI', () => {
     const packListCalls = () =>
           mockFetch.mock.calls.filter((c) => String(c[0]).endsWith('/api/workbench/pack-studio/packs'))
 
-    render(<ReviewWorkbench t={t} />)
-    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
+    render(<ReviewWorkbench t={t} presenterMode />)
+    await waitForPacks()
     expect(document.querySelector('dialog')).toBeNull()
     expect(document.querySelector('input[type="file"][hidden]')).toBeNull()
     expect(packListCalls()).toHaveLength(0)
@@ -1283,8 +1326,8 @@ describe('ReviewWorkbench Phase 4 UI', () => {
     })
 
     render(<ReviewWorkbench t={templatedT} />)
-    await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toBeInTheDocument())
-    fireEvent.click(screen.getAllByText('workbench.action.load_sample')[0])
+    await waitForPacks()
+    loadSample()
     fireEvent.click(screen.getByText('workbench.action.run_review'))
     await screen.findByText('REV-001')
 
@@ -1293,6 +1336,7 @@ describe('ReviewWorkbench Phase 4 UI', () => {
     expect(visualTab).toHaveAttribute('aria-pressed', 'true')
     const visual = screen.getByTestId('wb-visual-document')
 
+    openFindingEditor('REV-001')
     fireEvent.change(screen.getByLabelText('REV-001 replacement'), { target: { value: drafted } })
     fireEvent.click(within(visual).getByRole('button', { name: /Azure AI Foundry\s*REV-001/ }))
     const strip = within(visual).getByRole('group', { name: /REV-001/ })
@@ -1327,7 +1371,7 @@ describe('ReviewWorkbench Phase 4 UI', () => {
           return undefined
     })
 
-    render(<ReviewWorkbench t={t} />)
+    render(<ReviewWorkbench t={t} presenterMode />)
     await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toHaveAttribute('aria-selected', 'true'))
     expect(screen.getByText('SE・営業 · v1.0.0')).toBeInTheDocument()
 
@@ -1358,15 +1402,451 @@ describe('ReviewWorkbench Phase 4 UI', () => {
     try {
           render(<ReviewWorkbench t={t} />)
           const signIn = await screen.findByRole('button', { name: 'workbench.auth.sign_in' })
-          expect(screen.queryByRole('tab', { name: /自社広告 Pack/ })).not.toBeInTheDocument()
+          expect(screen.queryByRole('option', { name: /自社広告 Pack/ })).not.toBeInTheDocument()
+          // 未サインインでも常設の赤い警告バーは出さず、控えめなサインイン導線だけを出す
+          expect(screen.queryByRole('alert')).not.toBeInTheDocument()
 
           fireEvent.click(signIn)
-          expect(await screen.findByRole('tab', { name: /自社広告 Pack/ })).toBeInTheDocument()
+          expect(await screen.findByRole('option', { name: /自社広告 Pack/ })).toBeInTheDocument()
           expect(screen.queryByRole('button', { name: 'workbench.auth.sign_in' })).not.toBeInTheDocument()
           // 既存の選択は維持し、サインインで別の Pack へ勝手に切り替えない
-          expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toHaveAttribute('aria-selected', 'true')
+          expect(screen.getByRole('combobox', { name: 'workbench.domains.label' })).toHaveValue('proposal_review')
     } finally {
           vi.mocked(getDelegatedApiAuth).mockImplementation(async () => SIGNED_IN_AUTH)
     }
+  })
+})
+
+const createCaseCalls = () =>
+  mockFetch.mock.calls.filter(
+    (c) => String(c[0]).endsWith('/api/workbench/cases') && (c[1] as RequestInit | undefined)?.method === 'POST',
+  )
+
+describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
+  beforeEach(() => {
+    mockFetch.mockReset()
+  })
+
+  it('keeps the daily view to the core review flow while never hiding coverage and manual-check warnings', async () => {
+    const coveredCase = {
+      ...SAMPLE_CASE,
+      domain_id: 'travel',
+      source_filename: 'brochure.pdf',
+      unverified_custom_rules: ['第12条 申込金の返金条件を明示すること', '第48条 写真はイメージである旨を併記すること'],
+      coverage: {
+        source_format: 'pdf',
+        source_size_bytes: 20480,
+        total_chars: 1200,
+        total_lines: 80,
+        unit_label: 'ページ',
+        total_units: 24,
+        extracted_units: 20,
+        empty_or_image_only_units: 4,
+        preserved_original_available: false,
+        preserved_original_reason: '',
+        custom_rule_total: 5,
+        custom_rule_auto_evaluated: 3,
+        custom_rule_manual_count: 2,
+        exclusions: [],
+      },
+    }
+    const templates: Record<string, string> = {
+      'workbench.coverage.image_only': '画像のみ {n} {unit}対象外',
+      'workbench.coverage.unit.pdf': 'ページ',
+      'workbench.coverage.manual_title': '手動確認チェックリスト（{n} 条）',
+    }
+    const templatedT = (key: string) => templates[key] ?? key
+    mockWorkbenchApi(PHASE3_DOMAINS, (url, init) =>
+      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+        ? new Response(JSON.stringify({ case: coveredCase }), { status: 201 })
+        : undefined,
+    )
+
+    render(<ReviewWorkbench t={templatedT} onOpenArchitecture={vi.fn()} />)
+    await waitForPacks()
+
+    // 商談・管理者向けのツールと常設の赤いサインイン警告は日常ビューに出さない
+    expect(screen.queryAllByRole('tab')).toHaveLength(0)
+    for (const name of [
+      'workbench.action.pack_studio',
+      'workbench.action.benchmark',
+      'workbench.action.roi',
+      'workbench.action.llm_toggle',
+      'workbench.action.web_iq_toggle',
+      '3分デモ台本・URL',
+      'Azure 構成図',
+      '商談・管理ツール',
+    ]) {
+      expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+    }
+    expect(screen.queryByRole('combobox', { name: 'workbench.model.select_label' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'workbench.auth.sign_in' })).not.toBeInTheDocument()
+
+    // Pack は 1 行ヘッダーのコンパクトな選択で切り替える
+    const packSelect = screen.getByRole('combobox', { name: 'workbench.domains.label' })
+    expect(within(packSelect).getAllByRole('option')).toHaveLength(6)
+    fireEvent.change(packSelect, { target: { value: 'travel' } })
+    expect(packSelect).toHaveValue('travel')
+
+    // 原稿が空の間はドロップ欄が取込を担うため、ヘッダーにファイル取込を重複させない
+    expect(screen.queryByRole('button', { name: 'workbench.action.upload_file' })).not.toBeInTheDocument()
+    loadSample()
+    expect(screen.getByRole('button', { name: 'workbench.action.upload_file' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.action.run_review' }))
+    await screen.findByText('REV-001')
+    expect(findJsonBody('/api/workbench/cases')?.domain_id).toBe('travel')
+
+    // 審査後の主操作は再審査。削除は「新規案件」の隣に置かない
+    expect(screen.getByRole('button', { name: 'workbench.action.rerun_review' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'workbench.action.new_case' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'workbench.action.delete_case' })).not.toBeInTheDocument()
+
+    // 要約 1 行でも、審査対象外ページと手動確認の件数は折りたたまずに見せ、押すとチェックリストを開く
+    const coverageGroup = screen.getByRole('group', { name: 'workbench.coverage.label' })
+    const imageOnlyPill = within(coverageGroup).getByRole('button', { name: '画像のみ 4 ページ対象外' })
+    const manualPill = within(coverageGroup).getByRole('button', { name: '手動確認 2 件' })
+    expect(within(coverageGroup).queryByRole('list', { name: '手動確認チェックリスト（2 条）' })).not.toBeInTheDocument()
+    fireEvent.click(manualPill)
+    expect(within(coverageGroup).getAllByRole('listitem')).toHaveLength(2)
+    expect(within(coverageGroup).getByRole('list', { name: '手動確認チェックリスト（2 条）' })).toBeInTheDocument()
+    expect(imageOnlyPill).toHaveAttribute('aria-expanded', 'true')
+
+    // 指摘カードは日本語の重要度・修正案のプレビューを示し、入力欄は「編集して採用」で開く
+    const card = findingCard('REV-001')
+    expect(within(card).getByText('注意')).toBeInTheDocument()
+    expect(card).not.toHaveTextContent('MEDIUM')
+    expect(within(card).getByText('REV-001')).toBeInTheDocument()
+    expect(card).toHaveTextContent('→ Microsoft Foundry')
+    expect(within(card).queryByLabelText('REV-001 replacement')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'workbench.evidence.open_architecture' })).not.toBeInTheDocument()
+    const editToggle = within(card).getByRole('button', { name: '編集して採用' })
+    expect(editToggle).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(editToggle)
+    expect(editToggle).toHaveAttribute('aria-expanded', 'true')
+    expect(within(card).getByLabelText('REV-001 replacement')).toHaveValue('Microsoft Foundry')
+
+    // 出力は主要形式だけを常時表示し、他形式は「その他の形式」にまとめる（Esc・外側クリックで閉じる）
+    expect(screen.getByRole('button', { name: 'workbench.export.redline_button' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Excel/ })).not.toBeInTheDocument()
+    const moreTrigger = screen.getByRole('button', { name: /その他の形式/ })
+    fireEvent.click(moreTrigger)
+    expect(moreTrigger).toHaveAttribute('aria-expanded', 'true')
+    for (const name of ['Excel 指摘対応表', 'Word 審査記録', '報告 PPTX', 'Markdown']) {
+      expect(screen.getByRole('button', { name })).toBeInTheDocument()
+    }
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+    expect(screen.queryByRole('button', { name: 'Excel 指摘対応表' })).not.toBeInTheDocument()
+    expect(moreTrigger).toHaveFocus()
+    fireEvent.click(moreTrigger)
+    fireEvent.pointerDown(document.body)
+    expect(screen.queryByRole('button', { name: 'Excel 指摘対応表' })).not.toBeInTheDocument()
+  })
+
+  it('reveals every sales / SE tool in presenter mode, starts an industry demo from the 3-minute guide, and closes presenter drawers when leaving it', async () => {
+    const onOpenArchitecture = vi.fn()
+    mockWorkbenchApi(PHASE3_DOMAINS)
+
+    const { rerender } = render(<ReviewWorkbench t={t} presenterMode onOpenArchitecture={onOpenArchitecture} />)
+    await waitFor(() => expect(screen.getAllByRole('tab')).toHaveLength(6))
+
+    const toolsToggle = screen.getByRole('button', { name: '商談・管理ツール' })
+    expect(toolsToggle).toHaveAttribute('aria-expanded', 'true')
+    for (const name of [
+      'workbench.action.pack_studio',
+      'workbench.action.benchmark',
+      'workbench.action.roi',
+      'workbench.action.llm_toggle',
+      'workbench.action.web_iq_toggle',
+      'workbench.action.foundry_settings',
+      '3分デモ台本・URL',
+      'Azure 構成図',
+    ]) {
+      expect(screen.getByRole('button', { name })).toBeInTheDocument()
+    }
+    // 業種タブは審査ペイン（tabpanel）を制御する
+    const selectedTab = screen.getByRole('tab', { name: '社内提案レビュー' })
+    const panel = screen.getByRole('tabpanel')
+    expect(panel).toHaveAttribute('aria-labelledby', selectedTab.id)
+    expect(selectedTab).toHaveAttribute('aria-controls', panel.id)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Azure 構成図' }))
+    expect(onOpenArchitecture).toHaveBeenCalledTimes(1)
+
+    // 3 分デモ台本から業種を選んで「今すぐ開始」→ Pack 選択とサンプル読込まで 1 クリックで進む
+    fireEvent.click(screen.getByRole('button', { name: '3分デモ台本・URL' }))
+    const guide = screen.getByRole('dialog', { name: '3 分デモ台本・顧客共有 URL' })
+    expect(guide).toHaveAttribute('open')
+    fireEvent.click(within(guide).getByRole('radio', { name: '不動産' }))
+    fireEvent.click(within(guide).getByRole('button', { name: 'この業種のデモを今すぐ開始' }))
+    expect(screen.queryByRole('dialog', { name: '3 分デモ台本・顧客共有 URL' })).not.toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: '不動産広告' })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByLabelText('workbench.document.label')).toHaveValue('不動産広告 の審査対象原稿')
+    expect(screen.getByRole('button', { name: 'workbench.action.run_review' })).toHaveFocus()
+
+    // 商談・管理ツールは折りたためる
+    fireEvent.click(toolsToggle)
+    expect(toolsToggle).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryAllByRole('tab')).toHaveLength(0)
+    expect(screen.queryByRole('tabpanel')).not.toBeInTheDocument()
+    fireEvent.click(toolsToggle)
+
+    // 商談モードを抜けたら、開いていた商談・管理者向けドロワーは閉じ、戻しても再表示しない
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.action.roi' }))
+    expect(screen.getByText('workbench.roi.title')).toBeInTheDocument()
+    rerender(<ReviewWorkbench t={t} presenterMode={false} onOpenArchitecture={onOpenArchitecture} />)
+    expect(screen.queryByText('workbench.roi.title')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '商談・管理ツール' })).not.toBeInTheDocument()
+    rerender(<ReviewWorkbench t={t} presenterMode onOpenArchitecture={onOpenArchitecture} />)
+    expect(screen.queryByText('workbench.roi.title')).not.toBeInTheDocument()
+  })
+
+  it('auto-creates and reviews each handed-off draft exactly once, opens the visual redline, and reports consumption', async () => {
+    const onHandoffConsumed = vi.fn()
+    mockWorkbenchApi(PHASE3_DOMAINS, (url, init) => {
+      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { domain_id: string; title: string }
+        return new Response(
+          JSON.stringify({
+            case: { ...SAMPLE_CASE, case_id: `case-${body.domain_id}`, domain_id: body.domain_id, title: body.title },
+          }),
+          { status: 201 },
+        )
+      }
+      return undefined
+    })
+    const handoff = { id: 7, title: '沖縄ファミリーツアー企画書', document: '最安値保証！絶対安全な沖縄ツアー' }
+
+    const { rerender } = render(
+      <ReviewWorkbench t={t} handoffDocument={handoff} onHandoffConsumed={onHandoffConsumed} />,
+    )
+
+    expect(await screen.findByText('企画書制作テンプレートより引き継ぎ — 正式審査を完了しました')).toBeInTheDocument()
+    expect(onHandoffConsumed).toHaveBeenCalledTimes(1)
+    expect(onHandoffConsumed).toHaveBeenLastCalledWith(7)
+    expect(createCaseCalls()).toHaveLength(1)
+    expect(findJsonBody('/api/workbench/cases')).toMatchObject({
+      domain_id: 'travel',
+      title: '沖縄ファミリーツアー企画書',
+      document: '最安値保証！絶対安全な沖縄ツアー',
+      custom_regulations: '',
+      auto_review: true,
+      enable_llm_review: false,
+      enable_web_iq: false,
+    })
+    // 赤入れをすぐ見せるため、引き継ぎ直後はビジュアル赤入れを開く
+    expect(screen.getByRole('button', { name: 'workbench.tab.visual' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByTestId('wb-visual-document')).toBeInTheDocument()
+    expect(findingCard('REV-001')).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'workbench.domains.label' })).toHaveValue('travel'))
+
+    // 同じ ID の再送（再描画）では二重に審査しない
+    rerender(<ReviewWorkbench t={t} handoffDocument={{ ...handoff }} onHandoffConsumed={onHandoffConsumed} />)
+    rerender(<ReviewWorkbench t={t} handoffDocument={null} onHandoffConsumed={onHandoffConsumed} />)
+    expect(createCaseCalls()).toHaveLength(1)
+    expect(onHandoffConsumed).toHaveBeenCalledTimes(1)
+
+    // 新しい ID の引き継ぎは、指定の Pack と引き継ぎ元ラベルで改めて審査する
+    rerender(
+      <ReviewWorkbench
+        t={t}
+        handoffDocument={{
+          id: 8,
+          title: '春の販促ブローシャ',
+          document: '業界No.1 の保湿力！',
+          domainId: 'retail_cpg',
+          sourceLabel: '販促ブローシャ制作より引き継ぎ',
+        }}
+        onHandoffConsumed={onHandoffConsumed}
+      />,
+    )
+    expect(await screen.findByText('販促ブローシャ制作より引き継ぎ — 正式審査を完了しました')).toBeInTheDocument()
+    expect(createCaseCalls()).toHaveLength(2)
+    expect(JSON.parse(String((createCaseCalls()[1][1] as RequestInit).body))).toMatchObject({
+      domain_id: 'retail_cpg',
+      title: '春の販促ブローシャ',
+    })
+    expect(onHandoffConsumed).toHaveBeenCalledTimes(2)
+    expect(onHandoffConsumed).toHaveBeenLastCalledWith(8)
+    expect(screen.getByRole('combobox', { name: 'workbench.domains.label' })).toHaveValue('retail_cpg')
+  })
+
+  it('stages a handoff non-destructively: asks before replacing unsaved input, locks intake in flight, and keeps everything on failure', async () => {
+    const onHandoffConsumed = vi.fn()
+    let releaseCreate: () => void = () => undefined
+    const createGate = new Promise<void>((resolve) => {
+      releaseCreate = resolve
+    })
+    mockFetch.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/api/domains')) return new Response(JSON.stringify(PHASE3_DOMAINS), { status: 200 })
+      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+        await createGate
+        return new Response(JSON.stringify({ detail: '審査 API が一時的に利用できません' }), { status: 503 })
+      }
+      if (url.endsWith('/api/workbench/cases')) return new Response(JSON.stringify({ cases: [] }), { status: 200 })
+      return new Response('{}', { status: 200 })
+    })
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+
+    try {
+      const { rerender } = render(<ReviewWorkbench t={t} onHandoffConsumed={onHandoffConsumed} />)
+      await waitForPacks()
+      const docField = screen.getByLabelText('workbench.document.label')
+      fireEvent.change(docField, { target: { value: '入力中の自分の原稿' } })
+      fireEvent.click(screen.getByRole('button', { name: 'workbench.action.custom_reg' }))
+      const regField = screen.getByLabelText('workbench.custom_reg.label')
+      fireEvent.change(regField, { target: { value: '自社独自の表記ルール' } })
+
+      // 1) 未保存の入力がある状態で取りやめたら、何も送らず入力をそのまま残す
+      rerender(
+        <ReviewWorkbench
+          t={t}
+          handoffDocument={{ id: 21, title: '取りやめる企画書', document: '取りやめる原稿' }}
+          onHandoffConsumed={onHandoffConsumed}
+        />,
+      )
+      await waitFor(() => expect(onHandoffConsumed).toHaveBeenCalledWith(21))
+      expect(confirmSpy).toHaveBeenCalledWith(
+        '未保存の編集・入力内容があります。制作画面からの引き継ぎ原稿で新しい審査案件を作成しますか？',
+      )
+      expect(createCaseCalls()).toHaveLength(0)
+      expect(docField).toHaveValue('入力中の自分の原稿')
+      expect(regField).toHaveValue('自社独自の表記ルール')
+
+      // 2) 承諾後も API が成功するまでは入力を書き換えず、実行中は入力・Pack 切替・審査操作をロックする
+      rerender(
+        <ReviewWorkbench
+          t={t}
+          handoffDocument={{ id: 22, title: '沖縄ファミリーツアー企画書', document: '最安値保証！絶対安全な沖縄ツアー' }}
+          onHandoffConsumed={onHandoffConsumed}
+        />,
+      )
+      await waitFor(() => expect(createCaseCalls()).toHaveLength(1))
+      expect(confirmSpy).toHaveBeenCalledTimes(2)
+      expect(screen.getByText('企画書制作テンプレートより引き継ぎ — 正式審査を実行中…')).toBeInTheDocument()
+      expect(docField).toHaveValue('入力中の自分の原稿')
+      expect(regField).toHaveValue('自社独自の表記ルール')
+      expect(docField).toBeDisabled()
+      expect(regField).toBeDisabled()
+      expect(screen.getByRole('combobox', { name: 'workbench.domains.label' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'workbench.action.run_review' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'workbench.intake.try_sample' })).toBeDisabled()
+      expect(onHandoffConsumed).toHaveBeenCalledTimes(1)
+      expect(findJsonBody('/api/workbench/cases')).toMatchObject({
+        domain_id: 'travel',
+        document: '最安値保証！絶対安全な沖縄ツアー',
+        custom_regulations: '',
+        auto_review: true,
+        enable_llm_review: false,
+        enable_web_iq: false,
+      })
+
+      // 3) 失敗時はエラーを示し、入力中の原稿・独自規程・Pack 選択を 1 文字も変えない
+      releaseCreate()
+      expect(await screen.findByRole('alert')).toHaveTextContent('審査 API が一時的に利用できません')
+      expect(screen.getByText(/企画書制作テンプレートより引き継ぎ — 正式審査を開始できませんでした/)).toBeInTheDocument()
+      expect(onHandoffConsumed).toHaveBeenLastCalledWith(22)
+      expect(docField).toHaveValue('入力中の自分の原稿')
+      expect(regField).toHaveValue('自社独自の表記ルール')
+      expect(docField).toBeEnabled()
+      expect(screen.getByRole('combobox', { name: 'workbench.domains.label' })).toHaveValue('proposal_review')
+      expect(screen.getByRole('button', { name: 'workbench.action.run_review' })).toBeEnabled()
+      expect(screen.queryByTestId('wb-visual-document')).not.toBeInTheDocument()
+    } finally {
+      confirmSpy.mockRestore()
+    }
+  })
+
+  it('resets AI context assist and Web IQ when leaving presenter mode so daily reviews and handoffs never send them', async () => {
+    mockWorkbenchApi(PHASE3_DOMAINS, (url, init) =>
+      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+        ? new Response(JSON.stringify({ case: SAMPLE_CASE }), { status: 201 })
+        : undefined,
+    )
+    const { rerender } = render(<ReviewWorkbench t={t} presenterMode />)
+    await waitForPacks()
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.action.llm_toggle' }))
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.action.web_iq_toggle' }))
+    expect(screen.getByRole('button', { name: 'workbench.action.llm_toggle' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByText('workbench.webiq.notice')).toBeInTheDocument()
+
+    rerender(<ReviewWorkbench t={t} presenterMode={false} />)
+    expect(screen.queryByText('workbench.webiq.notice')).not.toBeInTheDocument()
+
+    loadSample()
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.action.run_review' }))
+    await screen.findByText('REV-001')
+    const dailyBody = findJsonBody('/api/workbench/cases')
+    expect(dailyBody).toMatchObject({ enable_llm_review: false, enable_web_iq: false })
+    expect(dailyBody?.review_model).toBeUndefined()
+
+    rerender(
+      <ReviewWorkbench
+        t={t}
+        presenterMode={false}
+        handoffDocument={{ id: 31, title: '日常ビューの引き継ぎ', document: '業界No.1 の保湿力！' }}
+      />,
+    )
+    expect(await screen.findByText('企画書制作テンプレートより引き継ぎ — 正式審査を完了しました')).toBeInTheDocument()
+    expect(createCaseCalls()).toHaveLength(2)
+    const handoffBody = JSON.parse(String((createCaseCalls()[1][1] as RequestInit).body)) as Record<string, unknown>
+    expect(handoffBody).toMatchObject({ enable_llm_review: false, enable_web_iq: false })
+    expect(handoffBody.review_model).toBeUndefined()
+
+    // 商談モードへ戻しても、前回 ON にした AI 詳細設定は OFF のまま
+    rerender(<ReviewWorkbench t={t} presenterMode />)
+    expect(screen.getByRole('button', { name: 'workbench.action.llm_toggle' })).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.getByRole('button', { name: 'workbench.action.web_iq_toggle' })).toHaveAttribute('aria-pressed', 'false')
+  })
+
+  it('always flags 審査対象外あり for a DOCX case with exclusions but no empty units, and reminds manual checks at approval', async () => {
+    const exclusions = ['ヘッダー・フッターの文字列', 'テキストボックス・画像内の文字']
+    const docxCase = {
+      ...SAMPLE_CASE,
+      source_filename: 'proposal.docx',
+      unverified_custom_rules: ['第7条 見積有効期限を明記すること'],
+      coverage: {
+        source_format: 'docx',
+        source_size_bytes: 10240,
+        total_chars: 800,
+        total_lines: 40,
+        unit_label: '段落',
+        total_units: 40,
+        extracted_units: 40,
+        empty_or_image_only_units: 0,
+        preserved_original_available: true,
+        preserved_original_reason: '',
+        custom_rule_total: 1,
+        custom_rule_auto_evaluated: 0,
+        custom_rule_manual_count: 1,
+        exclusions,
+      },
+    }
+    mockWorkbenchApi(PHASE3_DOMAINS, (url, init) =>
+      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+        ? new Response(JSON.stringify({ case: docxCase }), { status: 201 })
+        : undefined,
+    )
+
+    render(<ReviewWorkbench t={t} />)
+    await waitForPacks()
+    loadSample()
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.action.run_review' }))
+    await screen.findByText('REV-001')
+
+    const coverageGroup = screen.getByRole('group', { name: 'workbench.coverage.label' })
+    expect(within(coverageGroup).queryByText(/workbench\.coverage\.image_only/)).not.toBeInTheDocument()
+    const exclusionPill = within(coverageGroup).getByRole('button', { name: '審査対象外あり' })
+    expect(exclusionPill).toHaveAttribute('aria-expanded', 'false')
+    expect(within(coverageGroup).queryByText(exclusions[0])).not.toBeInTheDocument()
+    fireEvent.click(exclusionPill)
+    expect(exclusionPill).toHaveAttribute('aria-expanded', 'true')
+    expect(within(coverageGroup).getByText(exclusions[0])).toBeInTheDocument()
+    expect(within(coverageGroup).getByText(exclusions[1])).toBeInTheDocument()
+
+    // 承認ボタンの横にも未解決の手動確認件数を添え、承認時に見落とさないようにする
+    const approve = screen.getByRole('button', { name: 'workbench.approval.button' })
+    expect(approve).toHaveAccessibleDescription('承認前に手動確認 1 件をご確認ください')
   })
 })

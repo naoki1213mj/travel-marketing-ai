@@ -1,5 +1,8 @@
 # Travel Marketing AI — Demo Script
 
+> [!TIP]
+> **顧客商談で「根拠付き文書ワークベンチ（資料を審査する）」の 3 分 Before → After デモを行う場合は [`sales-demo-playbook.md`](sales-demo-playbook.md) を使ってください。** 表示モード別の URL 一覧、6 業界の早見表、想定質問への回答、実資料デモの安全チェックリストをまとめています。本書は制作パイプライン（企画書をつくる）の 8〜12 分デモ台本です。
+
 旅行マーケ担当者向け AI パイプラインのデモを Microsoft IQ 三位一体（**Work IQ + Foundry IQ + Fabric IQ**）の価値で示すための台本。
 
 > ターゲット: 社内 PoC レビューア / デモ視聴者

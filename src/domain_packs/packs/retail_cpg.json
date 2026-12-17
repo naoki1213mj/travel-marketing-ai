@@ -2,7 +2,7 @@
   "id": "retail_cpg",
   "version": "1.0.0",
   "name": "小売・消費財 / EC 販促・POP 事前審査",
-  "short_name": "小売・EC 審査",
+  "short_name": "小売・EC",
   "audience": "商品企画・販促・EC 運用・広告審査担当",
   "description": "店頭 POP・EC 商品ページ・キャンペーン原稿から、景品表示法（二重価格・最上級表現）、薬機法の未実証効能断言、対象店舗・期間・在庫条件の漏れを検出します。",
   "accent_color": "#0d9488",
