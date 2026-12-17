@@ -27,6 +27,7 @@ const DOMAINS = [
   makePack('manufacturing', '製造業 B2B'),
   makePack('travel', '旅行・観光'),
   makePack('real_estate', '不動産'),
+  makePack('legal_regulatory', '法令・規程・約款'),
 ]
 
 const shareUrl = (query: string) => `${window.location.origin}${window.location.pathname}?${query}`
@@ -95,6 +96,59 @@ describe('SalesDemoGuideModal', () => {
 
     fireEvent.click(within(dialog).getByRole('button', { name: 'この業種のデモを今すぐ開始' }))
     expect(props.onStartDemo).toHaveBeenCalledWith('retail_cpg')
+  })
+
+  it('offers the legal / regulatory pack as the 7th industry with an e-Gov grounded, audit-ready talk track', () => {
+    const props = renderGuide()
+    const dialog = screen.getByRole('dialog', { name: GUIDE_TITLE })
+
+    const industries = within(dialog).getAllByRole('radio').filter((radio) => radio.getAttribute('name')?.endsWith('-industry'))
+    expect(industries).toHaveLength(7)
+    expect(industries.at(-1)).toHaveAccessibleName('法令・規程・約款')
+    expect(dialog).toHaveTextContent('7 業種から選んで')
+
+    fireEvent.click(within(dialog).getByRole('radio', { name: '法令・規程・約款' }))
+    expect(within(dialog).getByRole('heading', { level: 2, name: '法令・規程・約款 の 3 分デモ台本' })).toBeInTheDocument()
+    expect(dialog).toHaveTextContent('e-Gov 法令 API v2')
+    expect(dialog).toHaveTextContent('施行日')
+    expect(dialog).toHaveTextContent('消費者契約法で無効となる全部免責条項')
+    expect(dialog).toHaveTextContent('個人情報保護法')
+    expect(dialog).toHaveTextContent('特定商取引法')
+    expect(dialog).toHaveTextContent('旧法令名称')
+    expect(dialog).toHaveTextContent('原稿本文は送信しません')
+    expect(dialog).toHaveTextContent('Word 変更履歴（赤入れ＋根拠コメント）')
+    expect(dialog).toHaveTextContent('SHA-256')
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'この業種のデモを今すぐ開始' }))
+    expect(props.onStartDemo).toHaveBeenCalledWith('legal_regulatory')
+  })
+
+  it('answers the Microsoft 365 Copilot question first, as a complement rather than a competitor', () => {
+    renderGuide()
+    const dialog = screen.getByRole('dialog', { name: GUIDE_TITLE })
+
+    expect(within(dialog).getByRole('heading', { level: 2, name: '顧客からよく出る 4 つの質問と誠実な返し方' })).toBeInTheDocument()
+    const questions = Array.from(dialog.querySelectorAll('details > summary')).map((summary) => summary.textContent)
+    expect(questions).toEqual([
+      '「Microsoft 365 Copilot（Word / Copilot Studio）でも同じことができないの？」',
+      '「AI が勝手に『適法』と判断しない？」',
+      '「機密文書をクラウドに上げても大丈夫？」',
+      '「精度は本当に出るの？」',
+    ])
+
+    const copilotFaq = within(dialog).getByText(questions[0] as string).closest('details') as HTMLDetailsElement
+    expect(copilotFaq).not.toHaveAttribute('open')
+    expect(copilotFaq).toHaveTextContent('競合ではなく「対外公開前の公式審査・赤入れ・監査承認」を担う補完関係')
+    // Copilot Studio でも定型フローは組める点を認め、「漏れなく」のような過大表現はしない
+    expect(copilotFaq).toHaveTextContent('Copilot Studio でも定型フローは組めますが')
+    expect(copilotFaq).not.toHaveTextContent('漏れなく')
+    expect(copilotFaq).toHaveTextContent('e-Gov 公式法令（本則条文・施行日参照）と画像ページ等の審査対象外表示を最初から統合')
+    expect(copilotFaq).toHaveTextContent('OOXML レベルで原本書式を保った局所パッチ')
+    expect(copilotFaq).toHaveTextContent('SHA-256 承認ハッシュ（変更時自動失効）')
+    expect(copilotFaq).toHaveTextContent('過去 20〜50 件の PoC 定量評価まで一貫統制できる点が違い')
+    expect(copilotFaq).toHaveTextContent('任意の AI 文脈補助は確率的な補助指摘として人の確認前提で扱います')
+    expect(dialog).toHaveTextContent('内蔵の評価セット 35 件（7 業種 × 5 件）')
+    expect(dialog).not.toHaveTextContent('30 件（6 業種 × 5 件）')
   })
 
   it('disables the start button for an industry whose Domain Pack is not published here', () => {

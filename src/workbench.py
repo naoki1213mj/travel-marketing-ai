@@ -30,6 +30,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, ValidationError
 
 from src.domain_packs import DomainPack, evaluate_domain_calculators, get_domain_pack
+from src.egov_law_client import EgovEnrichmentResult, StatutoryReference, enrich_findings_with_egov_laws
 from src.workbench_binary_store import (
     PRESERVABLE_OFFICE_EXTENSIONS,
     PreparedSourceBinary,
@@ -138,7 +139,11 @@ class ApprovalRecord(BaseModel):
 
 
 class EvidenceSourceRecord(BaseModel):
-    """判定前に参照した根拠ソースの記録。"""
+    """判定前に参照した根拠ソースの記録。
+
+    `source` の既知値: pack_rule / custom_regulation / foundry_iq / web_iq / foundry_llm / egov_law
+    （過去に保存した案件との互換性のため文字列のまま受け付ける）。
+    """
 
     source: str
     state: EvidenceState
@@ -172,6 +177,7 @@ class ReviewFinding(BaseModel):
     delete_match: bool = False
     reviewer_comment: str = ""
     decided_at: str | None = None
+    statutory_reference: StatutoryReference | None = None
 
 
 class ApplyAuditSummary(BaseModel):
@@ -1555,12 +1561,20 @@ def _compute_findings_sha256_v1(findings: list[ReviewFinding]) -> str:
     return _sha256_text(canonical)
 
 
+def _finding_hash_payload(finding: ReviewFinding) -> dict[str, Any]:
+    """承認ハッシュ用の指摘辞書（e-Gov 参照なしの指摘は項目自体を除き、既存承認のハッシュを不変に保つ）。"""
+    payload = finding.model_dump(mode="json")
+    if payload.get("statutory_reference") is None:
+        payload.pop("statutory_reference", None)
+    return payload
+
+
 def _compute_findings_sha256(findings: list[ReviewFinding], *, hash_version: int = 2) -> str:
     """指摘の全永続フィールドを正規化 JSON 化してハッシュ化する（旧 hash_version=1 との後方互換を維持）。"""
     if hash_version == 1:
         return _compute_findings_sha256_v1(findings)
     canonical = json.dumps(
-        [f.model_dump(mode="json") for f in findings],
+        [_finding_hash_payload(f) for f in findings],
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -1656,6 +1670,13 @@ def verify_approval_chain(case: ReviewCase) -> tuple[bool, str]:
             return False, f"承認 #{idx} ({rec.approval_id}) のハッシュ整合性検証に失敗しました"
         if rec.valid:
             valid_count += 1
+            # v1 の指摘ハッシュは e-Gov 公式条文参照を含まないため、参照が付与された案件では v1 承認で
+            # 整合性を保証できない（参照の差し替え・注入を検知できない）。現行ハッシュ方式での再承認を求める。
+            if rec.hash_version < 2 and any(f.statutory_reference is not None for f in case.findings):
+                return False, (
+                    f"有効承認 {rec.approval_id} は旧ハッシュ方式（v1）のため e-Gov 公式条文参照の整合性を検証できません。"
+                    "再承認してください"
+                )
             cur_orig_hash = _sha256_text(case.original_document)
             cur_rev_hash = _sha256_text(_effective_document(case))
             cur_reg_hash = _sha256_text(case.custom_regulations)
@@ -1867,6 +1888,53 @@ async def _prefetch_web_iq_for_pack(
             excerpt=f"フォールバック理由: {exc.__class__.__name__}（原稿本文は送信していません）",
             used_in_verdict=False,
         )
+
+
+def _build_egov_evidence_record(result: EgovEnrichmentResult) -> EvidenceSourceRecord:
+    """e-Gov 法令 API v2 による引用条文照合の結果を根拠ソースとして記録する。
+
+    判定自体は Pack の決定的ルールで行い、e-Gov は公式条文・施行日の参照情報として併記するため
+    `used_in_verdict` は常に False。UI 互換のため状態は grounded / fallback のどちらかへ写像する。
+    引用条番号を現行本則で確認できなかった指摘は照合済みに数えず、件数とラベルを正直に併記する。
+    """
+    cited_count = result.cited_count
+    unverified_note = ""
+    if result.not_found_count:
+        unverified_note = (
+            f"引用条番号を e-Gov 現行本則（MainProvision）で確認できなかった指摘 {result.not_found_count} 件: "
+            + " / ".join(result.unverified_labels)
+            + "（改正による条ずれ・削除の有無を法務で確認してください）"
+        )
+    if result.status == "grounded":
+        title = f"e-Gov 法令 API v2 公式条文照合（照合済み {result.verified_count}/{cited_count} 件"
+        if result.not_found_count:
+            title += f"・条番号未確認 {result.not_found_count} 件"
+        title += "・原稿本文非送信）"
+        excerpt = "照合した現行法令: " + " / ".join(result.labels)
+        if unverified_note:
+            excerpt += f"。{unverified_note}"
+        return EvidenceSourceRecord(
+            source="egov_law",
+            state="grounded",
+            title=title,
+            excerpt=excerpt[:480],
+            used_in_verdict=False,
+        )
+    if result.status == "fallback":
+        title = f"e-Gov 法令 API v2 公式条文照合（引用条番号を現行本則で確認できず · 未照合 {result.not_found_count}/{cited_count} 件）"
+        excerpt = (
+            f"法令を引用する指摘 {cited_count} 件のうち照合済みは 0 件です。{unverified_note}"
+            "。Pack の引用表記のみを表示しています（原稿本文は送信していません）。"
+        )
+    elif result.status == "unconfigured":
+        title = "e-Gov 法令 API v2 公式条文照合（無効化設定のため未実行）"
+        excerpt = f"法令を引用する指摘 {cited_count} 件がありますが、e-Gov 照会が無効化されているため Pack の引用表記のみを表示しています。"
+    else:
+        title = "e-Gov 法令 API v2 公式条文照合（接続不可のためフォールバック）"
+        excerpt = f"法令を引用する指摘 {cited_count} 件の現行条文を e-Gov から取得できませんでした。Pack の引用表記のみを表示しています（原稿本文は送信していません）。"
+    return EvidenceSourceRecord(
+        source="egov_law", state="fallback", title=title, excerpt=excerpt[:480], used_in_verdict=False
+    )
 
 
 async def _run_foundry_llm_contextual_review(
@@ -2672,6 +2740,12 @@ async def run_review_for_case(
             for i, item in enumerate(findings, 1):
                 item.finding_id = f"REV-{i:03d}"
 
+    # Pack ルール由来の指摘の引用表記（Pack 定義）だけを使って e-Gov の現行本則条文を付与する
+    # （原稿本文・持ち込み規程・AI 生成の引用は照会に使わない。対象の絞り込みは egov_law_client 側で強制）
+    egov_result = await asyncio.to_thread(enrich_findings_with_egov_laws, findings)
+    if egov_result.cited_count > 0:
+        evidence_sources.append(_build_egov_evidence_record(egov_result))
+
     latest, latest_etag = await asyncio.to_thread(load_case_with_etag_sync, case_id, owner_id, ReviewCase)
     if latest is None:
         raise KeyError(case_id)
@@ -3021,6 +3095,7 @@ __all__ = [
     "ReviewFinding",
     "RevisionConflictError",
     "SeverityLevel",
+    "StatutoryReference",
     "StorageUnavailableError",
     "apply_accepted_findings_to_document",
     "apply_case_findings",

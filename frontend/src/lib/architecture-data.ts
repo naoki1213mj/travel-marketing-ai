@@ -1018,6 +1018,7 @@ interface LiveText {
   iq: Record<LiveStatus | 'none', string>
   llm: { used: string; fallback: string; off: string }
   web: Record<LiveStatus | 'none', string>
+  egov: Record<LiveStatus, string>
   cosmos: string
   sqlite: string
   binary: (ext: string) => string
@@ -1045,6 +1046,11 @@ const LIVE_TEXT: Record<ArchLocale, LiveText> = {
       idle: 'Web IQ（フォールバック・原稿非送信）',
       none: 'Web IQ（OFF・外部送信なし）',
     },
+    egov: {
+      used: 'e-Gov 公式法令（照合済・Pack 引用の法令 ID のみ送信）',
+      reference: 'e-Gov 公式法令（参照のみ・Pack 引用の法令 ID のみ送信）',
+      idle: 'e-Gov 公式法令（未取得・Pack 引用で判定）',
+    },
     cosmos: 'Cosmos DB（ランタイム保存先）',
     sqlite: 'ローカル SQLite（Cosmos DB 未構成）',
     binary: (ext) => `原本 .${ext} 保管済`,
@@ -1070,6 +1076,11 @@ const LIVE_TEXT: Record<ArchLocale, LiveText> = {
       idle: 'Web IQ (fallback, no draft sent)',
       none: 'Web IQ (OFF, nothing sent externally)',
     },
+    egov: {
+      used: 'e-Gov official statutes (checked, Pack-rule law IDs only)',
+      reference: 'e-Gov official statutes (reference only, Pack-rule law IDs only)',
+      idle: 'e-Gov official statutes (not fetched, pack citation used)',
+    },
     cosmos: 'Cosmos DB (private endpoint)',
     sqlite: 'Local SQLite (Cosmos DB not configured)',
     binary: (ext) => `Source .${ext} preserved`,
@@ -1094,6 +1105,11 @@ const LIVE_TEXT: Record<ArchLocale, LiveText> = {
       reference: 'Web IQ（仅参考・不发送原稿）',
       idle: 'Web IQ（回退・不发送原稿）',
       none: 'Web IQ（关闭・无外部发送）',
+    },
+    egov: {
+      used: 'e-Gov 官方法令（已核对・仅发送 Pack 规则引用的法令 ID）',
+      reference: 'e-Gov 官方法令（仅参考・仅发送 Pack 规则引用的法令 ID）',
+      idle: 'e-Gov 官方法令（未获取・按 Pack 引用判定）',
     },
     cosmos: 'Cosmos DB（专用终结点保存）',
     sqlite: '本地 SQLite（未配置 Cosmos DB）',
@@ -1151,6 +1167,13 @@ export function deriveLiveProvenance(
   items.push({ id: 'webiq', status: webStatus, label: web ? text.web[webStatus] : text.web.none, detail: web?.title ?? '' })
   nodes.webiq = webStatus
   nodes.models = llmUsed ? 'used' : webStatus !== 'idle' ? 'reference' : 'idle'
+
+  // e-Gov 法令 API v2 は該当法令を引用する指摘があるときだけ照会されるため、記録がある案件だけ表示する
+  const egov = find('egov_law')
+  if (egov) {
+    const egovStatus = evidenceStatus(egov)
+    items.push({ id: 'egov', status: egovStatus, label: text.egov[egovStatus], detail: egov.title })
+  }
 
   const storage = activeCase.storage_backend ?? summary?.storage_backend
   if (storage === 'cosmos') {
@@ -1240,6 +1263,13 @@ export const DATA_BOUNDARY_ROWS: BoundaryRow[] = [
     destination: 'Web IQ（外部 Web 検索）',
     demo: 'Web IQ を ON にした審査だけ。Microsoft DPA の対象外。原稿本文・独自規程・採否は送らない。',
     production: '既定無効。社内規程で許可された部署だけ有効にし、Azure Firewall で外部宛てを制御する。',
+    external: true,
+  },
+  {
+    data: 'Pack ルールが引用する法令 ID のみ（原稿本文・持ち込み規程・AI 出力・個人情報は一切送信しない）',
+    destination: 'e-Gov 法令 API v2（デジタル庁公開）',
+    demo: 'Pack ルール由来の指摘に該当法令があるときのみ取得（24時間インメモリキャッシュ）',
+    production: '同左（閉域環境では Azure Firewall 許可リストまたは定期バッチ同期で制御可）',
     external: true,
   },
   {

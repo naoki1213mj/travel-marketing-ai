@@ -1204,6 +1204,21 @@ class TestWorkbenchApiEndToEnd:
         ]
         assert verify_approval_chain(model_case)[0] is True
 
+        # 4. v1 の指摘ハッシュは e-Gov 参照を含まないため、参照の注入・差し替えを見逃さないよう v1 承認を不整合とする
+        from src.egov_law_client import StatutoryReference
+
+        model_case.findings[0].statutory_reference = StatutoryReference(
+            law_id="337AC0000000134",
+            law_title="不当景品類及び不当表示防止法",
+            law_num="昭和三十七年法律第百三十四号",
+            verification_status="article_verified",
+            article_verified=True,
+        )
+        assert _compute_findings_sha256(model_case.findings, hash_version=1) == v1_find_sha
+        ok, message = verify_approval_chain(model_case)
+        assert ok is False
+        assert "APR-V1" in message and "v1" in message and "再承認" in message
+
     def test_llm_json_array_extractor_handles_bracket_in_preamble(self) -> None:
         """NB2 回帰: 前置き文に '[' が混ざっていても正しい JSON 配列を抽出できる。"""
         from src.workbench import _extract_first_json_array
@@ -1315,7 +1330,7 @@ class TestWorkbenchApiEndToEnd:
         assert client.get(f"/api/workbench/cases/{txt_case['case_id']}/export?format=original").status_code == 400
 
     def test_phase3_domains_review_models_and_model_allowlist(self, monkeypatch) -> None:
-        """Phase 3: /api/domains が 6 Pack と許可済みモデル一覧を返し、未許可モデルは案件作成前に 400 拒否。"""
+        """Phase 3: /api/domains が 7 Pack と許可済みモデル一覧を返し、未許可モデルは案件作成前に 400 拒否。"""
         monkeypatch.setenv("AZURE_AI_PROJECT_ENDPOINT", "https://example.services.ai.azure.com/api/projects/p1")
         monkeypatch.setenv("ENABLE_DECISION_MODEL", "true")
         client = TestClient(app)
@@ -1323,7 +1338,15 @@ class TestWorkbenchApiEndToEnd:
         assert dom_resp.status_code == 200
         payload = dom_resp.json()
         ids = [d["id"] for d in payload["domains"]]
-        assert ids == ["proposal_review", "retail_cpg", "manufacturing", "travel", "insurance_fin", "real_estate"]
+        assert ids == [
+            "proposal_review",
+            "retail_cpg",
+            "manufacturing",
+            "travel",
+            "insurance_fin",
+            "real_estate",
+            "legal_regulatory",
+        ]
         model_ids = [m["id"] for m in payload["review_models"]]
         assert "gpt-5-4-mini" in model_ids
         assert "gpt-5.4" in model_ids
