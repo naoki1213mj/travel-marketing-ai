@@ -219,10 +219,14 @@ _mai_last_request_started_at = 0.0
 # Black Forest Labs (FLUX) は Foundry account endpoint の provider route で呼ぶ
 _BFL_API_VERSION = "preview"
 _BFL_REQUEST_TIMEOUT_SECONDS = 90
-_BFL_TOTAL_TIMEOUT_SECONDS = 120
+_BFL_TOTAL_TIMEOUT_SECONDS = 180
+_BFL_MAX_CONCURRENCY = 2
 _BFL_MAX_ATTEMPTS = 3
 _BFL_RETRY_BACKOFF_SECONDS = 2.0
 _BFL_MAX_RETRY_DELAY_SECONDS = 30.0
+# HTTP 実行中のワーカー数そのものを制限するため threading.BoundedSemaphore を使う
+# (asyncio.wait_for でキャンセル/期限超過しても実際の HTTP 完了までスロットを解放しない)
+_bfl_worker_semaphore = threading.BoundedSemaphore(_BFL_MAX_CONCURRENCY)
 # HTTP エラー本文はログ用途のみなので上限付きで読む (巨大 / 切り詰められた本文で待たされないように)
 _HTTP_ERROR_BODY_LIMIT_BYTES = 2048
 
@@ -960,17 +964,27 @@ async def _generate_image_bfl(
             method="POST",
         )
 
-        def _sync_request(request_timeout: float) -> dict:
+        def _sync_request() -> dict:
+            wait_budget = _remaining_seconds()
+            if wait_budget <= 0 or not _bfl_worker_semaphore.acquire(timeout=wait_budget):
+                raise TimeoutError("BFL concurrency slot wait exceeded overall deadline")
             try:
-                with urllib.request.urlopen(request, timeout=request_timeout) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
-            except urllib.error.HTTPError as http_error:
-                # 本文読み取りと close は worker thread 内で済ませ、event loop を期限外でブロックしない
-                raise _BflHttpError(
-                    http_error.code,
-                    http_error.headers,
-                    _read_http_error_body(http_error),
-                ) from None
+                remaining_for_http = _remaining_seconds()
+                if remaining_for_http <= 0:
+                    raise TimeoutError("BFL overall deadline expired before HTTP call")
+                request_timeout = min(float(_BFL_REQUEST_TIMEOUT_SECONDS), remaining_for_http)
+                try:
+                    with urllib.request.urlopen(request, timeout=request_timeout) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as http_error:
+                    # 本文読み取りと close は worker thread 内で済ませ、event loop を期限外でブロックしない
+                    raise _BflHttpError(
+                        http_error.code,
+                        http_error.headers,
+                        _read_http_error_body(http_error),
+                    ) from None
+            finally:
+                _bfl_worker_semaphore.release()
 
         result: dict | None = None
         for attempt in range(1, _BFL_MAX_ATTEMPTS + 1):
@@ -984,7 +998,7 @@ async def _generate_image_bfl(
                 return _FALLBACK_IMAGE
             try:
                 result = await asyncio.wait_for(
-                    asyncio.to_thread(_sync_request, min(float(_BFL_REQUEST_TIMEOUT_SECONDS), remaining)),
+                    asyncio.to_thread(_sync_request),
                     timeout=remaining,
                 )
                 break
