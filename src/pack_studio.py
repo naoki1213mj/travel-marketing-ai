@@ -27,7 +27,15 @@ from src.domain_packs import DomainPack, DomainRule, RequiredItemRule, get_domai
 logger = logging.getLogger(__name__)
 
 BUILTIN_PACK_IDS: frozenset[str] = frozenset(
-    {"proposal_review", "retail_cpg", "manufacturing", "travel", "insurance_fin", "real_estate"}
+    {
+        "proposal_review",
+        "retail_cpg",
+        "manufacturing",
+        "travel",
+        "insurance_fin",
+        "real_estate",
+        "legal_regulatory",
+    }
 )
 MAX_SAFE_REGEX_CHARS = 300
 MAX_REGEX_REPEAT_COUNT = 50

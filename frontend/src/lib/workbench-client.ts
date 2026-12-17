@@ -246,12 +246,38 @@ export interface SavedCustomPackEntry {
   draft: PackStudioDraft
 }
 
+export type EvidenceSourceKind =
+  | 'pack_rule'
+  | 'custom_regulation'
+  | 'foundry_iq'
+  | 'foundry_llm'
+  | 'web_iq'
+  | 'egov_law'
+
 export interface EvidenceSourceRecord {
-  source: string
+  source: EvidenceSourceKind
   state: EvidenceState
   title: string
   excerpt: string
   used_in_verdict?: boolean
+}
+
+/**
+ * e-Gov 法令 API v2 で照合した公式法令（施行日・本則条文の抜粋）。原稿本文は送信しない。
+ * `verification_status` は条文まで確認できたか（article_verified）・法令単位のみか（law_only）・
+ * 引用条文を本則で確認できなかったか（article_not_found）を表す。旧ペイロードでは省略される。
+ */
+export interface StatutoryReference {
+  law_id: string
+  law_title: string
+  law_num: string
+  article_label: string
+  enforcement_date: string
+  excerpt: string
+  egov_url: string
+  verification_status?: 'article_verified' | 'law_only' | 'article_not_found'
+  article_verified?: boolean
+  source: 'egov_api_v2'
 }
 
 export interface ReviewFinding {
@@ -269,6 +295,7 @@ export interface ReviewFinding {
   evidence_source: string
   evidence_citation: string
   evidence_state: EvidenceState
+  statutory_reference?: StatutoryReference | null
   requires_evidence: boolean
   suggested_replacement: string | null
   suggested_guidance: string

@@ -852,6 +852,224 @@ describe('ReviewWorkbench Phase 3 hardening', () => {
     expect(card).toHaveTextContent('workbench.evidence.web_iq_grounded')
   })
 
+  it('renders the e-Gov official statute block with enforcement date, collapsed article text, and only safe e-Gov links', async () => {
+    const statute = {
+      law_id: '412AC0000000061',
+      law_title: '消費者契約法',
+      law_num: '平成十二年法律第六十一号',
+      article_label: '第八条',
+      enforcement_date: '2025-06-01',
+      excerpt: '次に掲げる消費者契約の条項は、無効とする。',
+      egov_url: 'https://laws.e-gov.go.jp/law/412AC0000000061',
+      verification_status: 'article_verified',
+      article_verified: true,
+      source: 'egov_api_v2',
+    }
+    const statuteCase = {
+      ...SAMPLE_CASE,
+      evidence_sources: [
+        ...SAMPLE_CASE.evidence_sources,
+        { source: 'egov_law', state: 'grounded', title: '消費者契約法 第八条', excerpt: '', used_in_verdict: true },
+      ],
+      findings: [
+        { ...SAMPLE_CASE.findings[0], statutory_reference: statute },
+        {
+          ...SAMPLE_CASE.findings[0],
+          finding_id: 'REV-002',
+          line_number: 2,
+          location: 'L2',
+          statutory_reference: { ...statute, law_title: '個人情報の保護に関する法律', egov_url: 'javascript:alert(1)' },
+        },
+        {
+          ...SAMPLE_CASE.findings[0],
+          finding_id: 'REV-003',
+          line_number: 2,
+          location: 'L2',
+          statutory_reference: {
+            ...statute,
+            law_title: '特定商取引に関する法律',
+            egov_url: 'https://laws.e-gov.go.jp.evil.example/law/1',
+          },
+        },
+      ],
+    }
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) =>
+      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+        ? new Response(JSON.stringify({ case: statuteCase }), { status: 201 })
+        : undefined,
+    )
+
+    render(<ReviewWorkbench t={t} />)
+    await waitForPacks()
+    loadSample()
+    fireEvent.click(screen.getByText('workbench.action.run_review'))
+
+    const sources = await screen.findByRole('list', { name: 'workbench.evidence.sources_label' })
+    const egovItem = within(sources).getByText('消費者契約法 第八条').closest('li') as HTMLElement
+    expect(egovItem).toHaveTextContent('e-Gov 公式法令')
+    expect(egovItem).toHaveTextContent('照合済')
+    expect(egovItem).not.toHaveTextContent('施行時点確認済')
+    expect(egovItem).not.toHaveTextContent('指定条文未確認')
+
+    const card = document.getElementById('wb-finding-REV-001') as HTMLElement
+    const block = within(card).getByRole('group', { name: 'e-Gov 法令 API v2 照合' })
+    expect(block).toHaveAttribute('data-verification-status', 'article_verified')
+    expect(block).toHaveTextContent('e-Gov 公式法令')
+    expect(block).toHaveTextContent('条文確認済')
+    expect(block).toHaveTextContent('消費者契約法（平成十二年法律第六十一号）')
+    expect(block).toHaveTextContent('第八条')
+    expect(block).toHaveTextContent('施行日: 2025-06-01')
+    expect(block).not.toHaveTextContent('指定条文未確認')
+
+    const details = block.querySelector('details') as HTMLDetailsElement
+    expect(details).not.toHaveAttribute('open')
+    fireEvent.click(within(block).getByText('公式条文（本則）を表示'))
+    // 条文ブロック内のクリックはカード選択に伝播しない
+    expect(card).not.toHaveAttribute('aria-current')
+    expect(within(block).getByText('次に掲げる消費者契約の条項は、無効とする。').closest('blockquote')).toBeInTheDocument()
+    const link = within(block).getByRole('link', { name: 'e-Gov 法令検索で全文を確認 ↗' })
+    expect(link).toHaveAttribute('href', 'https://laws.e-gov.go.jp/law/412AC0000000061')
+    expect(link).toHaveAttribute('target', '_blank')
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+
+    for (const unsafeId of ['REV-002', 'REV-003']) {
+      const unsafeCard = document.getElementById(`wb-finding-${unsafeId}`) as HTMLElement
+      const unsafeBlock = within(unsafeCard).getByRole('group', { name: 'e-Gov 法令 API v2 照合' })
+      expect(unsafeBlock).toHaveTextContent('施行日: 2025-06-01')
+      expect(unsafeBlock.querySelector('a')).toBeNull()
+      expect(within(unsafeBlock).queryByRole('link')).not.toBeInTheDocument()
+    }
+  })
+
+  it('never claims an unverified article or a missing enforcement date as confirmed', async () => {
+    const base = {
+      law_id: '412AC0000000061',
+      law_title: '消費者契約法',
+      law_num: '平成十二年法律第六十一号',
+      egov_url: 'https://laws.e-gov.go.jp/law/412AC0000000061',
+      source: 'egov_api_v2',
+    }
+    const statuteCase = {
+      ...SAMPLE_CASE,
+      evidence_sources: [
+        ...SAMPLE_CASE.evidence_sources,
+        { source: 'egov_law', state: 'grounded', title: 'e-Gov 照合', excerpt: '', used_in_verdict: false },
+      ],
+      findings: [
+        {
+          ...SAMPLE_CASE.findings[0],
+          statutory_reference: {
+            ...base,
+            article_label: '第十条',
+            enforcement_date: '',
+            excerpt: '消費者の利益を一方的に害する条項は、無効とする。',
+            verification_status: 'article_verified',
+            article_verified: true,
+          },
+        },
+        {
+          ...SAMPLE_CASE.findings[0],
+          finding_id: 'REV-002',
+          line_number: 2,
+          location: 'L2',
+          statutory_reference: {
+            ...base,
+            article_label: '第九十九条',
+            enforcement_date: '2025-06-01',
+            excerpt: '',
+            verification_status: 'article_not_found',
+            article_verified: false,
+          },
+        },
+        {
+          // verification_status を持たない旧ペイロード: 条番号に「未確認」注記と説明文の excerpt が入る
+          ...SAMPLE_CASE.findings[0],
+          finding_id: 'REV-003',
+          line_number: 2,
+          location: 'L2',
+          statutory_reference: {
+            ...base,
+            article_label: '第八条（現行本則で未確認）',
+            enforcement_date: '2025-06-01',
+            excerpt: '引用された第八条を e-Gov の現行本則で確認できませんでした。',
+          },
+        },
+        {
+          ...SAMPLE_CASE.findings[0],
+          finding_id: 'REV-004',
+          line_number: 2,
+          location: 'L2',
+          statutory_reference: {
+            ...base,
+            article_label: '',
+            enforcement_date: '2025-06-01',
+            excerpt: '消費者契約法。条番号の引用がないため法令全体を参照しています。',
+          },
+        },
+      ],
+    }
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) =>
+      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+        ? new Response(JSON.stringify({ case: statuteCase }), { status: 201 })
+        : undefined,
+    )
+
+    render(<ReviewWorkbench t={t} />)
+    await waitForPacks()
+    loadSample()
+    fireEvent.click(screen.getByText('workbench.action.run_review'))
+
+    const sources = await screen.findByRole('list', { name: 'workbench.evidence.sources_label' })
+    const egovItem = within(sources).getByText('e-Gov 照合').closest('li') as HTMLElement
+    expect(egovItem).toHaveTextContent('照合済')
+    expect(egovItem).toHaveTextContent('指定条文未確認 2')
+    expect(egovItem).not.toHaveTextContent('施行時点確認済')
+
+    const blockOf = (id: string) =>
+      within(document.getElementById(`wb-finding-${id}`) as HTMLElement).getByRole('group', {
+        name: 'e-Gov 法令 API v2 照合',
+      })
+
+    const verified = blockOf('REV-001')
+    expect(verified).toHaveAttribute('data-verification-status', 'article_verified')
+    expect(verified).toHaveTextContent('条文確認済')
+    expect(verified).toHaveTextContent('施行日情報なし')
+    expect(verified).not.toHaveTextContent('施行日:')
+
+    for (const [id, label] of [
+      ['REV-002', '第九十九条'],
+      ['REV-003', '第八条'],
+    ] as const) {
+      const block = blockOf(id)
+      expect(block).toHaveAttribute('data-verification-status', 'article_not_found')
+      expect(block.className).toContain('amber')
+      expect(block).toHaveTextContent('指定条文未確認')
+      expect(block).toHaveTextContent(
+        `「${label}」の本則条文は e-Gov API で確認できませんでした。公式法令ページで該当条文と最新の改正状況をご確認ください。`,
+      )
+      expect(block).not.toHaveTextContent('条文確認済')
+      expect(block).not.toHaveTextContent('施行日')
+      expect(block).not.toHaveTextContent('（現行本則で未確認）')
+      expect(block.querySelector('details')).toBeNull()
+      expect(block.querySelector('blockquote')).toBeNull()
+      expect(within(block).getByRole('link', { name: 'e-Gov 法令検索で該当条文を確認 ↗' })).toHaveAttribute(
+        'href',
+        'https://laws.e-gov.go.jp/law/412AC0000000061',
+      )
+    }
+
+    const lawOnly = blockOf('REV-004')
+    expect(lawOnly).toHaveAttribute('data-verification-status', 'law_only')
+    expect(lawOnly).toHaveTextContent('法令情報のみ（条文指定なし）')
+    expect(lawOnly).toHaveTextContent('施行日: 2025-06-01')
+    expect(lawOnly).not.toHaveTextContent('条文確認済')
+    expect(lawOnly.querySelector('details')).toBeNull()
+    expect(within(lawOnly).getByRole('link', { name: 'e-Gov 法令検索で法令ページを確認 ↗' })).toHaveAttribute(
+      'href',
+      'https://laws.e-gov.go.jp/law/412AC0000000061',
+    )
+  })
+
   it('syncs finding cards with document lines and steps findings with j / k', async () => {
     const twoFindingCase = {
       ...SAMPLE_CASE,

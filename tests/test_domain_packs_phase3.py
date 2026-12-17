@@ -1,4 +1,4 @@
-"""Phase 3 Domain Pack（保険・金融 / 不動産）と決定的計算チェックのテスト。"""
+"""Phase 3 Domain Pack（保険・金融 / 不動産 / 法令・規程・約款）と決定的計算チェックのテスト。"""
 
 from __future__ import annotations
 
@@ -19,7 +19,15 @@ from src.workbench import evaluate_document_deterministic
 
 _PACKS_DIR = Path(__file__).resolve().parents[1] / "src" / "domain_packs" / "packs"
 _GOLDEN_PATH = Path(__file__).resolve().parents[1] / "src" / "domain_packs" / "benchmarks" / "golden_cases.json"
-_EXPECTED_ORDER = ["proposal_review", "retail_cpg", "manufacturing", "travel", "insurance_fin", "real_estate"]
+_EXPECTED_ORDER = [
+    "proposal_review",
+    "retail_cpg",
+    "manufacturing",
+    "travel",
+    "insurance_fin",
+    "real_estate",
+    "legal_regulatory",
+]
 
 
 @pytest.fixture(autouse=True)
@@ -51,7 +59,7 @@ class TestPhase3PackRegistry:
             ids.add(pack.id)
         assert ids == set(_EXPECTED_ORDER)
 
-    def test_six_packs_listed_in_preferred_order(self) -> None:
+    def test_seven_packs_listed_in_preferred_order(self) -> None:
         assert [p.id for p in list_domain_packs()] == _EXPECTED_ORDER
 
     @pytest.mark.parametrize(
@@ -68,6 +76,12 @@ class TestPhase3PackRegistry:
                 ["RE-001", "RE-002", "RE-003", "RE-004"],
                 ["RE-REQ-001", "RE-REQ-002", "RE-REQ-003"],
                 "#047857",
+            ),
+            (
+                "legal_regulatory",
+                ["LEG-001", "LEG-002", "LEG-003", "LEG-004", "LEG-005", "LEG-006", "LEG-007"],
+                ["LEG-REQ-001", "LEG-REQ-002", "LEG-REQ-003"],
+                "#4f46e5",
             ),
         ],
     )
@@ -112,6 +126,160 @@ class TestPhase3PackRegistry:
         assert len(walk) == 1
         assert walk[0].severity == "high"
         assert walk[0].suggested_replacement == "徒歩8分"
+
+    def test_legal_sample_document_triggers_expected_rules(self) -> None:
+        pack = get_domain_pack("legal_regulatory")
+        assert pack is not None
+        assert _detected_rule_ids(pack.id, pack.sample_document) == {
+            "LEG-001",
+            "LEG-002",
+            "LEG-003",
+            "LEG-004",
+            "LEG-005",
+            "LEG-006",
+            "LEG-007",
+            "LEG-REQ-001",
+            "LEG-REQ-002",
+            "LEG-REQ-003",
+        }
+        with_byod = _detected_rule_ids(pack.id, pack.sample_document, pack.sample_custom_regulation)
+        assert {"BYOD-PROHIBITED", "BYOD-REQUIRED-TERM"} <= with_byod
+
+
+class TestLegalRegulatoryPrecision:
+    """法令・規程・約款 Pack の誤検知防止（適法な言い換え・現行名称・時点付き準拠表明は指摘しない）。"""
+
+    @pytest.mark.parametrize(
+        "document",
+        [
+            "当社の故意または重過失による場合を除き、一切の責任を負いません。",
+            "当社の故意または重過失による場合を除き、通常生ずべき損害の範囲内で責任を負います。",
+            "法令に基づく場合を除き、ご本人の同意なく第三者に提供しません。",
+            "ご本人の同意なく第三者へ提供できません。",
+            "解約はマイページ・電話のいずれからも受け付けます。",
+            "旧薬事法（現 医薬品医療機器等法）の時代から続く表示基準を見直しました。",
+            "薬事法規の改正動向と薬事法令の解説、薬事法務の体制。",
+            "薬事法（現・医薬品医療機器等法）",
+            "関係法令を遵守するものとします（2026年12月1日時点・法務部確認済み）。",
+            "関係法令を遵守します。",
+            "すべての損害について免責されません。",
+            "当社は一切の責任を負わないわけではありません。",
+            "いかなる場合も返金しないわけではありません。",
+            "法令に基づく解除・契約不適合の場合は、お支払い済みの会費を返金します。",
+        ],
+    )
+    def test_lawful_phrasing_is_not_flagged(self, document: str) -> None:
+        detected = _detected_rule_ids("legal_regulatory", document)
+        assert not {r for r in detected if r.startswith("LEG-0")}, detected
+
+    @pytest.mark.parametrize(
+        ("line", "rule_id", "excerpt"),
+        [
+            ("当社は、会員に生じた損害について一切の責任を負いません。", "LEG-001", "一切の責任を負いません"),
+            ("当社は一切の損害賠償責任を負いかねます。", "LEG-001", "一切の損害賠償責任を負いかねます"),
+            ("すべての損害について免責とします。", "LEG-001", "すべての損害について免責とします"),
+            ("お支払い済みの会費は、いかなる場合も返金いたしません。", "LEG-006", "いかなる場合も返金いたしません"),
+            ("いかなる理由であっても返金に応じません。", "LEG-006", "いかなる理由であっても返金に応じません"),
+        ],
+    )
+    def test_liability_and_refund_clauses_are_split_and_never_auto_rewritten(
+        self, line: str, rule_id: str, excerpt: str
+    ) -> None:
+        pack = get_domain_pack("legal_regulatory")
+        assert pack is not None
+        findings, _ = evaluate_document_deterministic(pack, line)
+        [finding] = [f for f in findings if f.rule_id.startswith("LEG-0")]
+        assert finding.rule_id == rule_id
+        assert finding.original_excerpt == excerpt
+        assert finding.requires_evidence is True
+        assert finding.suggested_replacement is None
+        assert "法務確認" in finding.suggested_guidance
+
+    def test_purpose_and_third_party_findings_cite_only_their_own_article(self) -> None:
+        pack = get_domain_pack("legal_regulatory")
+        assert pack is not None
+        document = "その他当社が必要と認める目的に利用します。\n関連会社・提携先へ自由に第三者提供します。"
+        findings, _ = evaluate_document_deterministic(pack, document)
+        by_rule = {f.rule_id: f for f in findings if f.rule_id.startswith("LEG-0")}
+        assert set(by_rule) == {"LEG-002", "LEG-007"}
+        assert "第17条" in by_rule["LEG-002"].evidence_citation and "第27条" not in by_rule["LEG-002"].evidence_citation
+        assert "第27条" in by_rule["LEG-007"].evidence_citation and "第17条" not in by_rule["LEG-007"].evidence_citation
+        assert all(f.requires_evidence and f.suggested_replacement is None for f in by_rule.values())
+
+    def test_old_statute_name_replacement_is_exact(self) -> None:
+        pack = get_domain_pack("legal_regulatory")
+        assert pack is not None
+        line = "健康食品の広告表示は薬事法に従います。"
+        findings, _ = evaluate_document_deterministic(pack, line)
+        [leg004] = [f for f in findings if f.rule_id == "LEG-004"]
+        assert line[leg004.match_start : leg004.match_end] == "薬事法"
+        assert leg004.suggested_replacement == "医薬品医療機器等法（薬機法）"
+
+    def test_fullwidth_and_halfwidth_variants_are_detected(self) -> None:
+        detected = _detected_rule_ids(
+            "legal_regulatory", "いつでも簡単に解約できます(※継続3回が条件)。解約受付は平日１０時～１１時。"
+        )
+        assert "LEG-003" in detected
+
+    def test_rule_citations_resolve_to_allowlisted_statutes(self) -> None:
+        from src.egov_law_client import extract_statutory_citation_targets
+
+        pack = get_domain_pack("legal_regulatory")
+        assert pack is not None
+        targets = {r.rule_id: extract_statutory_citation_targets(r.citation) for r in pack.rules}
+        assert targets == {
+            "LEG-001": [("412AC0000000061", "8")],
+            "LEG-002": [("415AC0000000057", "17")],
+            "LEG-003": [("351AC0000000057", "11")],
+            "LEG-004": [("335AC0000000145", "1")],
+            "LEG-005": [],
+            "LEG-006": [("412AC0000000061", "10")],
+            "LEG-007": [("415AC0000000057", "27")],
+        }
+        leg005 = next(r for r in pack.rules if r.rule_id == "LEG-005")
+        assert "公益通報者保護法" not in leg005.citation and "不正競争防止法" not in leg005.citation
+
+
+_LEG_COMPLETE = (
+    "施行日: 2027年4月1日（改定日: 2026年12月15日）\n"
+    "個人情報取扱事業者: サンプル株式会社（代表取締役 山田太郎）／お問い合わせ窓口: 個人情報相談室\n"
+    "本規約を変更する場合は、効力発生日の1か月前までにウェブサイトで周知します。準拠法: 日本法"
+)
+
+
+class TestLegalRequiredItemsNeedStructuredContent:
+    """rubber-duck N3 回帰: 「施行」「お問い合わせ窓口」「準拠法」等の単語だけでは必須記載を満たさない。"""
+
+    def test_complete_text_triggers_no_findings(self) -> None:
+        assert _detected_rule_ids("legal_regulatory", _LEG_COMPLETE) == set()
+
+    @pytest.mark.parametrize(
+        ("document", "rule_id", "missing_label"),
+        [
+            ("本規約は改定後すみやかに施行します。", "LEG-REQ-001", "施行日・改定日の具体的な日付"),
+            ("施行", "LEG-REQ-001", "施行日・改定日の具体的な日付"),
+            ("お問い合わせ窓口", "LEG-REQ-002", "個人情報取扱事業者（事業者名・代表者）"),
+            ("準拠法は日本法", "LEG-REQ-003", "規約変更の手続き・周知方法"),
+        ],
+    )
+    def test_bare_keywords_still_trigger_required_items(self, document: str, rule_id: str, missing_label: str) -> None:
+        issue = _required_issue("legal_regulatory", document, rule_id)
+        assert issue is not None and missing_label in issue
+
+    @pytest.mark.parametrize(
+        ("old", "new", "rule_id"),
+        [
+            ("施行日: 2027年4月1日（改定日: 2026年12月15日）", "施行日: 別途定める日", "LEG-REQ-001"),
+            ("個人情報取扱事業者: サンプル株式会社（代表取締役 山田太郎）／", "", "LEG-REQ-002"),
+            ("本規約を変更する場合は、効力発生日の1か月前までにウェブサイトで周知します。", "", "LEG-REQ-003"),
+        ],
+    )
+    def test_removing_one_structured_element_triggers_only_its_required_item(
+        self, old: str, new: str, rule_id: str
+    ) -> None:
+        document = _LEG_COMPLETE.replace(old, new)
+        assert document != _LEG_COMPLETE
+        assert _detected_rule_ids("legal_regulatory", document) == {rule_id}
 
 
 class TestWalkingTimeCalculator:
@@ -225,16 +393,23 @@ class TestCalculatorDispatch:
 
 
 class TestGoldenCases:
-    def test_golden_cases_cover_six_domains_with_five_cases_each(self) -> None:
+    def test_golden_cases_cover_seven_domains_with_five_cases_each(self) -> None:
         raw = json.loads(_GOLDEN_PATH.read_text(encoding="utf-8"))
         assert set(raw) == set(_EXPECTED_ORDER)
-        assert sum(len(cases) for cases in raw.values()) == 30
+        assert sum(len(cases) for cases in raw.values()) == 35
         for domain_id, cases in raw.items():
             assert len(cases) == 5, domain_id
             assert sum(1 for c in cases if c["is_clean_control"]) == 1, domain_id
             assert all(c["expected_rule_ids"] == [] for c in cases if c["is_clean_control"])
 
-    @pytest.mark.parametrize("domain_id", ["insurance_fin", "real_estate"])
+    def test_legal_golden_cases_cover_every_rule_and_required_item(self) -> None:
+        raw = json.loads(_GOLDEN_PATH.read_text(encoding="utf-8"))
+        pack = get_domain_pack("legal_regulatory")
+        assert pack is not None
+        covered = {rule_id for case in raw["legal_regulatory"] for rule_id in case["expected_rule_ids"]}
+        assert covered == {r.rule_id for r in pack.rules} | {r.rule_id for r in pack.required_items}
+
+    @pytest.mark.parametrize("domain_id", ["insurance_fin", "real_estate", "legal_regulatory"])
     def test_new_golden_cases_match_deterministic_and_calculated_findings(self, domain_id: str) -> None:
         raw = json.loads(_GOLDEN_PATH.read_text(encoding="utf-8"))
         for case in raw[domain_id]:
@@ -410,6 +585,7 @@ def test_golden_benchmark_is_perfect_for_every_pack(domain_id: str) -> None:
     assert report.recall == 1.0
     assert report.precision == 1.0
     assert report.false_positive_rate == 0.0
+    assert report.clean_control_pass_rate == 1.0
 
 
 class TestPhase35FalsePositivesAndNormalization:
@@ -448,3 +624,16 @@ class TestPhase35FalsePositivesAndNormalization:
     def test_fullwidth_creation_date_satisfies_required_item(self) -> None:
         document = _INS_COMPLETE.replace("（2026年12月作成）", "（作成日：２０２６／１２／０１）")
         assert _required_issue("insurance_fin", document, "INS-REQ-001") is None
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "当社が一切の責任を負わないという意味ではありません。",
+            "当社はすべての損害について免責されません。",
+            "いかなる場合も返金不可ではありません。",
+            "いかなる理由でも返金不可というわけではありません。",
+        ],
+    )
+    def test_legal_negated_clauses_do_not_trigger_leg001_or_leg006(self, line: str) -> None:
+        detected = _detected_rule_ids("legal_regulatory", line)
+        assert "LEG-001" not in detected and "LEG-006" not in detected

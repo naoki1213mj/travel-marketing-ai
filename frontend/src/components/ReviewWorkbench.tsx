@@ -17,6 +17,7 @@ import {
   FileUp,
   Globe,
   Info,
+  Landmark,
   ListChecks,
   LogIn,
   Network,
@@ -71,6 +72,7 @@ import {
   type ReviewFinding,
   type ReviewModelOption,
   type SeverityLevel,
+  type StatutoryReference,
   updateWorkbenchFinding,
   uploadWorkbenchCase,
   WorkbenchApiError,
@@ -167,6 +169,33 @@ function evidenceLabelKey(source: string | undefined, state: EvidenceState): str
     return 'workbench.evidence.web_iq_grounded'
   }
   return EVIDENCE_STATE_KEY[state] ?? 'workbench.evidence.fallback'
+}
+
+const EGOV_LAW_URL_PREFIX = 'https://laws.e-gov.go.jp/'
+
+/** e-Gov 法令検索の URL だけをリンクにする（javascript: や他ドメインはリンク化しない） */
+function safeEgovUrl(ref: StatutoryReference): string | null {
+  return typeof ref.egov_url === 'string' && ref.egov_url.startsWith(EGOV_LAW_URL_PREFIX) ? ref.egov_url : null
+}
+
+type StatuteVerificationStatus = NonNullable<StatutoryReference['verification_status']>
+
+/**
+ * 公式条文の照合状態。`verification_status` を省略した旧ペイロードでも「条文確認済」を
+ * 過大表示しないよう、条番号と本則抜粋の両方がそろうときだけ article_verified とみなす。
+ */
+function statuteVerificationStatus(ref: StatutoryReference): StatuteVerificationStatus {
+  if (ref.verification_status) return ref.verification_status
+  const articleLabel = (ref.article_label ?? '').trim()
+  if (!articleLabel) return 'law_only'
+  if (ref.article_verified === false || articleLabel.includes('未確認')) return 'article_not_found'
+  if (ref.article_verified === true || (ref.excerpt ?? '').trim()) return 'article_verified'
+  return 'article_not_found'
+}
+
+/** 旧ペイロードの「第八条（現行本則で未確認）」のような注記を外し、条番号だけを表示する */
+function statuteArticleDisplayLabel(ref: StatutoryReference): string {
+  return (ref.article_label ?? '').replace(/（[^（）]*未確認[^（）]*）\s*$/, '').trim()
 }
 
 function isAcceptedIntakeFile(name: string): boolean {
@@ -407,6 +436,12 @@ export function ReviewWorkbench({
     const value = t(key)
     return value && value !== key ? value : fallback
   }
+
+  // e-Gov 公式法令は他の根拠ソースと区別する（照合状態は根拠ソース帯と指摘カードで個別に示す）
+  const evidenceLabel = (source: string | undefined, state: EvidenceState): string =>
+    (source ?? '').trim().toLowerCase() === 'egov_law'
+      ? tx('workbench.evidence.egov_law', 'e-Gov 公式法令')
+      : t(evidenceLabelKey(source, state))
 
   const resetApprovalDraft = () => {
     setApprovalDialogOpen(false)
@@ -1243,6 +1278,15 @@ export function ReviewWorkbench({
         return curRep === baseRep && curCom === baseCom
       }).length,
     [activeCase, draftReplacements, draftComments],
+  )
+
+  // 根拠ソース帯で「照合済」と並べて、引用条文を確認できなかった指摘の件数を隠さず示す
+  const unverifiedStatuteCount = useMemo(
+    () =>
+      (activeCase?.findings ?? []).filter(
+        (f) => f.statutory_reference && statuteVerificationStatus(f.statutory_reference) === 'article_not_found',
+      ).length,
+    [activeCase],
   )
 
   const latestValidApproval = useMemo(
@@ -2867,8 +2911,25 @@ export function ReviewWorkbench({
                               <BadgeCheck className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
                             )}
                             <span className="shrink-0 font-semibold text-[var(--text-primary)]">
-                              {t(evidenceLabelKey(src.source, src.state))}
+                              {evidenceLabel(src.source, src.state)}
                             </span>
+                            {src.source === 'egov_law' &&
+                              (src.state === 'grounded' ? (
+                                <>
+                                  <span className="shrink-0 rounded-full border border-indigo-500/35 bg-indigo-500/10 px-1.5 text-[10px] font-semibold text-indigo-800 dark:text-indigo-200">
+                                    {tx('workbench.evidence.egov_matched', '照合済')}
+                                  </span>
+                                  {unverifiedStatuteCount > 0 && (
+                                    <span className="shrink-0 rounded-full border border-amber-500/45 bg-amber-500/12 px-1.5 text-[10px] font-semibold text-amber-900 dark:text-amber-200">
+                                      {tx('workbench.evidence.egov_article_unverified', '指定条文未確認')} {unverifiedStatuteCount}
+                                    </span>
+                                  )}
+                                </>
+                              ) : (
+                                <span className="shrink-0 rounded-full border border-dashed border-[var(--panel-border)] px-1.5 text-[10px] font-semibold text-[var(--text-muted)]">
+                                  {tx('workbench.evidence.egov_unmatched', '未照合')}
+                                </span>
+                              ))}
                             <span className="max-w-[180px] truncate">{src.title}</span>
                             {usedInVerdict !== null && (
                               <span
@@ -2931,6 +2992,9 @@ export function ReviewWorkbench({
                 const commentPreview = (draftComments[finding.finding_id] ?? '').trim()
                 const customized = hasSavedCustomization(finding) || isFindingDraftDirty(finding)
                 const deletionChosen = finding.decision === 'accepted' && Boolean(finding.delete_match)
+                const statute = finding.statutory_reference ?? null
+                const statuteUrl = statute ? safeEgovUrl(statute) : null
+                const statuteStatus = statute ? statuteVerificationStatus(statute) : null
                 return (
                   <article
                     key={finding.finding_id}
@@ -2958,7 +3022,7 @@ export function ReviewWorkbench({
                         <span className="font-mono text-[10px] text-[var(--text-muted)]">{finding.finding_id}</span>
                       </div>
                       <span className="text-[11px] text-[var(--text-muted)]">
-                        {t(evidenceLabelKey(finding.evidence_source, finding.evidence_state))}
+                        {evidenceLabel(finding.evidence_source, finding.evidence_state)}
                       </span>
                     </div>
 
@@ -2971,6 +3035,114 @@ export function ReviewWorkbench({
                       </div>
                       <div className="mt-1 break-words text-[var(--text-secondary)]">{finding.suggested_guidance}</div>
                     </div>
+
+                    {statute && statuteStatus && (
+                      <div
+                        role="group"
+                        aria-label={tx('workbench.statute.label', 'e-Gov 法令 API v2 照合')}
+                        data-verification-status={statuteStatus}
+                        className={`mt-2 rounded-xl border px-3 py-2 text-xs ${
+                          statuteStatus === 'article_not_found'
+                            ? 'border-amber-500/45 bg-amber-500/[0.07]'
+                            : statuteStatus === 'law_only'
+                              ? 'border-slate-500/30 bg-slate-500/[0.05]'
+                              : 'border-indigo-500/30 bg-indigo-500/[0.06]'
+                        }`}
+                      >
+                        <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
+                          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-indigo-500/40 bg-indigo-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-800 dark:text-indigo-200">
+                            <Landmark className="h-3 w-3" aria-hidden="true" />
+                            {tx('workbench.evidence.egov_law', 'e-Gov 公式法令')}
+                          </span>
+                          {statuteStatus === 'article_verified' ? (
+                            <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-600/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:text-emerald-300">
+                              <BadgeCheck className="h-3 w-3" aria-hidden="true" />
+                              {tx('workbench.statute.article_verified', '条文確認済')}
+                            </span>
+                          ) : statuteStatus === 'law_only' ? (
+                            <span className="shrink-0 rounded-full border border-slate-500/35 bg-slate-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-200">
+                              {tx('workbench.statute.law_only', '法令情報のみ（条文指定なし）')}
+                            </span>
+                          ) : (
+                            <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/45 bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900 dark:text-amber-200">
+                              <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                              {tx('workbench.statute.article_not_found', '指定条文未確認')}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-1 flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                          <span className="min-w-0 break-words font-semibold text-[var(--text-primary)]">
+                            {statute.law_title}
+                            {statute.law_num ? `（${statute.law_num}）` : ''}
+                          </span>
+                          {statuteStatus === 'article_verified' && statute.article_label && (
+                            <span className="shrink-0 font-medium text-indigo-800 dark:text-indigo-200">{statute.article_label}</span>
+                          )}
+                          {statuteStatus === 'article_verified' && (
+                            <span className="shrink-0 tabular-nums text-[11px] text-[var(--text-muted)]">
+                              {statute.enforcement_date
+                                ? `${tx('workbench.statute.enforcement_date', '施行日')}: ${statute.enforcement_date}`
+                                : tx('workbench.statute.enforcement_date_unknown', '施行日情報なし')}
+                            </span>
+                          )}
+                          {statuteStatus === 'law_only' && statute.enforcement_date && (
+                            <span className="shrink-0 tabular-nums text-[11px] text-[var(--text-muted)]">
+                              {tx('workbench.statute.enforcement_date', '施行日')}: {statute.enforcement_date}
+                            </span>
+                          )}
+                        </div>
+                        {statuteStatus === 'article_not_found' && (
+                          <p className="mt-1.5 break-words text-[11px] leading-relaxed text-amber-900 dark:text-amber-200">
+                            {tx(
+                              'workbench.statute.article_not_found_body',
+                              '「{article}」の本則条文は e-Gov API で確認できませんでした。公式法令ページで該当条文と最新の改正状況をご確認ください。',
+                            ).replace(
+                              '{article}',
+                              statuteArticleDisplayLabel(statute) || tx('workbench.statute.cited_article', '引用条文'),
+                            )}
+                          </p>
+                        )}
+                        {statuteStatus === 'article_verified' && statute.excerpt ? (
+                          <details className="mt-1.5" onClick={(e) => e.stopPropagation()}>
+                            <summary className="w-fit cursor-pointer select-none rounded text-[11px] font-medium text-indigo-700 marker:text-indigo-500 hover:underline dark:text-indigo-300">
+                              {tx('workbench.statute.show_article', '公式条文（本則）を表示')}
+                            </summary>
+                            <blockquote className="mt-1.5 whitespace-pre-wrap break-words border-l-2 border-indigo-500/45 pl-2.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                              {statute.excerpt}
+                            </blockquote>
+                            {statuteUrl && (
+                              <a
+                                href={statuteUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                                className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-700 underline-offset-2 hover:underline dark:text-indigo-300"
+                              >
+                                {tx('workbench.statute.open_egov', 'e-Gov 法令検索で全文を確認 ↗')}
+                              </a>
+                            )}
+                          </details>
+                        ) : (
+                          statuteUrl && (
+                            <a
+                              href={statuteUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                              className={`mt-1.5 inline-flex items-center gap-1 text-[11px] font-semibold underline-offset-2 hover:underline ${
+                                statuteStatus === 'article_not_found'
+                                  ? 'text-amber-900 dark:text-amber-200'
+                                  : 'text-indigo-700 dark:text-indigo-300'
+                              }`}
+                            >
+                              {statuteStatus === 'article_not_found'
+                                ? tx('workbench.statute.open_egov_check_article', 'e-Gov 法令検索で該当条文を確認 ↗')
+                                : tx('workbench.statute.open_egov_law', 'e-Gov 法令検索で法令ページを確認 ↗')}
+                            </a>
+                          )
+                        )}
+                      </div>
+                    )}
 
                     {/* 採用で本文に入る置換案を常に見せ、入力欄は「編集して採用」で開く */}
                     {!editorOpen && (replacementPreview || commentPreview) && !deletionChosen && (
