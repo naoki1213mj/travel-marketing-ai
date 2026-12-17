@@ -409,4 +409,50 @@ describe('WorkflowAccordion', () => {
     // content がない video-gen-agent は 'pending' のままであるべき (regression guard)。
     expect(videoStep!.dataset.stepStatus).toBe('pending')
   })
+
+  it('renders Microsoft 4IQ status strip and activates Web IQ only for Foundry-grounded web_search', () => {
+    const fourIqEvents: ToolEvent[] = [
+      { tool: 'query_data_agent', status: 'completed', agent: 'data-search-agent', version: 1 },
+      { tool: 'workiq_foundry_tool', status: 'completed', agent: 'marketing-plan-agent', version: 1, source: 'workiq', provider: 'foundry' },
+      { tool: 'web_search', status: 'completed', agent: 'marketing-plan-agent', version: 1, source: 'web_iq', provider: 'foundry' },
+      { tool: 'foundry_iq_search', status: 'completed', agent: 'regulation-check-agent', version: 1, source: 'foundry', provider: 'foundry' },
+    ]
+
+    const { rerender } = render(
+      <WorkflowAccordion
+        agentProgress={null}
+        textContents={textContents.slice(0, 4)}
+        images={images}
+        toolEvents={fourIqEvents}
+        metrics={null}
+        error={null}
+        onRetry={vi.fn()}
+        t={t}
+        locale="ja"
+      />,
+    )
+
+    expect(screen.getByTestId('iq-status-work_iq')).toHaveAttribute('data-iq-active', 'true')
+    expect(screen.getByTestId('iq-status-fabric_iq')).toHaveAttribute('data-iq-active', 'true')
+    expect(screen.getByTestId('iq-status-foundry_iq')).toHaveAttribute('data-iq-active', 'true')
+    expect(screen.getByTestId('iq-status-web_iq')).toHaveAttribute('data-iq-active', 'true')
+    expect(screen.getByText('4 / 4 used in this run')).toBeInTheDocument()
+
+    // モック/ローカルの web_search では Web IQ をアクティブ扱いしない
+    rerender(
+      <WorkflowAccordion
+        agentProgress={null}
+        textContents={textContents.slice(0, 4)}
+        images={images}
+        toolEvents={[{ tool: 'web_search', status: 'completed', agent: 'marketing-plan-agent', version: 1, source: 'local', provider: 'local' }]}
+        metrics={null}
+        error={null}
+        onRetry={vi.fn()}
+        t={t}
+        locale="ja"
+      />,
+    )
+    expect(screen.getByTestId('iq-status-web_iq')).toHaveAttribute('data-iq-active', 'false')
+    expect(screen.getByText('0 / 4 used in this run')).toBeInTheDocument()
+  })
 })

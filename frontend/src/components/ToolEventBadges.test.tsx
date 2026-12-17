@@ -19,6 +19,23 @@ const t = (key: string) => ({
 }[key] ?? key)
 
 describe('ToolEventBadges', () => {
+  it('highlights Foundry Web IQ tool events with a dedicated badge', () => {
+    const events: ToolEvent[] = [
+      {
+        tool: 'web_search',
+        status: 'completed',
+        agent: 'marketing-plan-agent',
+        source: 'web_iq',
+        provider: 'foundry',
+      },
+    ]
+
+    const { container } = render(<ToolEventBadges events={events} t={t} />)
+
+    expect(container.querySelector('[data-tool-kind="foundry-webiq"]')).not.toBeNull()
+    expect(screen.getByText('Microsoft Foundry Web IQ')).toBeInTheDocument()
+  })
+
   it('highlights canonical Foundry Work IQ tool events with a dedicated badge', () => {
     const events: ToolEvent[] = [
       {

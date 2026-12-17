@@ -2799,8 +2799,25 @@ def _collect_result_outputs(result: object) -> list[object]:
     return collected
 
 
+_FAILED_TOOL_STATUSES = frozenset({"failed", "error", "incomplete", "cancelled", "canceled", "timeout"})
+_FAILED_OUTPUT_TYPE_SUFFIXES = ("_failed", "_error", "_cancelled", "_canceled", "_incomplete")
+
+
+def _is_successful_tool_output(output: object, output_type: str) -> bool:
+    """Responses API のツール呼び出し出力が失敗・未完了でないことを検証する。"""
+    lowered_type = output_type.lower()
+    if lowered_type.endswith(_FAILED_OUTPUT_TYPE_SUFFIXES):
+        return False
+    status = str(_read_mapping_or_attr(output, "status") or "").strip().lower()
+    if status and status in _FAILED_TOOL_STATUSES:
+        return False
+    if _read_mapping_or_attr(output, "error"):
+        return False
+    return True
+
+
 def _extract_tool_names(result: object, agent_name: str, result_text: str) -> list[str]:
-    """Responses 出力から実際に使われたツール名を推定する。"""
+    """Responses 出力から実際に成功実行されたツール名を推定する。"""
     tool_names: list[str] = []
 
     for output in _collect_result_outputs(result):
@@ -2809,6 +2826,8 @@ def _extract_tool_names(result: object, agent_name: str, result_text: str) -> li
             continue
 
         if output_type == "function_call":
+            if not _is_successful_tool_output(output, output_type):
+                continue
             name = _read_mapping_or_attr(output, "name")
             if not isinstance(name, str) or not name:
                 function_obj = _read_mapping_or_attr(output, "function")
@@ -2818,13 +2837,21 @@ def _extract_tool_names(result: object, agent_name: str, result_text: str) -> li
             continue
 
         if output_type == "search_tool_call":
+            if not _is_successful_tool_output(output, output_type):
+                continue
             search_tool_name = _read_mapping_or_attr(output, "tool_name")
             if search_tool_name == "web_search":
                 tool_names.append(normalize_tool_name("web_search"))
             continue
 
         mapped = _TOOL_CALL_TYPE_MAP.get(output_type)
+        if not mapped and (
+            output_type.startswith("web_search_call") or output_type.startswith("bing_grounding_call")
+        ):
+            mapped = "web_search"
         if mapped:
+            if not _is_successful_tool_output(output, output_type):
+                continue
             tool_names.append(normalize_tool_name(mapped))
 
     if agent_name == "video-gen-agent" and result_text.strip():
@@ -4087,7 +4114,7 @@ async def _execute_agent(
                 "completed",
                 agent_name=agent_name,
                 step=step,
-                source="foundry",
+                source="web_iq" if tool_name == "web_search" else "foundry",
                 provider="foundry",
                 inferred=True,
                 evidence=web_search_evidence if tool_name == "web_search" else None,
@@ -4372,11 +4399,13 @@ async def mock_event_generator(user_input: str, conversation_id: str):
             "tool": "web_search",
             "status": "completed",
             "agent": "marketing-plan-agent",
+            "source": "local",
+            "provider": "local",
             "evidence": [
                 {
                     "id": "mock-web-trend",
-                    "title": "旅行市場トレンド",
-                    "source": "web",
+                    "title": "旅行市場トレンド（モック）",
+                    "source": "local",
                     "quote": "春休みのファミリー旅行需要が堅調に推移。",
                     "relevance": 0.7,
                 }
