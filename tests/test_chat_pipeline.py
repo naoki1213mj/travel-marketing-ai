@@ -5030,3 +5030,16 @@ class TestRealAgentFrameworkResponseExtraction:
 
         assert chat_module._extract_tool_names(web_response, "marketing-plan-agent", "結果") == ["web_search"]
         assert chat_module._extract_tool_names(file_response, "marketing-plan-agent", "結果") == []
+
+    def test_ignores_failed_or_incomplete_web_search_calls(self) -> None:
+        bad_response = SimpleNamespace(
+            output=[
+                {"type": "web_search_call", "status": "failed"},
+                {"type": "web_search_call", "status": "incomplete"},
+                {"type": "bing_grounding_call_failed", "status": "completed"},
+                {"type": "web_search_call", "error": "timeout"},
+            ]
+        )
+        assert chat_module._extract_tool_names(bad_response, "marketing-plan-agent", "結果") == []
+        good_response = SimpleNamespace(output=[{"type": "web_search_call", "status": "completed"}])
+        assert chat_module._extract_tool_names(good_response, "marketing-plan-agent", "結果") == ["web_search"]

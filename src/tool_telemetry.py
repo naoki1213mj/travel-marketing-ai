@@ -88,7 +88,7 @@ _AGENT_STEP_KEYS: dict[str, str] = {
 _TOOL_PROVIDERS: dict[str, tuple[str, str]] = {
     "generate_workplace_context_brief": ("workiq", "workiq"),
     "generate_improvement_brief": ("mcp", "mcp"),
-    "web_search": ("foundry", "foundry"),
+    "web_search": ("foundry", "web_iq"),
     "code_interpreter": ("foundry", "foundry"),
     "foundry_iq_search": ("foundry", "foundry"),
 }

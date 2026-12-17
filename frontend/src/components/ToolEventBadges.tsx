@@ -1,6 +1,6 @@
 import { AlertTriangle, BookOpen, Building2, Check, Database, FileSearch, Globe, Image, Loader2, Scale, Search, Sparkles, Star, Target, Video, Wand2, Wrench } from 'lucide-react'
 import type { ToolEvent } from '../hooks/useSSE'
-import { collapseToolEvents, isFoundryWorkIqToolEvent, isToolAttentionStatus, resolveToolProvider } from '../lib/tool-events'
+import { collapseToolEvents, isFoundryWebIqToolEvent, isFoundryWorkIqToolEvent, isToolAttentionStatus, resolveToolProvider } from '../lib/tool-events'
 
 const TOOL_ICONS: Record<string, React.ReactNode> = {
   query_data_agent: <Database className="h-3.5 w-3.5" />,
@@ -57,6 +57,7 @@ export function ToolEventBadges({ events, t }: ToolEventBadgesProps) {
         const source = event.source || (event.agent === 'improvement-mcp' ? 'mcp' : undefined)
         const provider = resolveToolProvider(event)
         const isFoundryWorkIq = isFoundryWorkIqToolEvent(event)
+        const isFoundryWebIq = !isFoundryWorkIq && isFoundryWebIqToolEvent(event)
         const isCompleted = event.status === 'completed' || event.status === 'ok'
         const isFailed = isToolAttentionStatus(event.status)
         const providerToken = provider === 'mcp'
@@ -74,7 +75,9 @@ export function ToolEventBadges({ events, t }: ToolEventBadgesProps) {
             className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs ${
               isFoundryWorkIq
                 ? 'border-sky-400 bg-sky-100 text-sky-900 dark:border-sky-700/60 dark:bg-sky-950/30 dark:text-sky-100'
-                : 'border-[var(--panel-border)] bg-[var(--panel-strong)] text-[var(--text-secondary)]'
+                : isFoundryWebIq
+                  ? 'border-orange-400 bg-orange-100 text-orange-900 dark:border-orange-700/60 dark:bg-orange-950/30 dark:text-orange-100'
+                  : 'border-[var(--panel-border)] bg-[var(--panel-strong)] text-[var(--text-secondary)]'
             }`}
           >
             <span>{resolveToolIcon(event.tool, source)}</span>
@@ -85,6 +88,13 @@ export function ToolEventBadges({ events, t }: ToolEventBadgesProps) {
                 className="rounded-full border border-sky-400 bg-sky-100 px-2 py-0.5 text-[10px] font-semibold text-sky-900 dark:border-sky-700/60 dark:bg-sky-950/40 dark:text-sky-100"
               >
                 {t('tool.source.foundry')} {t('tool.source.workiq')}
+              </span>
+            ) : isFoundryWebIq ? (
+              <span
+                data-tool-kind="foundry-webiq"
+                className="rounded-full border border-orange-400 bg-orange-100 px-2 py-0.5 text-[10px] font-semibold text-orange-900 dark:border-orange-700/60 dark:bg-orange-950/40 dark:text-orange-100"
+              >
+                {t('tool.source.foundry')} {t('tool.source.webiq') === 'tool.source.webiq' ? 'Web IQ' : t('tool.source.webiq')}
               </span>
             ) : (
               <>

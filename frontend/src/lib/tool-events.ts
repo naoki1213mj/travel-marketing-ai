@@ -109,6 +109,23 @@ export function isFoundryWorkIqToolEvent(
     || (normalizedSource === 'workiq' && normalizedProvider === 'foundry')
 }
 
+export function isSuccessfulToolStatus(status?: string): boolean {
+  const normalized = String(status || '').trim().toLowerCase()
+  return normalized === 'completed' || normalized === 'ok' || normalized === 'succeeded'
+}
+
+export function isFoundryWebIqToolEvent(
+  event: Pick<ToolEvent, 'tool' | 'provider' | 'source' | 'agent' | 'status' | 'fallback'>,
+): boolean {
+  if (!isSuccessfulToolStatus(event.status) || event.fallback) return false
+  const normalizedTool = normalizeToolName(String(event.tool || ''))
+  const normalizedSource = String(event.source || '').trim().toLowerCase()
+  const normalizedProvider = String(event.provider || '').trim().toLowerCase()
+  if (normalizedSource === 'local' || normalizedProvider === 'local') return false
+  if (normalizedSource === 'web_iq') return normalizedProvider === '' || normalizedProvider === 'foundry' || normalizedProvider === 'web_iq'
+  return normalizedTool === 'web_search' && (normalizedSource === 'foundry' || normalizedProvider === 'foundry')
+}
+
 export function isToolAttentionStatus(status: string): boolean {
   return new Set([
     'failed',

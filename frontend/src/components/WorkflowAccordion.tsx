@@ -48,10 +48,11 @@ const IMPROVEMENT_STEPS = ALL_STEPS.filter(s => s.key !== 'data-search-agent')
  * "そもそもこのフェーズは Fabric IQ を使うつもりだった" という
  * 設計意図が伝わらないため、想定プロバイダは常に表示する。
  */
-const EXPECTED_IQ_BY_STEP: Record<string, IQBrand | undefined> = {
-  'data-search-agent': 'fabric_iq',
-  'marketing-plan-agent': 'work_iq',
-  'regulation-check-agent': 'foundry_iq',
+// Web IQ は実際に成功したときだけ collectActiveIQBrands 経由で表示し、失敗/未完了/モック試行で誤点灯させない
+const EXPECTED_IQ_BY_STEP: Record<string, IQBrand[]> = {
+  'data-search-agent': ['fabric_iq'],
+  'marketing-plan-agent': ['work_iq'],
+  'regulation-check-agent': ['foundry_iq'],
 }
 
 interface Round {
@@ -351,9 +352,10 @@ export function WorkflowAccordion({
     // the IQStatusStrip at the top tracks "Used / Not yet used" outcome.
     // Bug 3 fix 2026-05-02 (rubber-duck pr1-impl-critique non-blocking #3).
     const stepActiveIQBrands = collectActiveIQBrands(stepTools)
-    const expectedIQ = EXPECTED_IQ_BY_STEP[step.key]
-    if (expectedIQ && hasIQAttempted(stepTools, expectedIQ)) {
-      stepActiveIQBrands.add(expectedIQ)
+    for (const expectedIQ of EXPECTED_IQ_BY_STEP[step.key] ?? []) {
+      if (hasIQAttempted(stepTools, expectedIQ)) {
+        stepActiveIQBrands.add(expectedIQ)
+      }
     }
     // Drop work_iq from per-step badges when the existing hasFoundryWorkIqTool
     // chip already covers it (avoid double display on the marketing-plan step)

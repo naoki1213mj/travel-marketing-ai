@@ -1,21 +1,21 @@
 /**
- * 3IQ ブランド分類: SSE evidence / tool events を Work IQ / Fabric IQ / Foundry IQ に分類する。
+ * 4IQ ブランド分類: SSE evidence / tool events を Work IQ / Fabric IQ / Foundry IQ / Web IQ に分類する。
  *
- * バックエンド (`src/agents/*.py` の `_emit_evidence_event` / `emit_tool_event`) が emit する
- * `source` / `tool` / `agent` の値から、ユーザーに見せる「どの IQ が使われたか」を導出する。
+ * バックエンド (`src/agents/*.py` / `src/api/chat.py`) が emit する `source` / `provider` / `tool` / `agent`
+ * の値から、ユーザーに見せる「どの IQ が使われたか」を導出する。
  * ブランドごとに色 + アイコン名を返し、`IQBadge` / `IQStatusStrip` から共通利用する。
  *
  * デザイン原則:
- * - **azure-grounded のときだけ IQ ブランドを表示する**。`source=local` / `local-check` / `fallback` 等は
- *   IQ ブランドを返さない (silent fallback の signal を消さないため)。
- * - tool 名 / agent 名 / source / metadata.runtime を順に見て分類する。
+ * - **azure-grounded のときだけ IQ ブランドを表示する**。`source=local` / `local-check` / `fallback` 等や
+ *   プロバイダ未証明のモック `source=web` は IQ ブランドを返さない (silent fallback の signal を消さないため)。
+ * - tool 名 / agent 名 / source / provider / metadata.provider を順に見て分類する。
  * - 不明な source は `null` を返す (= IQ チップは出さず、既存の uppercase ラベルを使う)。
  */
 
 import type { EvidenceItem } from './event-schemas'
-import type { ToolEvent } from './tool-events'
+import { isFoundryWebIqToolEvent, isSuccessfulToolStatus, type ToolEvent } from './tool-events'
 
-export type IQBrand = 'work_iq' | 'fabric_iq' | 'foundry_iq'
+export type IQBrand = 'work_iq' | 'fabric_iq' | 'foundry_iq' | 'web_iq'
 
 export interface IQBrandMeta {
   brand: IQBrand
@@ -28,7 +28,7 @@ export interface IQBrandMeta {
   /** 凡例で使う 1 行の説明 (i18n key, fallback あり) */
   descriptionKey: string
   /** lucide-react のアイコン名 (component import 側で resolve) */
-  iconName: 'Sparkles' | 'Database' | 'BookOpen'
+  iconName: 'Sparkles' | 'Database' | 'BookOpen' | 'Globe'
 }
 
 export const IQ_BRANDS: Record<IQBrand, IQBrandMeta> = {
@@ -62,6 +62,16 @@ export const IQ_BRANDS: Record<IQBrand, IQBrandMeta> = {
     descriptionKey: 'iq.foundry_iq.description',
     iconName: 'BookOpen',
   },
+  web_iq: {
+    brand: 'web_iq',
+    defaultLabel: 'Web IQ',
+    chipClass:
+      'border-orange-300/70 bg-orange-100/80 text-orange-800 dark:border-orange-700/60 dark:bg-orange-950/40 dark:text-orange-200',
+    tileClass:
+      'border-orange-400 bg-orange-100 text-orange-900 dark:border-orange-700/60 dark:bg-orange-950/40 dark:text-orange-100',
+    descriptionKey: 'iq.web_iq.description',
+    iconName: 'Globe',
+  },
 }
 
 const FABRIC_IQ_SOURCES = new Set([
@@ -82,6 +92,12 @@ const WORK_IQ_SOURCES = new Set([
   'work_iq',
 ])
 
+const WEB_IQ_SOURCES = new Set([
+  'web_iq',
+  'webiq',
+  'foundry_web_search',
+])
+
 const FABRIC_IQ_TOOLS = new Set([
   'query_data_agent',
 ])
@@ -98,30 +114,54 @@ const WORK_IQ_TOOLS = new Set([
   'generate_workplace_context_brief',
 ])
 
+const WEB_IQ_TOOLS = new Set([
+  'web_search',
+])
+
 /** evidence item から IQ brand を推定する。azure-grounded でないなら null。 */
 export function classifyEvidence(item: EvidenceItem): IQBrand | null {
   const source = (item.source || '').trim().toLowerCase()
   if (FABRIC_IQ_SOURCES.has(source)) return 'fabric_iq'
   if (FOUNDRY_IQ_SOURCES.has(source)) return 'foundry_iq'
   if (WORK_IQ_SOURCES.has(source)) return 'work_iq'
-  // local / local-check / fallback はあえて IQ ブランドを付けない (silent fallback の信号を消さない)
+  if (WEB_IQ_SOURCES.has(source)) return 'web_iq'
+  const metaProvider = String(item.metadata?.provider ?? '').trim().toLowerCase()
+  if (source === 'web' && (metaProvider === 'foundry_web_search' || metaProvider === 'web_iq')) {
+    return 'web_iq'
+  }
+  // local / local-check / fallback / provider 未証明の web はあえて IQ ブランドを付けない (silent fallback 保護)
   return null
 }
 
-/** tool event 全体から IQ brand を推定する。tool 名と agent 名で fallback 判定する。 */
+function isLocalToolEvent(event: Pick<ToolEvent, 'source' | 'provider'>): boolean {
+  const source = (event.source || '').trim().toLowerCase()
+  const provider = (event.provider || '').trim().toLowerCase()
+  return source === 'local' || provider === 'local'
+}
+
+/** tool event 全体から IQ brand を推定する。成功完了かつ Azure 由来と確認できる場合のみ認定する。 */
 export function classifyToolEvent(event: ToolEvent): IQBrand | null {
+  if (!isSuccessfulToolStatus(event.status) || event.fallback || isLocalToolEvent(event)) {
+    return null
+  }
   const tool = (event.tool || '').trim().toLowerCase()
   const agent = (event.agent || '').trim().toLowerCase()
 
-  if (WORK_IQ_TOOLS.has(tool)) return 'work_iq'
+  if (WORK_IQ_TOOLS.has(tool)) {
+    return 'work_iq'
+  }
   if (FABRIC_IQ_TOOLS.has(tool)) {
-    // 失敗 / fallback 状態のときはブランドを付けない
-    if (event.status === 'failed' || event.fallback) return null
     return 'fabric_iq'
   }
   if (FOUNDRY_IQ_TOOLS.has(tool)) {
-    if (event.status === 'failed' || event.fallback) return null
     return 'foundry_iq'
+  }
+  if (WEB_IQ_TOOLS.has(tool)) {
+    if (isFoundryWebIqToolEvent(event)) {
+      return 'web_iq'
+    }
+    const hasWebIqEvidence = (event.evidence ?? []).some(item => classifyEvidence(item) === 'web_iq')
+    return hasWebIqEvidence ? 'web_iq' : null
   }
 
   // search_sales_history / search_customer_reviews は source ベースで分類する
@@ -134,7 +174,11 @@ export function classifyToolEvent(event: ToolEvent): IQBrand | null {
     return null
   }
 
-  // search_safety_info / search_market_trends は上の FOUNDRY_IQ_TOOLS で扱うので二重にしない
+  // レガシー経路の search_market_trends / search_safety_info は Web IQ 実根拠があるときだけ認定（静的フォールバックは null）
+  if (tool === 'search_market_trends' || tool === 'search_safety_info') {
+    const hasWebIqEvidence = (event.evidence ?? []).some(item => classifyEvidence(item) === 'web_iq')
+    return hasWebIqEvidence ? 'web_iq' : null
+  }
 
   // marketing-plan-agent + work_iq 関連 evidence
   if (agent === 'marketing-plan-agent') {
@@ -149,14 +193,15 @@ export function classifyToolEvent(event: ToolEvent): IQBrand | null {
   return null
 }
 
-/** 配列から使われた IQ ブランド集合を返す (重複排除)。failed/fallback の event は無視する。 */
+/** 配列から使われた IQ ブランド集合を返す (重複排除)。未完了・失敗・fallback・local の event は無視する。 */
 export function collectActiveIQBrands(events: ToolEvent[]): Set<IQBrand> {
   const brands = new Set<IQBrand>()
   for (const event of events) {
-    const isFailedOrFallback = event.status === 'failed' || Boolean(event.fallback)
+    if (!isSuccessfulToolStatus(event.status) || Boolean(event.fallback) || isLocalToolEvent(event)) {
+      continue
+    }
     const fromTool = classifyToolEvent(event)
     if (fromTool) brands.add(fromTool)
-    if (isFailedOrFallback) continue
     for (const item of event.evidence ?? []) {
       const fromEvidence = classifyEvidence(item)
       if (fromEvidence) brands.add(fromEvidence)
@@ -166,19 +211,15 @@ export function collectActiveIQBrands(events: ToolEvent[]): Set<IQBrand> {
 }
 
 /**
- * 指定 IQ ブランドの tool が attempted されたか (成功・失敗・fallback 問わず) を返す。
- *
- * Bug 3 (per-step IQ phase header chip) で使う。`collectActiveIQBrands` は
- * fallback / failed のときに null を返してチップを消すが、それだと
- * "Fabric DA を呼んだが SQL に fallback した" 状況で Fabric IQ chip が
- * 一切出ないため、デモで provider 設計意図が伝わらない。
- *
- * このヘルパーは tool 名が IQ family に属するかだけを見るので、
- * 「呼ぼうとしたが失敗した」のも attempted として扱う。
+ * 指定 IQ ブランドの tool が Azure 経路として attempted されたかを返す。
+ * （プロバイダ未指定のレガシーモックや local ソースは除外する）
  */
 export function hasIQAttempted(events: ToolEvent[], brand: IQBrand): boolean {
   for (const event of events) {
+    if (isLocalToolEvent(event)) continue
     const tool = (event.tool || '').trim().toLowerCase()
+    const source = (event.source || '').trim().toLowerCase()
+    const provider = (event.provider || '').trim().toLowerCase()
     if (brand === 'fabric_iq') {
       if (FABRIC_IQ_TOOLS.has(tool)) return true
       if (tool === 'search_sales_history' || tool === 'search_customer_reviews') return true
@@ -186,6 +227,9 @@ export function hasIQAttempted(events: ToolEvent[], brand: IQBrand): boolean {
       if (FOUNDRY_IQ_TOOLS.has(tool)) return true
     } else if (brand === 'work_iq') {
       if (WORK_IQ_TOOLS.has(tool)) return true
+    } else if (brand === 'web_iq') {
+      if (WEB_IQ_SOURCES.has(source)) return true
+      if (WEB_IQ_TOOLS.has(tool) && (source === 'foundry' || provider === 'foundry')) return true
     }
   }
   return false

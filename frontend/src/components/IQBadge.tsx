@@ -1,12 +1,12 @@
 /**
- * 3IQ (Work IQ / Fabric IQ / Foundry IQ) のブランドチップ + 上部ステータスストリップ。
+ * 4IQ (Work IQ / Fabric IQ / Foundry IQ / Web IQ) のブランドチップ + 上部ステータスストリップ。
  *
  * デモで「どの IQ が使われたか」を視覚的にアピールするためのコンポーネント:
  * - `IQBadge` — 1 つの IQ ブランドを色付きチップで表示
- * - `IQStatusStrip` — 3 つの IQ ブランドの ON/OFF を一目で見せる top-level header
+ * - `IQStatusStrip` — 4 つの IQ ブランドの ON/OFF を一目で見せる top-level header
  */
 
-import { BookOpen, Database, Sparkles, type LucideIcon } from 'lucide-react'
+import { BookOpen, Database, Globe, Sparkles, type LucideIcon } from 'lucide-react'
 import { type IQBrand, IQ_BRANDS, collectActiveIQBrands } from '../lib/iq-brand'
 import type { ToolEvent } from '../lib/tool-events'
 
@@ -14,6 +14,7 @@ const ICONS: Record<IQBrand, LucideIcon> = {
   work_iq: Sparkles,
   fabric_iq: Database,
   foundry_iq: BookOpen,
+  web_iq: Globe,
 }
 
 interface IQBadgeProps {
@@ -47,18 +48,15 @@ interface IQStatusStripProps {
 }
 
 /**
- * Workflow 上部に常設する "3IQ Status" インジケータ。
+ * Workflow 上部に常設する "4IQ Status" インジケータ。
  *
- * 各 IQ について:
- * - 使われていれば色付きチップ + 「使用中」badge
- * - まだ使われていなければ淡いグレーアウト + 「待機」
- *
- * 1 つのプロンプトの実行中にどの IQ がいつ点灯したか視覚的に追えるため、
- * デモで「Microsoft 3IQ をフルに使っている」アピールに直結する。
+ * 各 IQ (Work IQ / Fabric IQ / Foundry IQ / Web IQ) について:
+ * - 使われていれば色付きチップ + 「使用済み」badge
+ * - まだ使われていなければ淡いグレーアウト + 「未使用」
  */
 export function IQStatusStrip({ toolEvents, t }: IQStatusStripProps) {
   const activeBrands = collectActiveIQBrands(toolEvents)
-  const allBrands: IQBrand[] = ['work_iq', 'fabric_iq', 'foundry_iq']
+  const allBrands: IQBrand[] = ['work_iq', 'fabric_iq', 'foundry_iq', 'web_iq']
   return (
     <div className="rounded-2xl border border-[var(--panel-border)] bg-[var(--panel-strong)] p-3" data-testid="iq-status-strip">
       <div className="mb-2 flex items-center justify-between">
@@ -66,19 +64,19 @@ export function IQStatusStrip({ toolEvents, t }: IQStatusStripProps) {
           {(() => {
             const k = 'iq.status_strip.title'
             const v = t(k)
-            return v === k ? 'Microsoft 3IQ usage' : v
+            return v === k ? 'Microsoft 4IQ usage' : v
           })()}
         </h4>
         <span className="text-[10px] text-[var(--text-muted)]">
           {(() => {
             const k = 'iq.status_strip.active_count'
             const v = t(k)
-            const tpl = v === k ? '{n} / 3 used in this run' : v
+            const tpl = v === k ? '{n} / 4 used in this run' : v
             return tpl.replace('{n}', String(activeBrands.size))
           })()}
         </span>
       </div>
-      <div className="grid grid-cols-3 gap-2">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
         {allBrands.map(brand => {
           const meta = IQ_BRANDS[brand]
           const isActive = activeBrands.has(brand)
