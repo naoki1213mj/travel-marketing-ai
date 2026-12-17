@@ -1,6 +1,6 @@
-import { AlertTriangle, BookOpen, Building2, Check, Database, FileSearch, Globe, Image, Loader2, Scale, Search, Sparkles, Star, Target, Video, Wand2, Wrench } from 'lucide-react'
+import { AlertTriangle, BookOpen, Building2, Check, CircleAlert, CircleMinus, Database, FileSearch, Globe, Image, Loader2, Scale, Search, Sparkles, Star, Target, Video, Wand2, Wrench } from 'lucide-react'
 import type { ToolEvent } from '../hooks/useSSE'
-import { collapseToolEvents, isFoundryWebIqToolEvent, isFoundryWorkIqToolEvent, isToolAttentionStatus, resolveToolProvider } from '../lib/tool-events'
+import { collapseToolEvents, isFoundryWebIqToolEvent, isFoundryWorkIqToolEvent, isSettledNonSuccessToolStatus, isToolAttentionStatus, resolveToolProvider } from '../lib/tool-events'
 
 const TOOL_ICONS: Record<string, React.ReactNode> = {
   query_data_agent: <Database className="h-3.5 w-3.5" />,
@@ -60,10 +60,12 @@ export function ToolEventBadges({ events, t }: ToolEventBadgesProps) {
         const isFoundryWebIq = !isFoundryWorkIq && isFoundryWebIqToolEvent(event)
         const isCompleted = event.status === 'completed' || event.status === 'ok'
         const isFailed = isToolAttentionStatus(event.status)
+        const isSkipped = event.status === 'skipped'
+        const isPartial = event.status === 'partial'
         const providerToken = provider === 'mcp'
           ? 'azure-functions-mcp'
           : provider
-        const statusLabelKey = isToolAttentionStatus(event.status) ? `tool.status.${event.status}` : null
+        const statusLabelKey = isFailed || isSettledNonSuccessToolStatus(event.status) ? `tool.status.${event.status}` : null
 
         return (
           <span
@@ -124,7 +126,11 @@ export function ToolEventBadges({ events, t }: ToolEventBadgesProps) {
               </span>
             ))}
             {statusLabelKey && (
-              <span className="rounded-full border border-amber-300/80 bg-amber-100/80 px-2 py-0.5 text-[10px] font-medium text-amber-800 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200">
+              <span
+                className={isSkipped
+                  ? 'rounded-full border border-[var(--panel-border)] bg-[var(--surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-muted)]'
+                  : 'rounded-full border border-amber-300/80 bg-amber-100/80 px-2 py-0.5 text-[10px] font-medium text-amber-800 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200'}
+              >
                 {t(statusLabelKey)}
               </span>
             )}
@@ -139,11 +145,24 @@ export function ToolEventBadges({ events, t }: ToolEventBadgesProps) {
               </span>
             )}
             <span className="text-[10px] uppercase tracking-[0.12em] text-[var(--text-muted)]">{event.agent}</span>
-            <span className={isCompleted ? 'text-green-500' : isFailed ? 'text-amber-500' : 'text-yellow-500'}>
+            <span
+              data-tool-status-icon={isCompleted ? 'completed' : isFailed ? 'attention' : isSkipped ? 'skipped' : isPartial ? 'partial' : 'running'}
+              className={isCompleted
+                ? 'text-green-500'
+                : isFailed || isPartial
+                  ? 'text-amber-500'
+                  : isSkipped
+                    ? 'text-[var(--text-muted)]'
+                    : 'text-yellow-500'}
+            >
               {isCompleted ? (
                 <Check className="h-3 w-3" />
               ) : isFailed ? (
                 <AlertTriangle className="h-3 w-3" />
+              ) : isPartial ? (
+                <CircleAlert className="h-3 w-3" />
+              ) : isSkipped ? (
+                <CircleMinus className="h-3 w-3" />
               ) : (
                 <Loader2 className="h-3 w-3 animate-spin" />
               )}

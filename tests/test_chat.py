@@ -710,6 +710,177 @@ def test_approve_revision_forwards_work_iq_bearer_token(monkeypatch):
     assert captured["work_iq_access_token"] == "delegated-token"
 
 
+def _parse_sse_stream(text: str) -> list[tuple[str, dict]]:
+    import json
+
+    parsed: list[tuple[str, dict]] = []
+    for block in text.split("\n\n"):
+        lines = block.strip().split("\n")
+        if len(lines) < 2 or not lines[0].startswith("event: "):
+            continue
+        parsed.append((lines[0].removeprefix("event: "), json.loads(lines[1].removeprefix("data: "))))
+    return parsed
+
+
+def test_approve_preflight_block_keeps_durable_pending_approval_for_cold_restore(monkeypatch):
+    """承認待ち修正の Work IQ token 欠落拒否で永続化済み awaiting_approval を壊さず、再起動後も有効 token で再試行できる。"""
+    import json
+
+    from src import conversations as conversations_module
+    from src.api import chat as chat_module
+
+    monkeypatch.delenv("COSMOS_DB_ENDPOINT", raising=False)
+    monkeypatch.setattr(conversations_module, "_memory_store", {})
+    monkeypatch.setattr(conversations_module, "_conversation_locks", {})
+    monkeypatch.setattr(conversations_module, "_cosmos_client", None)
+    monkeypatch.setattr(conversations_module, "_cosmos_initialized", True)
+    monkeypatch.setattr(chat_module, "_pending_approvals", {})
+    monkeypatch.setattr(
+        "src.api.chat.extract_request_identity",
+        lambda _request, expected_tenant_id="", enforce_owner_boundary=False: {
+            "user_id": "user-b44",
+            "auth_mode": "delegated",
+            "oid": "oid-1",
+            "tid": "tid-1",
+            "upn": "user@example.com",
+            "auth_error": None,
+        },
+    )
+    marketing_tokens: list[str] = []
+
+    async def fake_execute_agent(
+        agent_name: str,
+        agent_step: int,
+        user_input: str,
+        conversation_id: str,
+        model_settings: dict | None = None,
+        workflow_settings: dict | None = None,
+        work_iq_session: dict | None = None,
+        work_iq_access_token: str = "",
+        work_iq_mcp_access_token: str = "",
+        total_steps: int = 5,
+        include_done: bool = False,
+        caller_auth_mode: str = "anonymous",
+        work_iq_invocation_id: str = "",
+    ):
+        del agent_step, user_input, conversation_id, model_settings, workflow_settings, work_iq_session
+        del work_iq_mcp_access_token, total_steps, include_done, caller_auth_mode
+        assert agent_name == "marketing-plan-agent"
+        marketing_tokens.append(work_iq_access_token)
+        return {
+            "events": [
+                chat_module._format_tool_event_sse(
+                    chat_module._build_agent_tool_event(
+                        "workiq_foundry_tool",
+                        "completed",
+                        agent_name="marketing-plan-agent",
+                        step=2,
+                        source="workiq",
+                        provider="foundry",
+                        display_name="Work IQ context tools",
+                        invocation_id=work_iq_invocation_id or None,
+                    )
+                ),
+                chat_module.format_sse(
+                    chat_module.SSEEventType.TEXT,
+                    {"content": "# 沖縄ファミリープラン v2", "agent": "marketing-plan-agent"},
+                ),
+            ],
+            "text": "# 沖縄ファミリープラン v2",
+            "success": True,
+            "latency_seconds": 0.1,
+            "tool_calls": 1,
+        }
+
+    monkeypatch.setattr(chat_module, "_execute_agent", fake_execute_agent)
+
+    conversation_id = "conv-b44-cold-restore"
+    stored_token = "stored-approval-token"
+    workflow_settings = {
+        "manager_approval_enabled": False,
+        "manager_email": "",
+        "marketing_plan_runtime": "foundry_preprovisioned",
+        "work_iq_runtime": "foundry_tool",
+    }
+    asyncio.run(
+        conversations_module.save_conversation(
+            conversation_id,
+            "沖縄のファミリープランを企画して",
+            [
+                {"event": "text", "data": {"content": "## 分析結果\n- 30 代ファミリー層が増加", "agent": "data-search-agent"}},
+                {"event": "text", "data": {"content": "# 沖縄ファミリープラン v1", "agent": "marketing-plan-agent"}},
+                {
+                    "event": "approval_request",
+                    "data": {
+                        "prompt": "確認してください",
+                        "conversation_id": conversation_id,
+                        "plan_markdown": "# 沖縄ファミリープラン v1",
+                        "workflow_settings": workflow_settings,
+                        "approval_scope": "user",
+                    },
+                },
+            ],
+            metrics={
+                chat_module._PENDING_APPROVAL_TOKEN_METADATA_KEY: stored_token,
+                chat_module.CONVERSATION_SETTINGS_METADATA_KEY: {"work_iq_enabled": True, "source_scope": ["meeting_notes"]},
+                chat_module.WORK_IQ_SESSION_METADATA_KEY: {
+                    "enabled": True,
+                    "source_scope": ["meeting_notes"],
+                    "auth_mode": "delegated",
+                    "owner_oid": "oid-1",
+                    "owner_tid": "tid-1",
+                    "owner_upn": "user@example.com",
+                    "status": "completed",
+                    "brief_source_metadata": [{"source": "meeting_notes", "label": "会議メモ", "status": "connector_used"}],
+                },
+            },
+            status="awaiting_approval",
+            owner_id="user-b44",
+        )
+    )
+
+    def load_stored() -> dict:
+        stored = asyncio.run(conversations_module.get_conversation(conversation_id, owner_id="user-b44"))
+        assert stored is not None
+        return stored
+
+    blocked = client.post(
+        f"/api/chat/{conversation_id}/approve",
+        json={"conversation_id": conversation_id, "response": "キャッチコピーを爽やかに", "approval_token": stored_token},
+    )
+
+    blocked_events = _parse_sse_stream(blocked.text)
+    assert [(event_name, payload.get("status") or payload.get("code")) for event_name, payload in blocked_events] == [
+        ("tool_event", "auth_required"),
+        ("error", "WORKIQ_AUTH_REQUIRED"),
+    ]
+    assert "connector_used" not in json.dumps(blocked_events[0][1], ensure_ascii=False)
+    assert marketing_tokens == []
+    stored_after_block = load_stored()
+    assert stored_after_block["status"] == "awaiting_approval"
+    assert stored_after_block["metadata"][chat_module._PENDING_APPROVAL_TOKEN_METADATA_KEY] == stored_token
+    assert len(stored_after_block["messages"]) == 3
+
+    # プロセス再起動相当: in-memory の pending approval を失っても永続化状態から復元できる
+    chat_module._pending_approvals.clear()
+    retried = client.post(
+        f"/api/chat/{conversation_id}/approve",
+        headers={"Authorization": "Bearer delegated-token"},
+        json={"conversation_id": conversation_id, "response": "キャッチコピーを爽やかに", "approval_token": stored_token},
+    )
+
+    retried_events = _parse_sse_stream(retried.text)
+    assert not any(event_name == "error" for event_name, _payload in retried_events)
+    approval_requests = [payload for event_name, payload in retried_events if event_name == "approval_request"]
+    assert len(approval_requests) == 1
+    rotated_token = approval_requests[0]["approval_token"]
+    assert rotated_token and rotated_token != stored_token
+    assert marketing_tokens == ["delegated-token"]
+    stored_after_retry = load_stored()
+    assert stored_after_retry["status"] == "awaiting_approval"
+    assert stored_after_retry["metadata"][chat_module._PENDING_APPROVAL_TOKEN_METADATA_KEY] == rotated_token
+
+
 def test_load_pending_approval_context_restores_previous_versions(monkeypatch):
     """保存済み会話から承認待ちコンテキストを復元する際に比較用バージョンも再構築する"""
     from src.api import chat as chat_module
@@ -1041,6 +1212,70 @@ async def test_ensure_regulation_foundry_iq_used_returns_false_on_error(monkeypa
     used = await _ensure_regulation_foundry_iq_used("北海道スキー企画", 4, collector)
 
     assert used is False
+
+
+def test_dedupe_tool_event_payloads_keeps_fallback_variants_and_prefers_evidence():
+    """fallback 違いは別 event として残し、同一 key では evidence を持つ後続 event を優先する。"""
+    from src.api.chat import _dedupe_tool_event_payloads
+
+    base = {
+        "tool": "foundry_iq_search",
+        "status": "completed",
+        "agent": "regulation-check-agent",
+        "step_key": "regulation-check-agent",
+        "source": "foundry",
+    }
+    bare = {**base, "event_id": "bare"}
+    blocked = {**base, "event_id": "blocked", "fallback": "blocked_by_guard"}
+    rich = {**base, "event_id": "rich", "evidence": [{"id": "kb-1", "title": "景品表示法", "source": "foundry_iq"}]}
+
+    deduped = _dedupe_tool_event_payloads([bare, blocked, rich])
+
+    assert [event["event_id"] for event in deduped] == ["rich", "blocked"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prefetch_result", "expected_completed"),
+    [
+        (
+            {"source": "foundry", "provider": "foundry", "fallback": None},
+            [("foundry", None, "prefetch"), ("foundry", None, "model-1"), ("foundry", None, "model-2")],
+        ),
+        (
+            {"source": "local-check", "provider": "local", "fallback": "local-regulation-rules"},
+            [
+                ("local-check", "local-regulation-rules", "prefetch"),
+                ("foundry", None, "model-1"),
+                ("foundry", None, "model-2"),
+            ],
+        ),
+    ],
+)
+async def test_dedupe_tool_event_payloads_keeps_distinct_foundry_iq_invocations(prefetch_result, expected_completed):
+    """prefetch + モデル起点の KB 検索 2 回は invocation ごとに evidence 付きで残り、同一 invocation の重複だけ除外する。"""
+    from src.api.chat import _dedupe_tool_event_payloads
+    from src.tool_telemetry import tool_event_context, trace_tool_invocation
+
+    collector: list = []
+    with tool_event_context(collector.append, agent_name="regulation-check-agent", step=4):
+        for label, result in (("prefetch", prefetch_result), ("model-1", {}), ("model-2", {})):
+            async with trace_tool_invocation(
+                "search_knowledge_base",
+                agent_name="regulation-check-agent",
+                source="foundry",
+                provider="foundry",
+            ) as trace:
+                trace.set_result(**result, evidence=[{"id": label, "title": label, "source": "foundry_iq"}])
+    # 同一 invocation の evidence 無し重複 emit は 1 件に畳まれる
+    collector.append({key: value for key, value in collector[-1].items() if key != "evidence"})
+
+    deduped = _dedupe_tool_event_payloads(collector)
+    completed = [event for event in deduped if event["tool"] == "foundry_iq_search" and event["status"] == "completed"]
+
+    assert [(event["source"], event.get("fallback"), event["evidence"][0]["id"]) for event in completed] == expected_completed
+    assert len({event["invocation_id"] for event in completed}) == 3
+    assert sum(1 for event in deduped if event["status"] == "running") == 3
 
 
 def test_build_approval_request_data_includes_manager_url_only_for_manual_delivery():

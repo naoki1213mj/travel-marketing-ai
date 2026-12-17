@@ -4,18 +4,26 @@ import asyncio
 import json
 import logging
 import re
+import urllib.error
 import urllib.request
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any
 
 from agent_framework import tool
+from azure.core.credentials import TokenCredential
 from azure.core.exceptions import ClientAuthenticationError
-from azure.identity import DefaultAzureCredential
 
+from src.agent_client import get_shared_credential
 from src.agents._shared_instructions import get_pipeline_header
 from src.config import get_settings
-from src.tool_telemetry import build_tool_event_data, emit_tool_event, redact_sensitive_text, trace_tool_invocation
+from src.tool_telemetry import (
+    ToolTraceOutcome,
+    build_tool_event_data,
+    emit_tool_event,
+    redact_sensitive_text,
+    trace_tool_invocation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +45,16 @@ def _emit_regulation_evidence_event(
     evidence: list[dict[str, object]],
     charts: list[dict[str, object]] | None = None,
     fallback: str | None = None,
+    trace: ToolTraceOutcome | None = None,
 ) -> None:
-    """規制チェックで利用した根拠を追加の tool_event として送る。"""
+    """規制チェックで利用した根拠を記録する。
+
+    `trace` が渡された場合は別の completed event を発行せず、`trace_tool_invocation` の
+    唯一の終端 completed event に source / evidence / fallback を載せる。
+    """
+    if trace is not None:
+        trace.set_result(source=source, provider=provider, evidence=evidence, charts=charts, fallback=fallback)
+        return
     emit_tool_event(
         build_tool_event_data(
             tool_name,
@@ -72,7 +88,18 @@ def _fallback_regulation_evidence(query: str) -> list[dict[str, object]]:
     ]
 
 
-def _reference_evidence(references: list[dict[str, Any]], *, source: str) -> list[dict[str, object]]:
+def _scoped_evidence_id(base_id: str, invocation_id: str | None) -> str:
+    """evidence ID を tool invocation 単位にスコープし、別検索の ID 衝突を防ぐ。"""
+    normalized_invocation_id = (invocation_id or "").strip()
+    return f"{normalized_invocation_id}:{base_id}" if normalized_invocation_id else base_id
+
+
+def _reference_evidence(
+    references: list[dict[str, Any]],
+    *,
+    source: str,
+    invocation_id: str | None = None,
+) -> list[dict[str, object]]:
     top_k = _iq_top_k_var.get()
     score_threshold = _iq_score_threshold_var.get()
     evidence: list[dict[str, object]] = []
@@ -82,7 +109,7 @@ def _reference_evidence(references: list[dict[str, Any]], *, source: str) -> lis
         if score < score_threshold:
             continue
         item: dict[str, object] = {
-            "id": f"{source}-reference-{index + 1}",
+            "id": _scoped_evidence_id(f"{source}-reference-{index + 1}", invocation_id),
             "title": title[:100],
             "source": source,
             "relevance": min(max(score, 0), 1),
@@ -96,7 +123,13 @@ def _reference_evidence(references: list[dict[str, Any]], *, source: str) -> lis
     return evidence
 
 
-def _result_evidence(results: list[dict[str, Any]], *, source: str, query: str) -> list[dict[str, object]]:
+def _result_evidence(
+    results: list[dict[str, Any]],
+    *,
+    source: str,
+    query: str,
+    invocation_id: str | None = None,
+) -> list[dict[str, object]]:
     top_k = _iq_top_k_var.get()
     evidence: list[dict[str, object]] = []
     for index, result in enumerate(results[:top_k]):
@@ -104,7 +137,7 @@ def _result_evidence(results: list[dict[str, Any]], *, source: str, query: str) 
         title = result.get("title") or result.get("source") or "規制ナレッジ"
         evidence.append(
             {
-                "id": f"{source}-result-{index + 1}",
+                "id": _scoped_evidence_id(f"{source}-result-{index + 1}", invocation_id),
                 "title": str(title)[:100],
                 "source": source,
                 "quote": _safe_evidence_quote(content),
@@ -131,6 +164,7 @@ def _local_check_chart(rows: list[dict[str, object]], *, title: str, source: str
 # Knowledge Base 名（setup_knowledge_base.py で作成）
 _KB_NAME = "regulations-kb"
 _KB_API_VERSION = "2025-11-01-preview"
+_SEARCH_TOKEN_SCOPE = "https://search.azure.com/.default"
 
 # Search エンドポイントのキャッシュ
 _search_endpoint: str | None = None
@@ -154,13 +188,20 @@ def set_iq_search_params(
     _iq_reasoning_effort_var.set(reasoning_effort)
 
 
+def _get_search_credential() -> TokenCredential:
+    """Azure AI Search / Foundry project 呼び出し用の共有 credential を返す (トークンキャッシュ再利用)。"""
+    return get_shared_credential()
+
+
 def _get_search_credentials() -> tuple[str, str]:
     """Azure AI Search のエンドポイントと API key を取得する。
 
     優先順位 (rubber-duck 監査 2026-05-02):
       1. `get_settings()` から `search_endpoint` / `search_api_key` (env var
          `SEARCH_ENDPOINT` または `AZURE_SEARCH_ENDPOINT`、`SEARCH_API_KEY`
-         または `AZURE_SEARCH_API_KEY` を解決済)
+         または `AZURE_SEARCH_API_KEY` を解決済)。endpoint だけが設定されている場合は
+         Managed Identity 専用構成とみなし、api key 空のまま即座に返す
+         (project connection の lookup は行わない)。
       2. Foundry project connection (project endpoint 経由で credentials を取得)
 
     `os.environ` を直接読むと alias env var (`AZURE_SEARCH_*`) が無視され、
@@ -177,7 +218,7 @@ def _get_search_credentials() -> tuple[str, str]:
     settings = get_settings()
     ep = str(settings.get("search_endpoint", "") or "").strip()
     key = str(settings.get("search_api_key", "") or "").strip()
-    if ep and key:
+    if ep:
         _search_endpoint = ep.rstrip("/")
         _search_api_key = key
         return _search_endpoint, _search_api_key
@@ -190,7 +231,7 @@ def _get_search_credentials() -> tuple[str, str]:
         from azure.ai.projects import AIProjectClient
         from azure.ai.projects.models import ConnectionType
 
-        client = AIProjectClient(endpoint=endpoint, credential=DefaultAzureCredential())
+        client = AIProjectClient(endpoint=endpoint, credential=_get_search_credential())
         conn = client.connections.get_default(
             connection_type=ConnectionType.AZURE_AI_SEARCH,
             include_credentials=True,
@@ -267,13 +308,19 @@ def _is_allowed_knowledge_base(kb_name: str) -> bool:
         return False
 
 
-async def _guard_kb_payload(payload: str, query: str) -> str:
-    """外部 KB 応答にプロンプト注入パターンが含まれる場合はモデルへ渡さず拒否する。"""
+async def _guard_kb_payload(payload: str, query: str, trace: ToolTraceOutcome | None = None) -> str:
+    """外部 KB 応答にプロンプト注入パターンが含まれる場合はモデルへ渡さず拒否する。
+
+    `trace` が渡された場合、遮断時は終端 completed event を grounded 扱いにしないよう
+    `fallback="blocked_by_guard"` を記録し、遮断した応答由来の evidence も載せない。
+    """
     from src.middleware import check_tool_response
 
     shield = await check_tool_response(payload)
     if not shield.is_safe:
         logger.warning("Foundry IQ ツール応答に危険パターンを検知したため遮断しました: %s", shield.details)
+        if trace is not None:
+            trace.set_result(evidence=None, charts=None, fallback="blocked_by_guard")
         return json.dumps(
             {
                 "source": "blocked_by_guard",
@@ -286,8 +333,59 @@ async def _guard_kb_payload(payload: str, query: str) -> str:
     return payload
 
 
+def _close_http_error(exc: urllib.error.HTTPError) -> None:
+    """HTTPError の応答を best-effort に close する (close 失敗で後続のフォールバックを止めない)。"""
+    try:
+        exc.close()
+    except Exception:  # noqa: BLE001 - close 失敗はリカバリ判定と無関係
+        logger.debug("HTTPError の close に失敗しました", exc_info=True)
+
+
+def _read_http_error_body(exc: urllib.error.HTTPError, *, limit: int = 500) -> str:
+    """HTTPError の本文を best-effort に読み出し、ソケットを必ず close する。
+
+    本文が途中で切れた応答 (`http.client.IncompleteRead`) や OSError でも例外を伝播させず、
+    呼び出し元の status code に基づくリカバリ (404 → Index 直接検索など) を優先する。
+    """
+    try:
+        return exc.read(limit * 4).decode("utf-8", errors="replace")[:limit]
+    except Exception:  # noqa: BLE001 - エラー本文はログ用途のみ
+        return ""
+    finally:
+        _close_http_error(exc)
+
+
+def _local_regulation_fallback_charts() -> list[dict[str, object]]:
+    return _local_check_chart(
+        [{"category": "NG expressions", "count": len(NG_EXPRESSIONS)}, {"category": "Travel law checks", "count": len(TRAVEL_LAW_CHECKLIST)}],
+        title="ローカル規制チェック項目",
+        source="local-check",
+    )
+
+
+def _set_local_regulation_fallback(
+    trace: ToolTraceOutcome,
+    query: str,
+    *,
+    charts: list[dict[str, object]] | None = None,
+) -> None:
+    """Foundry IQ が使えなかった invocation の終端 event をローカル規制ルールとして記録する。"""
+    trace.set_result(
+        source="local-check",
+        provider="local",
+        evidence=_fallback_regulation_evidence(query),
+        charts=charts,
+        fallback="local-regulation-rules",
+    )
+
+
 async def search_knowledge_base_for_kb(query: str, *, knowledge_base_name: str | None = None) -> str:
-    """サーバー内部専用: 許可リスト検証付きで指定 Foundry IQ ナレッジベースを検索する。"""
+    """サーバー内部専用: 許可リスト検証付きで指定 Foundry IQ ナレッジベースを検索する。
+
+    1 invocation につき終端 `completed` event は 1 件だけ発行し、Foundry IQ / Azure AI Search の
+    実応答が得られたときだけ `source="foundry"`、それ以外は `source="local-check"` +
+    `fallback="local-regulation-rules"` で記録する。
+    """
     kb_name = (knowledge_base_name or _KB_NAME).strip() or _KB_NAME
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", kb_name) or not _is_allowed_knowledge_base(kb_name):
         raise ValueError(f"許可されていないナレッジベース名です: {kb_name}")
@@ -296,22 +394,11 @@ async def search_knowledge_base_for_kb(query: str, *, knowledge_base_name: str |
         agent_name="regulation-check-agent",
         source="foundry",
         provider="foundry",
-    ):
+    ) as trace:
         search_endpoint, api_key = _get_search_credentials()
         if not search_endpoint:
             logger.info("Search endpoint 未設定、フォールバック使用")
-            _emit_regulation_evidence_event(
-                "foundry_iq_search",
-                source="local-check",
-                provider="local",
-                evidence=_fallback_regulation_evidence(query),
-                charts=_local_check_chart(
-                    [{"category": "NG expressions", "count": len(NG_EXPRESSIONS)}, {"category": "Travel law checks", "count": len(TRAVEL_LAW_CHECKLIST)}],
-                    title="ローカル規制チェック項目",
-                    source="local-check",
-                ),
-                fallback="local-regulation-rules",
-            )
+            _set_local_regulation_fallback(trace, query, charts=_local_regulation_fallback_charts())
             return _get_fallback_regulations(query)
 
         try:
@@ -329,31 +416,7 @@ async def search_knowledge_base_for_kb(query: str, *, knowledge_base_name: str |
             }
 
             body = json.dumps(request_body, ensure_ascii=False).encode("utf-8")
-            headers: dict[str, str] = {"Content-Type": "application/json"}
-            # Prefer Managed Identity (Bearer token) over API key for next-search-managed-identity.
-            # Phase 1 rollout: try MI first, fall back to API key only if MI auth fails / unavailable.
-            # Telemetry log indicates which auth path was used so ops can verify migration.
-            mi_used = False
-            try:
-                credential = DefaultAzureCredential()
-                token = await asyncio.to_thread(credential.get_token, "https://search.azure.com/.default")
-                headers["Authorization"] = f"Bearer {token.token}"
-                mi_used = True
-            except (ClientAuthenticationError, OSError, ValueError) as exc:
-                if api_key:
-                    headers["api-key"] = api_key
-                    logger.info("Foundry IQ Search auth: api_key fallback (MI failed: %s)", str(exc)[:80])
-                else:
-                    raise
-            if not mi_used and api_key:
-                # Already set via fallback path
-                pass
-            elif mi_used:
-                logger.info("Foundry IQ Search auth: managed_identity")
-
-            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-            response = await asyncio.to_thread(urllib.request.urlopen, req, timeout=30)
-            data = json.loads(response.read().decode())
+            data = await _urlopen_search_with_auth_fallback(url, body, api_key, timeout=30)
 
             # Agentic Retrieval レスポンスからテキストを抽出
             responses = data.get("response", [])
@@ -378,20 +441,17 @@ async def search_knowledge_base_for_kb(query: str, *, knowledge_base_name: str |
 
             if not results:
                 logger.info("Foundry IQ KB 検索結果なし、フォールバック使用")
-                _emit_regulation_evidence_event(
-                    "foundry_iq_search",
-                    source="local-check",
-                    provider="local",
-                    evidence=_fallback_regulation_evidence(query),
-                    fallback="local-regulation-rules",
-                )
+                _set_local_regulation_fallback(trace, query)
                 return _get_fallback_regulations(query)
 
-            evidence = [*_result_evidence(results, source="foundry_iq", query=query), *_reference_evidence(ref_summaries, source="foundry_iq")]
-            _emit_regulation_evidence_event(
-                "foundry_iq_search",
+            evidence = [
+                *_result_evidence(results, source="foundry_iq", query=query, invocation_id=trace.invocation_id),
+                *_reference_evidence(ref_summaries, source="foundry_iq", invocation_id=trace.invocation_id),
+            ]
+            trace.set_result(
                 source="foundry",
                 provider="foundry",
+                fallback=None,
                 evidence=evidence,
                 charts=_local_check_chart(
                     [{"title": item.get("title", ""), "score": item.get("score", 0)} for item in ref_summaries],
@@ -411,30 +471,19 @@ async def search_knowledge_base_for_kb(query: str, *, knowledge_base_name: str |
                 },
                 ensure_ascii=False,
             )
-            return await _guard_kb_payload(payload, query)
+            return await _guard_kb_payload(payload, query, trace)
         except urllib.error.HTTPError as e:
-            error_body = e.read().decode("utf-8", errors="replace")[:500]
+            error_body = _read_http_error_body(e)
             logger.warning("Foundry IQ KB 検索失敗 (HTTP %d): %s", e.code, error_body)
             # KB が未作成 (404) の場合は直接 Index 検索にフォールバック（既定 KB のみ）
             if e.code == 404 and kb_name == _KB_NAME:
-                return await _guard_kb_payload(await _fallback_index_search(query, search_endpoint, api_key), query)
-            _emit_regulation_evidence_event(
-                "foundry_iq_search",
-                source="local-check",
-                provider="local",
-                evidence=_fallback_regulation_evidence(query),
-                fallback="local-regulation-rules",
-            )
+                index_payload = await _fallback_index_search(query, search_endpoint, api_key, trace=trace)
+                return await _guard_kb_payload(index_payload, query, trace)
+            _set_local_regulation_fallback(trace, query)
             return _get_fallback_regulations(query)
         except Exception as e:
             logger.warning("Foundry IQ KB 検索失敗: %s", e)
-            _emit_regulation_evidence_event(
-                "foundry_iq_search",
-                source="local-check",
-                provider="local",
-                evidence=_fallback_regulation_evidence(query),
-                fallback="local-regulation-rules",
-            )
+            _set_local_regulation_fallback(trace, query)
             return _get_fallback_regulations(query)
 
 
@@ -448,28 +497,23 @@ async def search_knowledge_base(query: str) -> str:
     return await search_knowledge_base_for_kb(query, knowledge_base_name=_KB_NAME)
 
 
-async def _fallback_index_search(query: str, search_endpoint: str, api_key: str) -> str:
+async def _fallback_index_search(
+    query: str,
+    search_endpoint: str,
+    api_key: str,
+    *,
+    trace: ToolTraceOutcome | None = None,
+) -> str:
     """KB が未作成の場合に直接 Index を検索するフォールバック。
 
     next-search-managed-identity Phase 1: MI auth を優先 (api_key fallback)。
+    `trace` が渡された場合は呼び出し元 invocation の終端 completed event に結果を載せ、
+    追加の completed event は発行しない。
     """
     try:
         url = f"{search_endpoint}/indexes/regulations-index/docs/search?api-version=2024-07-01"
         body = json.dumps({"search": query, "top": _iq_top_k_var.get(), "queryType": "simple"}).encode()
-        headers: dict[str, str] = {"Content-Type": "application/json"}
-        try:
-            credential = DefaultAzureCredential()
-            token = await asyncio.to_thread(credential.get_token, "https://search.azure.com/.default")
-            headers["Authorization"] = f"Bearer {token.token}"
-        except (ClientAuthenticationError, OSError, ValueError) as exc:
-            if api_key:
-                headers["api-key"] = api_key
-                logger.info("Foundry IQ Search index fallback auth: api_key (MI failed: %s)", str(exc)[:80])
-            else:
-                raise
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        response = await asyncio.to_thread(urllib.request.urlopen, req, timeout=15)
-        data = json.loads(response.read().decode())
+        data = await _urlopen_search_with_auth_fallback(url, body, api_key, timeout=15)
         results = []
         for doc in data.get("value", []):
             content = doc.get("content", doc.get("chunk", ""))
@@ -481,25 +525,77 @@ async def _fallback_index_search(query: str, search_endpoint: str, api_key: str)
                 "foundry_iq_search",
                 source="foundry",
                 provider="foundry",
-                evidence=_result_evidence(results, source="azure_ai_search", query=query),
+                evidence=_result_evidence(
+                    results,
+                    source="azure_ai_search",
+                    query=query,
+                    invocation_id=trace.invocation_id if trace is not None else None,
+                ),
                 charts=_local_check_chart(
                     [{"title": row.get("title", ""), "source": "Azure AI Search"} for row in results],
                     title="Azure AI Search 直接検索結果",
                     source="azure_ai_search",
                 ),
+                fallback=None,
+                trace=trace,
             )
             return json.dumps(
                 {"source": "Azure AI Search (直接検索)", "query": query, "results": results}, ensure_ascii=False
             )
+        logger.info("Index 直接検索の結果なし、ローカル規制ルールにフォールバック")
+    except urllib.error.HTTPError as e:
+        _close_http_error(e)
+        logger.warning("Index 直接検索失敗 (HTTP %d)", e.code)
     except Exception as e:
-        logger.warning("Index 直接検索もも失敗: %s", e)
+        logger.warning("Index 直接検索も失敗: %s", e)
     _emit_regulation_evidence_event(
         "foundry_iq_search",
-        source="foundry",
-        provider="foundry",
+        source="local-check",
+        provider="local",
         evidence=_fallback_regulation_evidence(query),
+        fallback="local-regulation-rules",
+        trace=trace,
     )
     return _get_fallback_regulations(query)
+
+
+async def _urlopen_search_with_auth_fallback(url: str, body: bytes, api_key: str, timeout: float) -> dict[str, Any]:
+    """Azure AI Search へ POST し JSON 応答を返す。
+
+    Managed Identity (Bearer) を優先し、MI トークン取得に失敗した場合、
+    または MI での呼び出しが 401 / 403 (RBAC 未付与・apiKeyOnly 構成) を返した場合は、
+    api_key があれば `api-key` ヘッダで 1 回だけ再試行する。
+    再送出した `HTTPError` の close は呼び出し元の責務とする。
+    """
+
+    def _post(headers: dict[str, str]) -> dict[str, Any]:
+        request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode())
+
+    api_key_headers = {"Content-Type": "application/json", "api-key": api_key}
+    try:
+        credential = _get_search_credential()
+        token = await asyncio.to_thread(credential.get_token, _SEARCH_TOKEN_SCOPE)
+    except (ClientAuthenticationError, OSError, ValueError) as exc:
+        if not api_key:
+            raise
+        logger.warning("Azure AI Search auth: MI トークン取得失敗のため api-key で再試行します (%s)", str(exc)[:80])
+        return await asyncio.to_thread(_post, api_key_headers)
+
+    try:
+        data = await asyncio.to_thread(
+            _post,
+            {"Content-Type": "application/json", "Authorization": f"Bearer {token.token}"},
+        )
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (401, 403) or not api_key:
+            raise
+        _close_http_error(exc)
+        logger.warning("Azure AI Search auth: MI 呼び出しが HTTP %d のため api-key で再試行します", exc.code)
+        return await asyncio.to_thread(_post, api_key_headers)
+    logger.info("Azure AI Search auth: managed_identity")
+    return data
 
 
 @tool
@@ -509,13 +605,12 @@ async def check_ng_expressions(text: str) -> str:
     Args:
         text: チェック対象のテキスト
     """
-    async with trace_tool_invocation("check_ng_expressions", agent_name="regulation-check-agent"):
+    async with trace_tool_invocation("check_ng_expressions", agent_name="regulation-check-agent") as trace:
         found = []
         for ng in NG_EXPRESSIONS:
             if ng["expression"] in text:
                 found.append(ng)
-        _emit_regulation_evidence_event(
-            "check_ng_expressions",
+        trace.set_result(
             source="local",
             provider="local",
             evidence=[
@@ -550,15 +645,14 @@ async def check_travel_law_compliance(document: str) -> str:
     Args:
         document: チェック対象の企画書テキスト
     """
-    async with trace_tool_invocation("check_travel_law_compliance", agent_name="regulation-check-agent"):
+    async with trace_tool_invocation("check_travel_law_compliance", agent_name="regulation-check-agent") as trace:
         results = []
         for item in TRAVEL_LAW_CHECKLIST:
             keyword = item.split(":")[0].strip()
             found = keyword in document or any(w in document for w in keyword.split("・"))
             status = "✅ 適合" if found else "⚠️ 要確認"
             results.append({"check_item": item, "status": status})
-        _emit_regulation_evidence_event(
-            "check_travel_law_compliance",
+        trace.set_result(
             source="local",
             provider="local",
             evidence=[

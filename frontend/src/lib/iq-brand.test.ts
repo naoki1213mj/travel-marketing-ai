@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { EvidenceItem } from './event-schemas'
 import type { ToolEvent } from './tool-events'
-import { classifyEvidence, classifyToolEvent, collectActiveIQBrands, hasIQAttempted } from './iq-brand'
+import { classifyEvidence, classifyToolEvent, collectActiveIQBrands, collectIQBrandStates, hasIQAttempted } from './iq-brand'
 
 function ev(overrides: Partial<EvidenceItem> = {}): EvidenceItem {
   return {
@@ -100,6 +100,19 @@ describe('classifyToolEvent', () => {
     expect(classifyToolEvent(te({ tool: 'generate_workplace_context_brief', agent: 'marketing-plan-agent' }))).toBe('work_iq')
   })
 
+  it('does not classify the standard foundry_prompt_agent run as Work IQ (Work IQ OFF false-positive)', () => {
+    const promptAgentEvent = te({
+      tool: 'foundry_prompt_agent',
+      agent: 'marketing-plan-agent',
+      source: 'foundry',
+      provider: 'foundry',
+    })
+    expect(classifyToolEvent(promptAgentEvent)).toBeNull()
+    expect(collectActiveIQBrands([promptAgentEvent]).has('work_iq')).toBe(false)
+    expect(hasIQAttempted([promptAgentEvent], 'work_iq')).toBe(false)
+    expect(collectIQBrandStates([promptAgentEvent]).work_iq).toBe('idle')
+  })
+
   it('classifies search_sales_history based on evidence source', () => {
     const fabricEvent = te({
       tool: 'search_sales_history',
@@ -142,6 +155,186 @@ describe('collectActiveIQBrands', () => {
     ]
     const brands = collectActiveIQBrands(events)
     expect(brands.size).toBe(0)
+  })
+})
+
+describe('collectIQBrandStates', () => {
+  it('returns idle for all 4 IQs when nothing has run yet', () => {
+    expect(collectIQBrandStates([])).toEqual({
+      work_iq: 'idle',
+      fabric_iq: 'idle',
+      foundry_iq: 'idle',
+      web_iq: 'idle',
+    })
+  })
+
+  it('returns active for all 4 IQs only when each is Azure-grounded', () => {
+    const states = collectIQBrandStates([
+      te({ tool: 'query_data_agent', agent: 'data-search-agent' }),
+      te({ tool: 'foundry_iq_search', agent: 'regulation-check-agent', source: 'foundry', provider: 'foundry' }),
+      te({ tool: 'workiq_foundry_tool', agent: 'marketing-plan-agent', source: 'workiq', provider: 'foundry' }),
+      te({ tool: 'web_search', agent: 'marketing-plan-agent', source: 'web_iq', provider: 'foundry' }),
+    ])
+    expect(states).toEqual({
+      work_iq: 'active',
+      fabric_iq: 'active',
+      foundry_iq: 'active',
+      web_iq: 'active',
+    })
+  })
+
+  it('marks Fabric IQ as fallback when sales/review search fell back to local CSV', () => {
+    const states = collectIQBrandStates([
+      te({
+        tool: 'search_sales_history',
+        source: 'local',
+        fallback: 'local-csv',
+        evidence: [ev({ source: 'local' })],
+      } as Partial<ToolEvent>),
+      te({ tool: 'search_customer_reviews', evidence: [ev({ source: 'local' })] } as Partial<ToolEvent>),
+    ])
+    expect(states.fabric_iq).toBe('fallback')
+    expect(states.foundry_iq).toBe('idle')
+  })
+
+  it('marks Fabric IQ as fallback for local-csv and fabric-data-agent-unavailable query_data_agent fallbacks', () => {
+    for (const fallback of ['local-csv', 'fabric-data-agent-unavailable']) {
+      expect(
+        collectIQBrandStates([te({ tool: 'query_data_agent', source: 'local', provider: 'local', fallback })]).fabric_iq,
+      ).toBe('fallback')
+    }
+  })
+
+  it('marks Fabric IQ as fallback when query_data_agent failed, but keeps it idle while still running', () => {
+    expect(collectIQBrandStates([te({ tool: 'query_data_agent', status: 'failed' })]).fabric_iq).toBe('fallback')
+    expect(collectIQBrandStates([te({ tool: 'query_data_agent', status: 'running' })]).fabric_iq).toBe('idle')
+    expect(
+      collectIQBrandStates([te({ tool: 'search_sales_history', status: 'running', source: 'local' })]).fabric_iq,
+    ).toBe('idle')
+  })
+
+  it('prefers active over fallback when any Fabric event is Azure-grounded', () => {
+    const states = collectIQBrandStates([
+      te({ tool: 'search_sales_history', evidence: [ev({ source: 'local' })] } as Partial<ToolEvent>),
+      te({ tool: 'search_customer_reviews', evidence: [ev({ source: 'fabric' })] } as Partial<ToolEvent>),
+    ])
+    expect(states.fabric_iq).toBe('active')
+  })
+
+  it('marks Foundry IQ as fallback for static knowledge-base fallbacks and failures', () => {
+    expect(
+      collectIQBrandStates([
+        te({ tool: 'search_knowledge_base', agent: 'regulation-check-agent', fallback: 'static' }),
+      ]).foundry_iq,
+    ).toBe('fallback')
+    expect(
+      collectIQBrandStates([
+        te({ tool: 'foundry_iq_search', agent: 'regulation-check-agent', status: 'timeout', source: 'foundry' }),
+      ]).foundry_iq,
+    ).toBe('fallback')
+  })
+
+  it('marks Work IQ as fallback for auth/timeout failures, but idle for foundry_prompt_agent alone', () => {
+    expect(
+      collectIQBrandStates([
+        te({ tool: 'workiq_foundry_tool', status: 'auth_required', agent: 'marketing-plan-agent', source: 'workiq', provider: 'foundry' }),
+      ]).work_iq,
+    ).toBe('fallback')
+    expect(
+      collectIQBrandStates([
+        te({ tool: 'generate_workplace_context_brief', status: 'failed', agent: 'marketing-plan-agent', source: 'workiq' }),
+      ]).work_iq,
+    ).toBe('fallback')
+    expect(
+      collectIQBrandStates([
+        te({ tool: 'foundry_prompt_agent', status: 'failed', agent: 'marketing-plan-agent', source: 'foundry', provider: 'foundry' }),
+      ]).work_iq,
+    ).toBe('idle')
+  })
+
+  // rubber-duck Round 3 B3.2: Work IQ は revision ごとに 1 回なので最新の終了 event を権威とする
+  describe('latest terminal Work IQ outcome (Round 3 B3.2)', () => {
+    const workIq = (overrides: Partial<ToolEvent>) => te({
+      tool: 'workiq_foundry_tool',
+      agent: 'marketing-plan-agent',
+      source: 'workiq',
+      provider: 'foundry',
+      ...overrides,
+    })
+
+    it.each([
+      ['unavailable legacy fallback', { status: 'unavailable', fallback: 'legacy_marketing_plan' }],
+      ['failed', { status: 'failed' }],
+      ['auth_required', { status: 'auth_required' }],
+      ['timeout', { status: 'timeout' }],
+    ])('resolves completed -> %s to fallback and drops Work IQ from active brands', (_label, latest) => {
+      const events = [workIq({ status: 'completed' }), workIq(latest)]
+
+      expect(collectIQBrandStates(events).work_iq).toBe('fallback')
+      expect(collectActiveIQBrands(events).has('work_iq')).toBe(false)
+    })
+
+    it.each(['partial', 'skipped'] as const)(
+      'resolves completed -> %s to fallback and drops Work IQ from active brands (Round 5 B5.3)',
+      (status) => {
+        const events = [workIq({ status: 'completed' }), workIq({ status })]
+
+        expect(collectIQBrandStates(events).work_iq).toBe('fallback')
+        expect(collectActiveIQBrands(events).has('work_iq')).toBe(false)
+      },
+    )
+
+    it('resolves unavailable -> completed to active', () => {
+      const events = [
+        workIq({ status: 'unavailable', fallback: 'legacy_marketing_plan' }),
+        workIq({ status: 'completed' }),
+      ]
+
+      expect(collectIQBrandStates(events).work_iq).toBe('active')
+      expect(collectActiveIQBrands(events).has('work_iq')).toBe(true)
+    })
+
+    it('orders Work IQ outcomes by finished_at before arrival order', () => {
+      const events = [
+        workIq({ status: 'completed', finished_at: '2026-12-01T00:00:05Z' }),
+        workIq({ status: 'unavailable', finished_at: '2026-12-01T00:00:01Z' }),
+      ]
+
+      expect(collectIQBrandStates(events).work_iq).toBe('active')
+    })
+
+    it('keeps multi-tool aggregation for Fabric IQ and Foundry IQ when a later tool succeeds', () => {
+      const states = collectIQBrandStates([
+        te({ tool: 'query_data_agent', status: 'failed' }),
+        te({ tool: 'search_sales_history', evidence: [ev({ source: 'fabric_sql' })] } as Partial<ToolEvent>),
+        te({ tool: 'foundry_iq_search', agent: 'regulation-check-agent', status: 'failed', source: 'foundry' }),
+        te({ tool: 'foundry_iq_search', agent: 'regulation-check-agent', source: 'foundry', provider: 'foundry' }),
+      ])
+
+      expect(states.fabric_iq).toBe('active')
+      expect(states.foundry_iq).toBe('active')
+    })
+  })
+
+  it('marks Web IQ as fallback for local/ungrounded searches and timeouts', () => {
+    expect(
+      collectIQBrandStates([
+        te({ tool: 'web_search', agent: 'marketing-plan-agent', source: 'local', provider: 'local' }),
+      ]).web_iq,
+    ).toBe('fallback')
+    expect(
+      collectIQBrandStates([te({ tool: 'search_market_trends', agent: 'marketing-plan-agent' })]).web_iq,
+    ).toBe('fallback')
+    expect(
+      collectIQBrandStates([
+        te({ tool: 'web_search', status: 'timeout', agent: 'marketing-plan-agent', source: 'web_iq', provider: 'foundry' }),
+      ]).web_iq,
+    ).toBe('fallback')
+    expect(
+      collectIQBrandStates([
+        te({ tool: 'web_search', status: 'running', agent: 'marketing-plan-agent', source: 'web_iq', provider: 'foundry' }),
+      ]).web_iq,
+    ).toBe('idle')
   })
 })
 
@@ -189,6 +382,52 @@ describe('hasIQAttempted (rubber-duck pr1-impl-critique non-blocking #3)', () =>
     ).toBe(true)
     expect(
       hasIQAttempted([te({ tool: 'web_search', status: 'completed', source: 'local', provider: 'local' })], 'web_iq'),
+    ).toBe(false)
+  })
+
+  it('keeps fabric_iq attempted for explicit local CSV / Data Agent unavailable fallbacks (N1)', () => {
+    for (const tool of ['query_data_agent', 'search_sales_history', 'search_customer_reviews']) {
+      for (const fallback of ['local-csv', 'fabric-data-agent-unavailable']) {
+        expect(
+          hasIQAttempted([te({ tool, source: 'local', provider: 'local', fallback })], 'fabric_iq'),
+        ).toBe(true)
+      }
+    }
+    expect(
+      hasIQAttempted([te({ tool: 'search_sales_history', source: 'local', provider: 'local' })], 'fabric_iq'),
+    ).toBe(false)
+    expect(
+      hasIQAttempted([te({ tool: 'search_sales_history', source: 'local', provider: 'local', fallback: '  ' })], 'fabric_iq'),
+    ).toBe(false)
+  })
+
+  it('keeps foundry_iq / work_iq / web_iq attempted only for their own explicit local fallbacks (N1)', () => {
+    const foundryLocal = te({
+      tool: 'foundry_iq_search',
+      agent: 'regulation-check-agent',
+      source: 'local-check',
+      provider: 'local',
+      fallback: 'local-regulation-rules',
+    })
+    expect(hasIQAttempted([foundryLocal], 'foundry_iq')).toBe(true)
+    expect(hasIQAttempted([foundryLocal], 'fabric_iq')).toBe(false)
+    expect(
+      hasIQAttempted(
+        [te({ tool: 'workiq_graph_prefetch', agent: 'marketing-plan-agent', source: 'local', provider: 'local', fallback: 'legacy_marketing_plan' })],
+        'work_iq',
+      ),
+    ).toBe(true)
+    expect(
+      hasIQAttempted(
+        [te({ tool: 'web_search', agent: 'marketing-plan-agent', source: 'local', provider: 'local', fallback: 'static' })],
+        'web_iq',
+      ),
+    ).toBe(true)
+    expect(
+      hasIQAttempted(
+        [te({ tool: 'search_market_trends', agent: 'marketing-plan-agent', source: 'local', provider: 'local', fallback: 'static' })],
+        'web_iq',
+      ),
     ).toBe(false)
   })
 

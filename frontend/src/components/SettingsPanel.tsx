@@ -5,7 +5,15 @@
 import { Building2, ChevronDown, ImagePlus, ShieldCheck, SlidersHorizontal } from 'lucide-react'
 import { useState } from 'react'
 
-export type ImageModel = 'gpt-image-1.5' | 'gpt-image-2' | 'MAI-Image-2'
+export type ImageModel =
+  | 'gpt-image-2.6-flare'
+  | 'gpt-image-2.6-sunburst'
+  | 'FLUX.2-pro'
+  | 'MAI-Image-2.7-Flash'
+  | 'MAI-Image-2.7'
+  | 'gpt-image-2'
+  | 'gpt-image-1.5'
+  | 'MAI-Image-2'
 
 export interface ModelSettings {
   model: string
@@ -42,7 +50,7 @@ export const DEFAULT_SETTINGS: ModelSettings = {
   topP: 1.0,
   iqSearchResults: 5,
   iqScoreThreshold: 0.0,
-  imageModel: 'gpt-image-2',
+  imageModel: 'gpt-image-2.6-flare',
   imageQuality: 'medium',
   imageWidth: 1024,
   imageHeight: 1024,
@@ -88,19 +96,53 @@ const WORKIQ_RUNTIME_OPTIONS = [
   { value: 'graph_prefetch', labelKey: 'settings.workiq.runtime.graph_prefetch' },
 ] as const
 
-const AVAILABLE_IMAGE_MODELS = [
-  { value: 'gpt-image-2', label: 'GPT Image 2 (default)' },
+const AVAILABLE_IMAGE_MODELS: ReadonlyArray<{ value: ImageModel, label: string }> = [
+  { value: 'gpt-image-2.6-flare', label: 'GPT Image 2.6 Flare (default · GA)' },
+  { value: 'gpt-image-2.6-sunburst', label: 'GPT Image 2.6 Sunburst (GA · High Fidelity)' },
+  { value: 'FLUX.2-pro', label: 'FLUX.2 [pro] (GA · Fast)' },
+  { value: 'MAI-Image-2.7-Flash', label: 'MAI-Image-2.7-Flash (Preview · Fast)' },
+  { value: 'MAI-Image-2.7', label: 'MAI-Image-2.7 (Preview)' },
+  { value: 'gpt-image-2', label: 'GPT Image 2' },
   { value: 'gpt-image-1.5', label: 'GPT Image 1.5' },
   { value: 'MAI-Image-2', label: 'MAI-Image-2' },
-] as const
+]
 
-const GPT_IMAGE_MODELS: ReadonlySet<ImageModel> = new Set(['gpt-image-1.5', 'gpt-image-2'])
+const IMAGE_MODEL_VALUES: ReadonlySet<string> = new Set(AVAILABLE_IMAGE_MODELS.map(option => option.value))
+
+const GPT_IMAGE_MODELS: ReadonlySet<ImageModel> = new Set([
+  'gpt-image-2.6-flare',
+  'gpt-image-2.6-sunburst',
+  'gpt-image-2',
+  'gpt-image-1.5',
+])
+
+const MAI_IMAGE_MODELS: ReadonlySet<ImageModel> = new Set(['MAI-Image-2.7', 'MAI-Image-2.7-Flash', 'MAI-Image-2'])
 
 const IMAGE_QUALITY_OPTIONS = [
   { value: 'low', label: 'Low' },
   { value: 'medium', label: 'Medium' },
   { value: 'high', label: 'High' },
 ]
+
+const IMAGE_QUALITY_VALUES: ReadonlySet<string> = new Set(IMAGE_QUALITY_OPTIONS.map(option => option.value))
+
+const IMAGE_DIMENSION_MIN = 768
+const IMAGE_DIMENSION_MAX = 1024
+const IMAGE_DIMENSION_STEP = 16
+
+function normalizeImageQuality(imageQuality: unknown): string {
+  return typeof imageQuality === 'string' && IMAGE_QUALITY_VALUES.has(imageQuality)
+    ? imageQuality
+    : DEFAULT_SETTINGS.imageQuality
+}
+
+function normalizeImageDimension(value: unknown, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return fallback
+  }
+  const stepped = Math.round(value / IMAGE_DIMENSION_STEP) * IMAGE_DIMENSION_STEP
+  return Math.min(IMAGE_DIMENSION_MAX, Math.max(IMAGE_DIMENSION_MIN, stepped))
+}
 
 // eslint-disable-next-line react-refresh/only-export-components
 export function normalizeMarketingPlanRuntime(
@@ -117,11 +159,20 @@ export function normalizeWorkIqRuntime(
 }
 
 // eslint-disable-next-line react-refresh/only-export-components
+export function normalizeImageModel(imageModel: string | null | undefined): ImageModel {
+  return imageModel && IMAGE_MODEL_VALUES.has(imageModel) ? imageModel as ImageModel : DEFAULT_SETTINGS.imageModel
+}
+
+// eslint-disable-next-line react-refresh/only-export-components
 export function normalizeModelSettings(settings: ModelSettings): ModelSettings {
   return {
     ...settings,
     marketingPlanRuntime: normalizeMarketingPlanRuntime(settings.marketingPlanRuntime),
     workIqRuntime: normalizeWorkIqRuntime(settings.workIqRuntime),
+    imageModel: normalizeImageModel(settings.imageModel),
+    imageQuality: normalizeImageQuality(settings.imageQuality),
+    imageWidth: normalizeImageDimension(settings.imageWidth, DEFAULT_SETTINGS.imageWidth),
+    imageHeight: normalizeImageDimension(settings.imageHeight, DEFAULT_SETTINGS.imageHeight),
   }
 }
 
@@ -486,16 +537,16 @@ export function SettingsPanel({
                 </div>
               )}
 
-              {settings.imageModel === 'MAI-Image-2' && (
+              {MAI_IMAGE_MODELS.has(settings.imageModel) && (
                 <>
                   <SliderField
                     inputId="settings-image-width"
                     label={t('settings.image.width')}
                     tooltip={t('settings.image.width.desc')}
                     value={settings.imageWidth}
-                    min={768}
-                    max={1024}
-                    step={16}
+                    min={IMAGE_DIMENSION_MIN}
+                    max={IMAGE_DIMENSION_MAX}
+                    step={IMAGE_DIMENSION_STEP}
                     onChange={(v) => update('imageWidth', v)}
                   />
                   <SliderField
@@ -503,17 +554,22 @@ export function SettingsPanel({
                     label={t('settings.image.height')}
                     tooltip={t('settings.image.height.desc')}
                     value={settings.imageHeight}
-                    min={768}
-                    max={1024}
-                    step={16}
+                    min={IMAGE_DIMENSION_MIN}
+                    max={IMAGE_DIMENSION_MAX}
+                    step={IMAGE_DIMENSION_STEP}
                     onChange={(v) => update('imageHeight', v)}
                   />
                 </>
               )}
               </div>
-              {settings.imageModel === 'MAI-Image-2' && (
+              {MAI_IMAGE_MODELS.has(settings.imageModel) && (
                 <p className="mt-2 text-[10px] text-[var(--text-muted)]">
                   {t('settings.image.mai.constraint')}
+                </p>
+              )}
+              {settings.imageModel === 'FLUX.2-pro' && (
+                <p className="mt-2 text-[10px] text-[var(--text-muted)]">
+                  {t('settings.image.flux.note')}
                 </p>
               )}
             </>

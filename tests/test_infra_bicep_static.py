@@ -77,10 +77,14 @@ def test_mai_parameters_are_wired_to_azd_parameter_file() -> None:
 
 def test_bicep_provisions_runtime_default_gpt_image_model() -> None:
     """Fresh environments provision the image deployment selected by the app default."""
+    from src.agents.brochure_gen import _DEFAULT_IMAGE_MODEL
+
     main = _read("infra/main.bicep")
     ai_services = _read("infra/modules/ai-services.bicep")
 
-    assert "var defaultImageModelDeploymentName = 'gpt-image-2'" in main
-    assert "param imageModelDeploymentName string = 'gpt-image-2'" in ai_services
-    assert "name: 'gpt-image-2'" in ai_services
-    assert "version: '2026-04-21'" in ai_services
+    assert _DEFAULT_IMAGE_MODEL == "gpt-image-2.6-flare"
+    assert f"var defaultImageModelDeploymentName = '{_DEFAULT_IMAGE_MODEL}'" in main
+    assert f"param imageModelDeploymentName string = '{_DEFAULT_IMAGE_MODEL}'" in ai_services
+    assert f"name: '{_DEFAULT_IMAGE_MODEL}'" in ai_services
+    assert "version: '2026-11-04'" in ai_services
+    assert "capacity: 2\n" in ai_services

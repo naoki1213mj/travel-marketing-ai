@@ -4,7 +4,7 @@ param name string
 param location string
 param tags object = {}
 param modelDeploymentName string = 'gpt-5-4-mini'
-param imageModelDeploymentName string = 'gpt-image-2'
+param imageModelDeploymentName string = 'gpt-image-2.6-flare'
 
 resource aiFoundry 'Microsoft.CognitiveServices/accounts@2025-06-01' = {
   name: name
@@ -42,7 +42,7 @@ resource modelDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-
   }
 }
 
-// GPT Image 2 モデルデプロイメント
+// GPT Image 2.6 Flare モデルデプロイメント（アプリ既定の画像モデル）
 resource imageModelDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-06-01' = {
   parent: aiFoundry
   name: imageModelDeploymentName
@@ -50,14 +50,14 @@ resource imageModelDeployment 'Microsoft.CognitiveServices/accounts/deployments@
     modelDeployment
   ]
   sku: {
-    capacity: 9
+    capacity: 2
     name: 'GlobalStandard'
   }
   properties: {
     model: {
-      name: 'gpt-image-2'
+      name: 'gpt-image-2.6-flare'
       format: 'OpenAI'
-      version: '2026-04-21'
+      version: '2026-11-04'
     }
   }
 }

@@ -138,4 +138,92 @@ describe('ToolEventBadges', () => {
     expect(container.querySelectorAll('[data-tool-name="generate_workplace_context_brief"]')).toHaveLength(1)
     expect(screen.getByText('Sign-in required')).toBeInTheDocument()
   })
+
+  it('settles a running/local -> completed/fabric lifecycle into one badge without a spinner', () => {
+    const events: ToolEvent[] = [
+      {
+        invocation_id: 'inv-sales-1',
+        tool: 'search_sales_history',
+        status: 'running',
+        agent: 'data-search-agent',
+        source: 'local',
+        provider: 'local',
+      },
+      {
+        invocation_id: 'inv-sales-1',
+        tool: 'search_sales_history',
+        status: 'completed',
+        agent: 'data-search-agent',
+        source: 'fabric',
+        provider: 'fabric',
+      },
+    ]
+
+    const { container } = render(<ToolEventBadges events={events} t={t} />)
+
+    const badges = container.querySelectorAll('[data-tool-name="search_sales_history"]')
+    expect(badges).toHaveLength(1)
+    expect(badges[0]).toHaveAttribute('data-tool-status', 'completed')
+    expect(badges[0]).toHaveAttribute('data-tool-provider', 'fabric')
+    expect(container.querySelector('.animate-spin')).toBeNull()
+  })
+
+  // rubber-duck Round 4 B4.3: docs/sse-event-schema.md §2.2 の終了 status はすべて spinner を止める
+  it.each([
+    'completed',
+    'failed',
+    'timeout',
+    'auth_required',
+    'consent_required',
+    'unavailable',
+    'skipped',
+    'partial',
+  ])('settles running -> %s into one badge without a spinner or provisional fallback', (terminalStatus) => {
+    const events: ToolEvent[] = [
+      {
+        invocation_id: 'inv-terminal',
+        tool: 'search_sales_history',
+        status: 'running',
+        agent: 'data-search-agent',
+        error_code: 'ProvisionalTimeout',
+        error_message: 'transient retry',
+        fallback: 'local-csv',
+      },
+      {
+        invocation_id: 'inv-terminal',
+        tool: 'search_sales_history',
+        status: terminalStatus,
+        agent: 'data-search-agent',
+      },
+    ]
+
+    const { container } = render(<ToolEventBadges events={events} t={t} />)
+
+    const badges = container.querySelectorAll('[data-tool-name="search_sales_history"]')
+    expect(badges).toHaveLength(1)
+    expect(badges[0]).toHaveAttribute('data-tool-status', terminalStatus)
+    expect(container.querySelector('.animate-spin')).toBeNull()
+    expect(badges[0].querySelector('[data-tool-status-icon="running"]')).toBeNull()
+    expect(screen.queryByText('tool.fallback.local-csv')).toBeNull()
+  })
+
+  it.each([
+    ['skipped', 'Skipped', 'text-[var(--text-muted)]'],
+    ['partial', 'Partially completed', 'text-amber-500'],
+  ])('renders %s with a settled status label and icon', (status, label, iconClass) => {
+    const statusT = (key: string) => ({
+      'tool.status.skipped': 'Skipped',
+      'tool.status.partial': 'Partially completed',
+    }[key] ?? t(key))
+
+    const { container } = render(
+      <ToolEventBadges events={[{ tool: 'generate_promo_video', status, agent: 'video-gen-agent' }]} t={statusT} />,
+    )
+
+    expect(screen.getByText(label)).toBeInTheDocument()
+    const icon = container.querySelector(`[data-tool-status-icon="${status}"]`)
+    expect(icon).not.toBeNull()
+    expect(icon).toHaveClass(iconClass)
+    expect(icon?.querySelector('svg')).not.toBeNull()
+  })
 })

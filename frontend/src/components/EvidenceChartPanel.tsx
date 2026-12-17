@@ -102,7 +102,7 @@ export function EvidenceChartPanel({ evidence = [], charts = [], t, compact = fa
             {evidence.slice(0, compact ? 2 : 4).map((item, index) => {
               const safeUrl = sanitizeHttpUrl(item.url)
               return (
-                <div key={item.id ?? `${item.source}-${index}`} className="rounded-xl bg-[var(--panel-strong)] px-3 py-2">
+                <div key={`${item.id ?? item.source}-${index}`} className="rounded-xl bg-[var(--panel-strong)] px-3 py-2">
                   <div className="flex items-start justify-between gap-2">
                     <div>
                       <p className="text-xs font-medium text-[var(--text-secondary)]">{item.title || item.source}</p>

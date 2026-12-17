@@ -84,6 +84,7 @@ interface ToolEvent {
   source_metadata?: WorkIqSourceMetadata[];  // §2.2.1 を参照（Work IQ 系のみ）
   version?: number;       // 企画書バージョン
   background_update?: boolean;  // バックグラウンド更新の場合 true
+  invocation_id?: string; // 1 回の tool 実行で running と終端 (completed / failed) が共有する ID。別 invocation を区別する
   // ツール固有の追加フィールド（任意）
   [key: string]: unknown;
 }
@@ -144,6 +145,19 @@ interface WorkIqSourceMetadata {
 `count` / `preview` / `summary` は付きません。per-source status cards は Settings panel から削除済みで、
 現在は全体の Work IQ status badge だけを表示します。`graph_prefetch` runtime では従来通り
 `status="completed"` + `count` + `preview` が付きます。
+
+`workiq_foundry_tool` event は Foundry Work IQ の試行ごとに一意な `invocation_id` を持ちます
+(初回フローの running と終端 / legacy 退避時の `unavailable` は同じ ID を共有)。同一 version 内の
+修正 revision で再試行した Work IQ event は別 ID になり、UI の collapse で前 revision の結果と潰れません。
+Prompt Agent 不在で legacy marketing-plan に退避した試行は `status="unavailable"` +
+`fallback="legacy_marketing_plan"` で `source_metadata` を付けずに送出され、前 revision の
+`connector_used` attribution を引き継ぎません (保存済みの Graph brief 本文は再利用のため保持)。
+`completed` 以外の Work IQ event (`running` / `auth_required` / `failed` / `timeout` など) は
+`connector_used` を `source_metadata` から除外し、token 欠落などの失敗 event が前 revision の
+成功 badge を表示しないようにします。初回フローで `running` 送出後に分析不足 / deployment 不在 /
+agent 実行失敗 / 例外で marketing-plan を打ち切った場合は、同じ `invocation_id` の終端
+`status="failed"` + `error_code="WORKIQ_NOT_COMPLETED"` を 1 件だけ送出し (終端 event 送出済みなら
+重ねない)、UI の spinner を running のまま残しません。
 
 > **UI 表示ルール**: `sourceMetadata` は API 互換のため残しますが、
 > Settings panel では per-source card を描画せず、ランタイム表示と

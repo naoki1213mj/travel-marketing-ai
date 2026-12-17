@@ -1,6 +1,7 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import type { ImageContent, TextContent, ToolEvent } from '../hooks/useSSE'
+import { translations } from '../lib/i18n'
 import { WorkflowAccordion } from './WorkflowAccordion'
 
 const t = (key: string) => ({
@@ -454,5 +455,106 @@ describe('WorkflowAccordion', () => {
     )
     expect(screen.getByTestId('iq-status-web_iq')).toHaveAttribute('data-iq-active', 'false')
     expect(screen.getByText('0 / 4 used in this run')).toBeInTheDocument()
+  })
+
+  it('shows Fallback tiles for local fallbacks without counting them, and ignores foundry_prompt_agent for Work IQ', () => {
+    const fallbackEvents: ToolEvent[] = [
+      { tool: 'search_sales_history', status: 'completed', agent: 'data-search-agent', version: 1, source: 'local', fallback: 'local-csv' },
+      { tool: 'foundry_prompt_agent', status: 'completed', agent: 'marketing-plan-agent', version: 1, source: 'foundry', provider: 'foundry' },
+      { tool: 'foundry_iq_search', status: 'completed', agent: 'regulation-check-agent', version: 1, source: 'foundry', provider: 'foundry' },
+    ]
+
+    render(
+      <WorkflowAccordion
+        agentProgress={null}
+        textContents={textContents.slice(0, 4)}
+        images={images}
+        toolEvents={fallbackEvents}
+        metrics={null}
+        error={null}
+        onRetry={vi.fn()}
+        t={t}
+        locale="ja"
+      />,
+    )
+
+    const fabricTile = screen.getByTestId('iq-status-fabric_iq')
+    expect(fabricTile).toHaveAttribute('data-iq-status', 'fallback')
+    expect(fabricTile).toHaveAttribute('data-iq-active', 'false')
+    expect(fabricTile).toHaveTextContent('Fallback')
+    expect(screen.getByTestId('iq-status-work_iq')).toHaveAttribute('data-iq-status', 'idle')
+    expect(screen.getByTestId('iq-status-foundry_iq')).toHaveAttribute('data-iq-status', 'active')
+    expect(screen.getByTestId('iq-status-web_iq')).toHaveAttribute('data-iq-status', 'idle')
+    expect(screen.getByText('1 / 4 used in this run')).toBeInTheDocument()
+  })
+
+  it('keeps the Fabric IQ step badge and shows a translated fallback label on local CSV fallback (N1)', () => {
+    const jaT = (key: string) => translations.ja[key] ?? key
+    const csvFallbackEvents: ToolEvent[] = [
+      { tool: 'query_data_agent', status: 'completed', agent: 'data-search-agent', version: 1, source: 'local', provider: 'local', fallback: 'local-csv' },
+      { tool: 'search_sales_history', status: 'completed', agent: 'data-search-agent', version: 1, source: 'local', provider: 'local', fallback: 'local-csv' },
+    ]
+
+    const { container } = render(
+      <WorkflowAccordion
+        agentProgress={null}
+        textContents={textContents.slice(0, 4)}
+        images={images}
+        toolEvents={csvFallbackEvents}
+        metrics={null}
+        error={null}
+        onRetry={vi.fn()}
+        t={jaT}
+        locale="ja"
+      />,
+    )
+
+    const dataStep = container.querySelector('[data-step-key="data-search-agent"]') as HTMLElement
+    expect(within(dataStep).getByText('Fabric IQ')).toBeInTheDocument()
+    expect(screen.getByTestId('iq-status-fabric_iq')).toHaveAttribute('data-iq-status', 'fallback')
+
+    fireEvent.click(within(dataStep).getByRole('button', { name: new RegExp(translations.ja['step.data_search']) }))
+
+    expect(within(dataStep).getAllByText(translations.ja['tool.fallback.local-csv'])).toHaveLength(2)
+    expect(within(dataStep).queryByText(/tool\.fallback\./)).toBeNull()
+  })
+
+  it('renders every Foundry IQ invocation evidence even when they reuse the same evidence id (Round 3 B2.1)', () => {
+    const evidenceT = (key: string) => (key === 'trace.evidence_count' ? '根拠 {n}件' : t(key))
+    const titles = ['旅行業法', '景品表示法', 'ブランドガイドライン']
+    const kbEvents: ToolEvent[] = titles.map((title, index) => ({
+      invocation_id: `inv-kb-${index + 1}`,
+      tool: 'foundry_iq_search',
+      status: 'completed',
+      agent: 'regulation-check-agent',
+      source: 'foundry',
+      provider: 'foundry',
+      version: 1,
+      evidence: [{ id: 'foundry_iq-result-1', title, source: 'foundry_iq' }],
+    }))
+
+    const { container } = render(
+      <WorkflowAccordion
+        agentProgress={null}
+        textContents={textContents.slice(0, 4)}
+        images={images}
+        toolEvents={kbEvents}
+        metrics={null}
+        error={null}
+        onRetry={vi.fn()}
+        t={evidenceT}
+        locale="ja"
+      />,
+    )
+
+    const regulationStep = container.querySelector('[data-step-key="regulation-check-agent"]') as HTMLElement
+    expect(within(regulationStep).getByText('根拠 3件')).toBeInTheDocument()
+
+    fireEvent.click(within(regulationStep).getByRole('button', { name: /規制チェック/ }))
+
+    for (const title of titles) {
+      // EvidenceChartPanel と RegulationResults 内の EvidencePanel の両方に表示される
+      expect(within(regulationStep).getAllByText(title)).toHaveLength(2)
+    }
   })
 })

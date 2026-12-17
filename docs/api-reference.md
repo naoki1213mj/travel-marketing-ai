@@ -385,7 +385,7 @@ Teams 対応の上司承認 workflow から承認結果を受け取る JSON API 
 
 - `metadata.background_updates_pending=true` の場合、ユーザー向けの `done` 後も動画 URL や品質レビューが後続で追記される可能性があります。
 - `manager_approval_callback_token` のような機密 metadata はこの API では自動的に除去されます。
-- `metadata.work_iq_session` には raw workplace context は含まれず、brief summary / source metadata / status だけが返ります。brief が無い `foundry_tool` 経路でも `status` / `source_scope` は保持され、復元後の UI 一貫性に使われます。
+- `metadata.work_iq_session` には raw workplace context は含まれず、brief summary / source metadata / status だけが返ります。brief が無い `foundry_tool` 経路でも `status` / `source_scope` は保持され、復元後の UI 一貫性に使われます。Prompt Agent 不在で Work IQ connector の無い legacy marketing-plan に退避した revision では、以前の turn で保存した Graph brief があっても前 revision の `connector_used` source metadata と `completed` を破棄して `status="unavailable"` + `fallback_reason="legacy_marketing_plan"` を記録します (Graph brief 本文は保持。この状態では承認前の修正を止めず、Foundry 経路を再試行します)。token 欠落による一時的な `auth_required` 拒否では保存済み `work_iq_session` を書き換えないため、次に token 付きで修正すれば通常どおり進みます。
 
 未存在時:
 
