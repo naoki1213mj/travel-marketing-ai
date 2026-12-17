@@ -2,6 +2,8 @@ import { act, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_CONVERSATION_SETTINGS, DEFAULT_SETTINGS } from '../components/SettingsPanel'
 import { recordMsalRedirectFailureSentinel } from '../lib/msal-redirect-sentinel'
+import { collectIQBrandStates } from '../lib/iq-brand'
+import { collapseToolEvents } from '../lib/tool-events'
 import { buildRestoredPipelineState, useSSE } from './useSSE'
 
 const originalFetch = globalThis.fetch
@@ -547,6 +549,286 @@ describe('buildRestoredPipelineState', () => {
     expect(state.workIq.sourceMetadata).toEqual([
       { source: 'emails', count: 2, status: 'completed', summary: 'メール要約' },
     ])
+  })
+
+  it('drops replayed connector_used metadata when the saved Work IQ session ended in legacy fallback (Round 3 B3.2)', () => {
+    const state = buildRestoredPipelineState(
+      {
+        status: 'awaiting_approval',
+        metadata: {
+          work_iq_session: {
+            enabled: true,
+            status: 'unavailable',
+            fallback_reason: 'legacy_marketing_plan',
+            source_scope: ['emails'],
+          },
+        },
+        messages: [
+          {
+            event: 'tool_event',
+            data: {
+              tool: 'workiq_foundry_tool',
+              status: 'completed',
+              agent: 'marketing-plan-agent',
+              provider: 'foundry',
+              source: 'workiq',
+              source_metadata: [{ source: 'emails', status: 'connector_used' }],
+            },
+          },
+        ],
+      },
+      'conv-workiq-legacy',
+      DEFAULT_SETTINGS,
+    )
+
+    expect(state.workIq.sourceMetadata).toEqual([])
+  })
+
+  // rubber-duck Round 4 B4.2: 保存済み work_iq_session を権威とし、replay した前 revision の completed で上書きしない
+  it('keeps the authoritative unavailable legacy session over an older replayed completed Work IQ event (Round 4 B4.2)', () => {
+    const state = buildRestoredPipelineState(
+      {
+        status: 'awaiting_approval',
+        metadata: {
+          work_iq_session: {
+            enabled: true,
+            status: 'unavailable',
+            fallback_reason: 'legacy_marketing_plan',
+            source_scope: ['emails'],
+            brief_summary: '<b>前回の Graph 要約</b>',
+            brief_source_metadata: [
+              { source: 'emails', label: 'メール', count: 2 },
+              { source: 'teams_chats', status: 'connector_used' },
+            ],
+          },
+        },
+        messages: [
+          {
+            event: 'tool_event',
+            data: {
+              tool: 'workiq_foundry_tool',
+              status: 'completed',
+              agent: 'marketing-plan-agent',
+              provider: 'foundry',
+              source: 'workiq',
+              source_scope: ['emails'],
+              source_metadata: [{ source: 'emails', status: 'connector_used' }],
+            },
+          },
+        ],
+      },
+      'conv-workiq-legacy-graph',
+      DEFAULT_SETTINGS,
+    )
+
+    expect(state.workIq.status).toBe('unavailable')
+    expect(state.workIq.rawStatus).toBe('unavailable')
+    expect(state.workIq.briefSummary).toBe('前回の Graph 要約')
+    expect(state.workIq.sourceMetadata).toEqual([{ source: 'emails', label: 'メール', count: 2 }])
+    expect(state.workIq.sourceMetadata?.filter(item => item.status === 'connector_used')).toHaveLength(0)
+    expect(state.toolEvents).toHaveLength(2)
+    expect(state.toolEvents[1]).toMatchObject({
+      tool: 'workiq_foundry_tool',
+      status: 'unavailable',
+      source: 'workiq',
+      provider: 'foundry',
+      fallback: 'legacy_marketing_plan',
+      inferred: true,
+      version: 1,
+    })
+    expect(collectIQBrandStates(state.toolEvents).work_iq).toBe('fallback')
+  })
+
+  it('reconciles the latest committed snapshot without creating a pending version (Round 4 B4.2)', () => {
+    const state = buildRestoredPipelineState(
+      {
+        status: 'completed',
+        metadata: {
+          work_iq_session: {
+            enabled: true,
+            status: 'unavailable',
+            fallback_reason: 'legacy_marketing_plan',
+            source_scope: ['emails'],
+          },
+        },
+        messages: [
+          {
+            event: 'tool_event',
+            data: {
+              tool: 'workiq_foundry_tool',
+              status: 'completed',
+              agent: 'marketing-plan-agent',
+              provider: 'foundry',
+              source: 'workiq',
+              invocation_id: 'inv-workiq-1',
+              version: 1,
+            },
+          },
+          { event: 'text', data: { content: 'plan v1', agent: 'marketing-plan-agent' } },
+          { event: 'done', data: { conversation_id: 'conv-workiq-committed', metrics: { latency_seconds: 10, tool_calls: 1, total_tokens: 100 } } },
+        ],
+      },
+      'conv-workiq-committed',
+      DEFAULT_SETTINGS,
+    )
+
+    expect(state.pendingVersion).toBeNull()
+    expect(state.versions).toHaveLength(1)
+    expect(state.versions[0].toolEvents).toHaveLength(state.toolEvents.length)
+    expect(collectIQBrandStates(state.toolEvents).work_iq).toBe('fallback')
+    expect(collectIQBrandStates(state.versions[0].toolEvents).work_iq).toBe('fallback')
+
+    const collapsedWorkIq = collapseToolEvents(state.toolEvents).filter(event => event.tool === 'workiq_foundry_tool')
+    expect(collapsedWorkIq).toHaveLength(1)
+    expect(collapsedWorkIq[0]).toMatchObject({ invocation_id: 'inv-workiq-1', status: 'unavailable' })
+  })
+
+  it('does not append a reconciled event when the latest replayed Work IQ event already settled unavailable (Round 4 B4.2)', () => {
+    const state = buildRestoredPipelineState(
+      {
+        status: 'awaiting_approval',
+        metadata: {
+          work_iq_session: { enabled: true, status: 'unavailable', fallback_reason: 'legacy_marketing_plan' },
+        },
+        messages: [
+          { event: 'tool_event', data: { tool: 'workiq_foundry_tool', status: 'completed', agent: 'marketing-plan-agent', provider: 'foundry', source: 'workiq' } },
+          { event: 'tool_event', data: { tool: 'workiq_foundry_tool', status: 'unavailable', agent: 'marketing-plan-agent', provider: 'foundry', source: 'workiq', fallback: 'legacy_marketing_plan' } },
+        ],
+      },
+      'conv-workiq-settled',
+      DEFAULT_SETTINGS,
+    )
+
+    expect(state.toolEvents).toHaveLength(2)
+    expect(state.toolEvents.some(event => event.inferred)).toBe(false)
+    expect(collectIQBrandStates(state.toolEvents).work_iq).toBe('fallback')
+  })
+
+  it.each([
+    ['auth_required', 'sign_in_required', 'auth_required'],
+    ['consent_required', 'consent_required', 'consent_required'],
+    ['timeout', 'unavailable', 'timeout'],
+  ])('keeps a %s session as %s and reconciles stale completed Work IQ events (Round 4 B4.2 / Round 5 B5.2)', (sessionStatus, expectedStatus, expectedToolStatus) => {
+    const state = buildRestoredPipelineState(
+      {
+        status: 'completed',
+        metadata: {
+          work_iq_session: { enabled: true, status: sessionStatus, source_scope: ['emails'] },
+        },
+        messages: [
+          {
+            event: 'tool_event',
+            data: {
+              tool: 'workiq_foundry_tool',
+              status: 'completed',
+              agent: 'marketing-plan-agent',
+              provider: 'foundry',
+              source: 'workiq',
+              source_metadata: [{ source: 'emails', status: 'connector_used' }],
+            },
+          },
+        ],
+      },
+      'conv-workiq-failure',
+      DEFAULT_SETTINGS,
+    )
+
+    expect(state.workIq.status).toBe(expectedStatus)
+    expect(state.workIq.rawStatus).toBe(sessionStatus)
+    expect(state.workIq.sourceMetadata).toEqual([])
+    expect(collectIQBrandStates(state.toolEvents).work_iq).toBe('fallback')
+    const reconciled = state.toolEvents.at(-1)
+    expect(reconciled).toMatchObject({
+      tool: 'workiq_foundry_tool',
+      status: expectedToolStatus,
+      inferred: true,
+    })
+    expect(reconciled?.fallback).toBeUndefined()
+  })
+
+  it('closes an unresolved running Work IQ invocation on restore instead of targeting an older completed one (Round 6 B5.2)', () => {
+    const state = buildRestoredPipelineState(
+      {
+        status: 'error',
+        metadata: {
+          work_iq_session: { enabled: true, status: 'timeout', source_scope: ['emails'] },
+        },
+        messages: [
+          {
+            event: 'tool_event',
+            data: {
+              tool: 'workiq_foundry_tool',
+              status: 'completed',
+              agent: 'marketing-plan-agent',
+              provider: 'foundry',
+              source: 'workiq',
+              invocation_id: 'inv-1',
+            },
+          },
+          {
+            event: 'tool_event',
+            data: {
+              tool: 'workiq_foundry_tool',
+              status: 'running',
+              agent: 'marketing-plan-agent',
+              provider: 'foundry',
+              source: 'workiq',
+              invocation_id: 'inv-2',
+            },
+          },
+        ],
+      },
+      'conv-workiq-running-timeout',
+      DEFAULT_SETTINGS,
+    )
+
+    const collapsed = collapseToolEvents(state.toolEvents).filter(e => e.tool === 'workiq_foundry_tool')
+    expect(collapsed.some(e => e.status === 'running')).toBe(false)
+    expect(collapsed.find(e => e.invocation_id === 'inv-2')?.status).toBe('timeout')
+    expect(collectIQBrandStates(state.toolEvents).work_iq).toBe('fallback')
+  })
+
+  it('restores an unavailable legacy Work IQ session through restoreConversation as fallback (Round 4 B4.2)', async () => {
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response(JSON.stringify({
+      status: 'completed',
+      metadata: {
+        work_iq_session: {
+          enabled: true,
+          status: 'unavailable',
+          fallback_reason: 'legacy_marketing_plan',
+          source_scope: ['emails'],
+          brief_summary: '前回の Graph 要約',
+          brief_source_metadata: [{ source: 'emails', label: 'メール', count: 2 }],
+        },
+      },
+      messages: [
+        {
+          event: 'tool_event',
+          data: {
+            tool: 'workiq_foundry_tool',
+            status: 'completed',
+            agent: 'marketing-plan-agent',
+            provider: 'foundry',
+            source: 'workiq',
+            source_metadata: [{ source: 'emails', status: 'connector_used' }],
+          },
+        },
+        { event: 'text', data: { content: 'plan v1', agent: 'marketing-plan-agent' } },
+        { event: 'done', data: { conversation_id: 'conv-workiq-restore', metrics: { latency_seconds: 10, tool_calls: 1, total_tokens: 100 } } },
+      ],
+    })))
+
+    const { result } = renderHook(() => useSSE())
+
+    await act(async () => {
+      await result.current.restoreConversation('conv-workiq-restore')
+    })
+
+    const restored = result.current.state
+    expect(restored.workIq.status).toBe('unavailable')
+    expect(restored.workIq.briefSummary).toBe('前回の Graph 要約')
+    expect(restored.workIq.sourceMetadata).toEqual([{ source: 'emails', label: 'メール', count: 2 }])
+    expect(collectIQBrandStates(restored.toolEvents).work_iq).toBe('fallback')
   })
 
   it('restores Work IQ warning_code when status is absent', () => {
@@ -1823,16 +2105,25 @@ describe('buildRestoredPipelineState', () => {
     vi.unstubAllGlobals()
   })
 
-  it('blocks unsafe Work IQ auth redirects from tool events', async () => {
+  it('blocks unsafe Work IQ auth redirects from tool events while recording terminal event so spinner settles (Round 5 B5.1)', async () => {
     const assignSpy = vi.fn()
     vi.stubGlobal('location', { ...window.location, assign: assignSpy })
     connectSSE.mockImplementationOnce(async (_message, handlers) => {
+      handlers.tool_event?.({
+        tool: 'workiq_foundry_tool',
+        status: 'running',
+        agent: 'marketing-plan-agent',
+        provider: 'foundry',
+        source: 'workiq',
+        invocation_id: 'inv-consent-1',
+      })
       handlers.tool_event?.({
         tool: 'workiq_foundry_tool',
         status: 'auth_required',
         agent: 'marketing-plan-agent',
         provider: 'foundry',
         source: 'workiq',
+        invocation_id: 'inv-consent-1',
         consentLink: 'https://evil.example/consent',
       })
     })
@@ -1846,7 +2137,86 @@ describe('buildRestoredPipelineState', () => {
     expect(assignSpy).not.toHaveBeenCalled()
     expect(result.current.state.status).toBe('error')
     expect(result.current.state.error?.code).toBe('WORKIQ_AUTH_REDIRECT_BLOCKED')
+    const collapsed = collapseToolEvents(result.current.state.toolEvents).filter(e => e.tool === 'workiq_foundry_tool')
+    expect(collapsed).toHaveLength(1)
+    expect(collapsed[0].status).toBe('auth_required')
     vi.unstubAllGlobals()
+  })
+
+  it.each(['running', 'partial', 'skipped'] as const)(
+    'strips stale connector_used metadata when a later Work IQ event has status %s (Round 5 B5.3)',
+    async (nextStatus) => {
+      connectSSE.mockImplementationOnce(async (_message, handlers) => {
+        handlers.tool_event?.({
+          tool: 'workiq_foundry_tool',
+          status: 'completed',
+          agent: 'marketing-plan-agent',
+          provider: 'foundry',
+          source: 'workiq',
+          source_metadata: [
+            { source: 'emails', status: 'connector_used' },
+            { source: 'emails', label: 'メール', count: 2 },
+          ],
+        })
+        handlers.tool_event?.({
+          tool: 'workiq_foundry_tool',
+          status: nextStatus,
+          agent: 'marketing-plan-agent',
+          provider: 'foundry',
+          source: 'workiq',
+        })
+      })
+
+      const { result } = renderHook(() => useSSE())
+
+      act(() => {
+        result.current.updateConversationSettings({
+          workIqEnabled: true,
+          workIqSourceScope: ['emails'],
+        })
+      })
+
+      await act(async () => {
+        await result.current.sendMessage('沖縄プランを企画して')
+      })
+
+      expect(result.current.state.workIq.sourceMetadata).toEqual([{ source: 'emails', label: 'メール', count: 2 }])
+      if (nextStatus === 'partial' || nextStatus === 'skipped') {
+        expect(collectIQBrandStates(result.current.state.toolEvents).work_iq).toBe('fallback')
+      }
+    },
+  )
+
+  it('preserves existing Graph metadata when a partial event carries only connector_used metadata (Round 6 B5.3)', async () => {
+    connectSSE.mockImplementationOnce(async (_message, handlers) => {
+      handlers.tool_event?.({
+        tool: 'workiq_foundry_tool',
+        status: 'completed',
+        agent: 'marketing-plan-agent',
+        provider: 'foundry',
+        source: 'workiq',
+        source_metadata: [
+          { source: 'emails', label: 'メール', count: 2 },
+          { source: 'emails', status: 'connector_used' },
+        ],
+      })
+      handlers.tool_event?.({
+        tool: 'workiq_foundry_tool',
+        status: 'partial',
+        agent: 'marketing-plan-agent',
+        provider: 'foundry',
+        source: 'workiq',
+        source_metadata: [{ source: 'emails', status: 'connector_used' }],
+      })
+    })
+
+    const { result } = renderHook(() => useSSE())
+
+    await act(async () => {
+      await result.current.sendMessage('沖縄プランを企画して')
+    })
+
+    expect(result.current.state.workIq.sourceMetadata).toEqual([{ source: 'emails', label: 'メール', count: 2 }])
   })
 
   it('blocks non-https Work IQ auth redirects from errors', async () => {
@@ -1910,6 +2280,96 @@ describe('buildRestoredPipelineState', () => {
       { source: 'documents_notes', status: 'connector_used' },
     ])
   })
+
+  it('clears stale connector_used metadata when a later Work IQ event ends unavailable via legacy fallback (Round 3 B3.2)', async () => {
+    connectSSE.mockImplementationOnce(async (_message, handlers) => {
+      handlers.tool_event?.({
+        tool: 'workiq_foundry_tool',
+        status: 'completed',
+        agent: 'marketing-plan-agent',
+        provider: 'foundry',
+        source: 'workiq',
+        source_metadata: [{ source: 'emails', status: 'connector_used' }],
+      })
+      handlers.tool_event?.({
+        tool: 'workiq_foundry_tool',
+        status: 'unavailable',
+        agent: 'marketing-plan-agent',
+        provider: 'foundry',
+        source: 'workiq',
+        fallback: 'legacy_marketing_plan',
+      })
+    })
+
+    const { result } = renderHook(() => useSSE())
+
+    act(() => {
+      result.current.updateConversationSettings({
+        workIqEnabled: true,
+        workIqSourceScope: ['emails'],
+      })
+    })
+
+    await act(async () => {
+      await result.current.sendMessage('沖縄プランを企画して')
+    })
+
+    expect(result.current.state.workIq.status).toBe('unavailable')
+    expect(result.current.state.workIq.sourceMetadata).toEqual([])
+  })
+
+  // rubber-duck Round 4 B4.2: 失敗系の終了 event 自身が connector_used を持っていても残さない
+  it.each([
+    ['auth_required', 'sign_in_required', 'stale', [{ source: 'emails', label: 'メール', count: 2 }]],
+    ['auth_required', 'sign_in_required', 'omitted', []],
+    ['unavailable', 'unavailable', 'stale', [{ source: 'emails', label: 'メール', count: 2 }]],
+    ['unavailable', 'unavailable', 'omitted', []],
+  ] as const)(
+    'strips connector_used metadata when a live Work IQ event ends %s (%s, %s metadata) (Round 4 B4.2)',
+    async (status, expectedStatus, metadataVariant, expectedMetadata) => {
+      connectSSE.mockImplementationOnce(async (_message, handlers) => {
+        handlers.tool_event?.({
+          tool: 'workiq_foundry_tool',
+          status: 'completed',
+          agent: 'marketing-plan-agent',
+          provider: 'foundry',
+          source: 'workiq',
+          source_metadata: [{ source: 'emails', status: 'connector_used' }],
+        })
+        handlers.tool_event?.({
+          tool: 'workiq_foundry_tool',
+          status,
+          agent: 'marketing-plan-agent',
+          provider: 'foundry',
+          source: 'workiq',
+          ...(metadataVariant === 'stale'
+            ? {
+                source_metadata: [
+                  { source: 'emails', status: 'connector_used' },
+                  { source: 'emails', label: 'メール', count: 2 },
+                ],
+              }
+            : {}),
+        })
+      })
+
+      const { result } = renderHook(() => useSSE())
+
+      act(() => {
+        result.current.updateConversationSettings({
+          workIqEnabled: true,
+          workIqSourceScope: ['emails'],
+        })
+      })
+
+      await act(async () => {
+        await result.current.sendMessage('沖縄プランを企画して')
+      })
+
+      expect(result.current.state.workIq.status).toBe(expectedStatus)
+      expect(result.current.state.workIq.sourceMetadata).toEqual(expectedMetadata)
+    },
+  )
 
   it('assigns the pending version number to live tool events during a refinement run', async () => {
     vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response(JSON.stringify({

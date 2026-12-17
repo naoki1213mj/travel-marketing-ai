@@ -3,6 +3,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import {
   DEFAULT_CONVERSATION_SETTINGS,
   DEFAULT_SETTINGS,
@@ -33,8 +34,9 @@ import {
 } from '../lib/event-schemas'
 import { consumeMsalRedirectFailureSentinel } from '../lib/msal-redirect-sentinel'
 import { cloneEvaluationRecord, type EvaluationRecord } from '../lib/evaluation'
+import { pickLatestSettledWorkIqToolEvent } from '../lib/iq-brand'
 import { connectSSE, sendApproval, type ChatRequestOptions, type SSEHandlers } from '../lib/sse-client'
-import { normalizeToolEventData, type ToolEvent } from '../lib/tool-events'
+import { collapseToolEvents, isSuccessfulToolStatus, isToolAttentionStatus, normalizeToolEventData, type ToolEvent } from '../lib/tool-events'
 
 export type { ToolEvent } from '../lib/tool-events'
 export type { PipelineMetrics } from '../lib/event-schemas'
@@ -552,7 +554,8 @@ function createWorkIqState(
     ...cloneConversationSettings(settings),
     status,
     rawStatus,
-    sourceMetadata: metadata?.sourceMetadata ? normalizeWorkIqSourceMetadata(metadata.sourceMetadata) : undefined,
+    // 失敗時に明示クリアした空配列 ([]) は undefined に戻さず保持する
+    sourceMetadata: metadata?.sourceMetadata ? normalizeWorkIqSourceMetadata(metadata.sourceMetadata) ?? [] : undefined,
     briefSummary: normalizeWorkIqPreview(metadata?.briefSummary),
   }
 }
@@ -697,6 +700,120 @@ function getWorkIqStateFromMetadata(metadata: Record<string, unknown>): WorkIqSt
   )
 }
 
+const WORK_IQ_LEGACY_MARKETING_PLAN_FALLBACK = 'legacy_marketing_plan'
+const WORK_IQ_CONNECTOR_USED_STATUS = 'connector_used'
+
+/** Work IQ が成功以外 (失敗 / 認証待ち / タイムアウト等) で終わったことを示す status か。 */
+function isWorkIqFailureStatus(rawStatus: string): boolean {
+  const normalized = rawStatus.trim().toLowerCase()
+  return isToolAttentionStatus(normalized) || normalized === 'sign_in_required'
+}
+
+/**
+ * Foundry MCP 由来の connector_used attribution だけを除去する。
+ * Graph prefetch 由来の再利用可能な metadata は残す (backend `_drop_foundry_connector_source_metadata` と同じ方針)。
+ */
+function stripWorkIqConnectorUsedMetadata(items: WorkIqSourceMetadata[] | undefined): WorkIqSourceMetadata[] {
+  return (items ?? []).filter(
+    item => String(item.status || '').trim().toLowerCase() !== WORK_IQ_CONNECTOR_USED_STATUS,
+  )
+}
+
+interface RestoredWorkIqFailure {
+  status: WorkIqUiStatus
+  rawStatus: string
+  fallbackReason?: string
+}
+
+/**
+ * 保存済み `work_iq_session` が Work IQ 失敗 / 認証待ち / legacy 退避で終わっている場合、その権威的な状態を返す。
+ * replay した前 revision の `completed` event で上書きさせないために使う。
+ */
+function resolveRestoredWorkIqFailure(metadata: Record<string, unknown>): RestoredWorkIqFailure | null {
+  const workIqSession = isRecord(metadata.work_iq_session) ? metadata.work_iq_session : null
+  if (!workIqSession) return null
+
+  const rawStatus = String(
+    workIqSession.status ?? workIqSession.status_code ?? workIqSession.warning_code ?? '',
+  ).trim()
+  const fallbackReason = String(workIqSession.fallback_reason ?? '').trim()
+  const failed = isWorkIqFailureStatus(rawStatus)
+  if (!failed && fallbackReason !== WORK_IQ_LEGACY_MARKETING_PLAN_FALLBACK) return null
+
+  return {
+    status: failed ? normalizeWorkIqStatus(rawStatus, true) : 'unavailable',
+    rawStatus: failed ? rawStatus : 'unavailable',
+    fallbackReason: fallbackReason || undefined,
+  }
+}
+
+function reconcileRestoredWorkIqState(
+  replayed: WorkIqState,
+  session: WorkIqState,
+  failure: RestoredWorkIqFailure,
+): WorkIqState {
+  return createWorkIqState(
+    { workIqEnabled: replayed.workIqEnabled, workIqSourceScope: replayed.workIqSourceScope },
+    failure.status,
+    failure.rawStatus,
+    {
+      sourceMetadata: stripWorkIqConnectorUsedMetadata(session.sourceMetadata),
+      briefSummary: session.briefSummary ?? replayed.briefSummary,
+    },
+  )
+}
+
+/**
+ * 保存済み session が失敗 / 退避状態なのに、replay した最新の Work IQ event が未完了 (`running`)
+ * または `completed` のままなら、spinner 残留と stale な `active` を防ぐ補正用の終了 event を返す。
+ */
+function buildReconciledWorkIqToolEvent(
+  toolEvents: ToolEvent[],
+  failure: RestoredWorkIqFailure,
+  version: number,
+): ToolEvent | null {
+  const unresolvedRunning = [...collapseToolEvents(toolEvents)]
+    .reverse()
+    .find(
+      event =>
+        (event.tool === 'workiq_foundry_tool' || event.source === 'workiq')
+        && (event.status === 'running' || event.status === 'pending' || event.status === 'queued'),
+    )
+  const latestSettled = pickLatestSettledWorkIqToolEvent(toolEvents)
+  const target = unresolvedRunning
+    ?? (latestSettled && isSuccessfulToolStatus(latestSettled.status) ? latestSettled : null)
+  if (!target) return null
+
+  const normalizedRaw = (failure.rawStatus || '').trim().toLowerCase()
+  const reconciledStatus = failure.status === 'sign_in_required'
+    ? 'auth_required'
+    : failure.status === 'consent_required'
+      ? 'consent_required'
+      : normalizedRaw === 'timeout' || normalizedRaw === 'failed'
+        ? normalizedRaw
+        : 'unavailable'
+
+  // 未完了 running invocation または同じ revision の event なら同一 invocation として畳み込む
+  const reuseInvocation = Boolean(unresolvedRunning) || target.version === version
+  return {
+    tool: target.tool || 'workiq_foundry_tool',
+    status: reconciledStatus,
+    agent: target.agent || 'marketing-plan-agent',
+    step_key: target.step_key,
+    step: target.step,
+    phase: target.phase,
+    source: 'workiq',
+    provider: target.provider || 'foundry',
+    source_scope: target.source_scope ? [...target.source_scope] : undefined,
+    fallback: failure.fallbackReason || undefined,
+    version: unresolvedRunning && target.version ? target.version : version,
+    round: reuseInvocation ? target.round : undefined,
+    invocation_id: reuseInvocation ? target.invocation_id : undefined,
+    background_update: target.background_update,
+    inferred: true,
+  }
+}
+
 function applyWorkIqToolEvent(current: WorkIqState, event: ToolEvent): WorkIqState {
   if (event.source !== 'workiq') {
     return current
@@ -713,9 +830,18 @@ function applyWorkIqToolEvent(current: WorkIqState, event: ToolEvent): WorkIqSta
   const nextStatus = rawStatus.toLowerCase() === 'running'
     ? fallbackStatus
     : normalizeWorkIqStatus(rawStatus, true, fallbackStatus)
+  // 成功完了 (fallback なし) 以外のすべての Work IQ event (running / partial / skipped / failed 等) では
+  // stale な connector_used attribution を残さず除去し、既存・新規の Graph 由来メタデータのみ維持する
+  const completedWithoutFallback = isSuccessfulToolStatus(rawStatus) && !event.fallback
+  const strippedIncoming = stripWorkIqConnectorUsedMetadata(event.source_metadata)
+  const strippedCurrent = stripWorkIqConnectorUsedMetadata(current.sourceMetadata)
 
   return createWorkIqState(nextSettings, nextStatus, rawStatus || current.rawStatus, {
-    sourceMetadata: event.source_metadata ?? current.sourceMetadata,
+    sourceMetadata: completedWithoutFallback
+      ? event.source_metadata ?? current.sourceMetadata
+      : strippedIncoming.length > 0
+        ? strippedIncoming
+        : strippedCurrent,
     briefSummary: current.briefSummary,
   })
 }
@@ -1010,7 +1136,8 @@ export function buildRestoredPipelineState(
   const pendingEvaluations = new Map<number, EvaluationRecord[]>()
   const metadata = doc.metadata && typeof doc.metadata === 'object' ? doc.metadata : {}
   const backgroundUpdatesPending = metadata.background_updates_pending === true
-  let workIq = getWorkIqStateFromMetadata(metadata)
+  const sessionWorkIq = getWorkIqStateFromMetadata(metadata)
+  let workIq = sessionWorkIq
   let activeVersion = 1
   // Bug A fix 2026-05-02: ストリーム順 index を持って previousState の対応する
   // フル URL / フル HTML に置換する (passive polling での truncation 退化防止)。
@@ -1306,6 +1433,28 @@ export function buildRestoredPipelineState(
     }))
   }
 
+  const restoredWorkIqFailure = resolveRestoredWorkIqFailure(metadata)
+  if (restoredWorkIqFailure) {
+    // 保存済み work_iq_session を権威とし、replay した前 revision の completed / connector_used で上書きしない
+    workIq = reconcileRestoredWorkIqState(workIq, sessionWorkIq, restoredWorkIqFailure)
+    const reconciledEvent = buildReconciledWorkIqToolEvent(
+      toolEvents,
+      restoredWorkIqFailure,
+      pendingVersion?.version ?? (versions.length || activeVersion),
+    )
+    if (reconciledEvent) {
+      toolEvents = [...toolEvents, reconciledEvent].slice(-MAX_TOOL_EVENTS)
+      const latestSnapshot = versions[versions.length - 1]
+      // pending run が無ければ最新の確定 version にも反映し、toolEvents と snapshot の差分 (= pending 判定) を変えない
+      if (!pendingVersion && latestSnapshot) {
+        versions[versions.length - 1] = {
+          ...latestSnapshot,
+          toolEvents: [...latestSnapshot.toolEvents, ...cloneToolEvents([reconciledEvent])].slice(-MAX_TOOL_EVENTS),
+        }
+      }
+    }
+  }
+
   return {
     ...initialState,
     status,
@@ -1501,27 +1650,14 @@ export function useSSE() {
       if (requestId !== activeRequestIdRef.current) return
       const rawToolEvent = data as Record<string, unknown>
       const consentLink = getAuthRedirectUrl(rawToolEvent)
-      if (
+      const isConsentRedirectEvent = Boolean(
         consentLink
         && rawToolEvent.provider === 'foundry'
         && rawToolEvent.source === 'workiq'
         && (rawToolEvent.status === 'auth_required' || rawToolEvent.status === 'consent_required')
-      ) {
-        if (!isAllowedAuthRedirectUrl(consentLink)) {
-          setState(prev => ({
-            ...prev,
-            error: buildBlockedAuthRedirectError(),
-            status: 'error',
-            managerApprovalPolling: false,
-            backgroundUpdatesPending: false,
-            pendingVersion: null,
-          }))
-          return
-        }
-        window.location.assign(consentLink)
-        return
-      }
-      setState(prev => {
+      )
+      const isBlockedConsentRedirect = isConsentRedirectEvent && !isAllowedAuthRedirectUrl(consentLink)
+      const applyUpdate = () => setState(prev => {
         const requestedVersion = Number((data as ToolEvent).version || 0)
         const toolEvent = normalizeToolEventData(data as Record<string, unknown>, {
           fallbackVersion: Number.isFinite(requestedVersion) && requestedVersion > 0
@@ -1537,6 +1673,19 @@ export function useSSE() {
               workIqSourceScope: [...workIq.workIqSourceScope],
             }
           : prev.conversationSettings
+        if (isBlockedConsentRedirect) {
+          return {
+            ...prev,
+            toolEvents,
+            conversationSettings,
+            workIq,
+            error: buildBlockedAuthRedirectError(),
+            status: 'error',
+            managerApprovalPolling: false,
+            backgroundUpdatesPending: false,
+            pendingVersion: null,
+          }
+        }
         if (isBackgroundUpdate(rawToolEvent) && toolEvent.version) {
           return {
             ...prev,
@@ -1560,6 +1709,12 @@ export function useSSE() {
           }),
         }
       })
+      if (isConsentRedirectEvent && !isBlockedConsentRedirect && consentLink) {
+        flushSync(applyUpdate)
+        window.location.assign(consentLink)
+      } else {
+        applyUpdate()
+      }
     },
     text: (data) => {
       if (requestId !== activeRequestIdRef.current) return

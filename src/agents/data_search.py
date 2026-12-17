@@ -23,7 +23,13 @@ from pydantic import BaseModel
 
 from src.agents._shared_instructions import get_pipeline_header
 from src.config import get_settings
-from src.tool_telemetry import build_tool_event_data, emit_tool_event, redact_sensitive_text, trace_tool_invocation
+from src.tool_telemetry import (
+    ToolTraceOutcome,
+    build_tool_event_data,
+    emit_tool_event,
+    redact_sensitive_text,
+    trace_tool_invocation,
+)
 
 try:
     import pyodbc
@@ -705,15 +711,30 @@ def _emit_evidence_event(
     *,
     evidence: list[dict[str, object]],
     charts: list[dict[str, object]] | None = None,
+    source: str = "local",
+    provider: str = "local",
+    fallback: str | None = None,
+    trace: ToolTraceOutcome | None = None,
 ) -> None:
-    """ツール結果から生成した安全な根拠メタデータを追加送信する。"""
+    """ツール結果から生成した安全な根拠メタデータを送る。
+
+    Fabric Data Agent / Fabric SQL が実際に応答した場合は `source="fabric"` を渡し、
+    frontend の Fabric IQ 判定 (`iq-brand.ts`) が点灯するようにする。
+    CSV などローカルフォールバック時は `fallback` に理由を残す。
+    `trace` が渡された場合は別 event を emit せず、`trace_tool_invocation` の唯一の
+    終端 `completed` event に結果を載せる (duplicate completed / tool_calls 水増し防止)。
+    """
+    if trace is not None:
+        trace.set_result(source=source, provider=provider, evidence=evidence, charts=charts, fallback=fallback)
+        return
     emit_tool_event(
         build_tool_event_data(
             tool_name,
             "completed",
             agent_name="data-search-agent",
-            source="local",
-            provider="local",
+            source=source,
+            provider=provider,
+            fallback=fallback,
             evidence=evidence,
             charts=charts,
         )
@@ -1487,7 +1508,7 @@ async def query_data_agent(question: str) -> str:
         question: データに関する質問。ユーザの固有表現 (季節 / 旅行先 / 顧客セグメント等)
             を保持した具体的な聞き方で渡してください。
     """
-    async with trace_tool_invocation("query_data_agent", agent_name="data-search-agent"):
+    async with trace_tool_invocation("query_data_agent", agent_name="data-search-agent") as trace:
         runtime = _resolve_fabric_data_agent_runtime()
 
         # rubber-duck `prompt-preserve-impl-review` 2026-05-02 BLOCKING #1:
@@ -1576,8 +1597,10 @@ async def query_data_agent(question: str) -> str:
                         normalized_filters,
                     )
         if result and not _is_low_confidence_data_agent_answer(result):
-            _emit_evidence_event(
-                "query_data_agent",
+            trace.set_result(
+                source="fabric",
+                provider="fabric",
+                fallback=None,
                 evidence=[
                     {
                         "id": "fabric-data-agent-answer",
@@ -1616,8 +1639,10 @@ async def query_data_agent(question: str) -> str:
                 relevance = 0.9
             elif runtime != "rest":
                 answer = fabric_sql_answer
-            _emit_evidence_event(
-                "query_data_agent",
+            trace.set_result(
+                source="fabric",
+                provider="fabric",
+                fallback=None,
                 evidence=[
                     {
                         "id": "fabric-sql-data-agent-fallback",
@@ -1634,8 +1659,13 @@ async def query_data_agent(question: str) -> str:
                 {"source": source, "answer": answer},
                 ensure_ascii=False,
             )
-        _emit_evidence_event(
-            "query_data_agent",
+        # Data Agent / Fabric SQL がどちらも応答しない場合: 実データは返さず
+        # search_* (Fabric SQL → CSV) への切替を案内するだけなので local-csv ではなく
+        # 「Data Agent 未接続」として区別する。
+        trace.set_result(
+            source="local",
+            provider="local",
+            fallback="fabric-data-agent-unavailable",
             evidence=[
                 {
                     "id": "fabric-data-agent-unavailable",
@@ -1669,13 +1699,15 @@ async def search_sales_history(
         season: 季節フィルタ（spring/summer/autumn/winter）
         region: 地域フィルタ（例: 「沖縄」「北海道」）
     """
-    async with trace_tool_invocation("search_sales_history", agent_name="data-search-agent"):
+    async with trace_tool_invocation("search_sales_history", agent_name="data-search-agent") as trace:
         # Fabric SQL を優先し、取得できなければ CSV にフォールバック
         results = _get_sales_data_from_fabric(season=season, region=region)
         if results:
             logger.info("Fabric SQL から販売データ %d 件取得", len(results))
-            _emit_evidence_event(
-                "search_sales_history",
+            trace.set_result(
+                source="fabric",
+                provider="fabric",
+                fallback=None,
                 evidence=_sales_evidence(results, source="fabric", season=season, region=region),
                 charts=_sales_charts(results, source="fabric"),
             )
@@ -1687,8 +1719,10 @@ async def search_sales_history(
             results = [r for r in results if r["season"] == season]
         if region:
             results = [r for r in results if region in r["destination"]]
-        _emit_evidence_event(
-            "search_sales_history",
+        trace.set_result(
+            source="local",
+            provider="local",
+            fallback="local-csv",
             evidence=_sales_evidence(results, source="local", season=season, region=region),
             charts=_sales_charts(results, source="local"),
         )
@@ -1706,13 +1740,15 @@ async def search_customer_reviews(
         plan_name: プラン名でフィルタ
         min_rating: 最低評価でフィルタ（1〜5）
     """
-    async with trace_tool_invocation("search_customer_reviews", agent_name="data-search-agent"):
+    async with trace_tool_invocation("search_customer_reviews", agent_name="data-search-agent") as trace:
         # Fabric SQL を優先し、取得できなければ CSV にフォールバック
         results = _get_reviews_from_fabric(plan_name=plan_name, min_rating=min_rating)
         if results:
             logger.info("Fabric SQL からレビュー %d 件取得", len(results))
-            _emit_evidence_event(
-                "search_customer_reviews",
+            trace.set_result(
+                source="fabric",
+                provider="fabric",
+                fallback=None,
                 evidence=_review_evidence(results, source="fabric", plan_name=plan_name, min_rating=min_rating),
                 charts=_review_charts(results, source="fabric"),
             )
@@ -1724,8 +1760,10 @@ async def search_customer_reviews(
             results = [r for r in results if plan_name in r["plan_name"]]
         if min_rating is not None:
             results = [r for r in results if r["rating"] >= min_rating]
-        _emit_evidence_event(
-            "search_customer_reviews",
+        trace.set_result(
+            source="local",
+            provider="local",
+            fallback="local-csv",
             evidence=_review_evidence(results, source="local", plan_name=plan_name, min_rating=min_rating),
             charts=_review_charts(results, source="local"),
         )
@@ -1739,8 +1777,8 @@ async def search_customer_reviews(
 # 不採用。circuit-open guard で連続 timeout 時は SQL を skip して CSV/local fallback。
 #
 # rubber-duck `pr3-blocker-fix-final` Blocking #1 反映: 戻り値を「source 付き dict」に
-# 変更し、dispatch 側で source="fabric" のときに `_emit_evidence_event` を出して
-# frontend の `iq-brand.ts` が canonical `search_*` event を `fabric_iq` ブランドに
+# 変更し、dispatch 側で `trace_tool_invocation` の終端 completed event に source / evidence を
+# 載せて frontend の `iq-brand.ts` が canonical `search_*` event を `fabric_iq` ブランドに
 # 分類できるようにする (evidence 経由でしか fabric_iq を判定できない仕様)。
 
 
@@ -1840,12 +1878,22 @@ def emit_sales_evidence_for_sync(
     *,
     season: str | None,
     region: str | None,
+    trace: ToolTraceOutcome | None = None,
 ) -> None:
-    """sync helper の結果から evidence event を発行する (Foundry dispatch から呼ぶ)。"""
+    """sync helper の結果から evidence を記録する (Foundry dispatch から呼ぶ)。
+
+    `trace` を渡すと `trace_tool_invocation` の終端 completed event に結果を載せ、
+    追加の completed event は発行しない。
+    """
+    is_fabric = result["source"] == "fabric"
     _emit_evidence_event(
         "search_sales_history",
+        source="fabric" if is_fabric else "local",
+        provider="fabric" if is_fabric else "local",
+        fallback=None if is_fabric else "local-csv",
         evidence=_sales_evidence(result["results"], source=result["source"], season=season, region=region),
         charts=_sales_charts(result["results"], source=result["source"]),
+        trace=trace,
     )
 
 
@@ -1854,12 +1902,22 @@ def emit_review_evidence_for_sync(
     *,
     plan_name: str | None,
     min_rating: int | None,
+    trace: ToolTraceOutcome | None = None,
 ) -> None:
-    """sync helper の結果から evidence event を発行する (Foundry dispatch から呼ぶ)。"""
+    """sync helper の結果から evidence を記録する (Foundry dispatch から呼ぶ)。
+
+    `trace` を渡すと `trace_tool_invocation` の終端 completed event に結果を載せ、
+    追加の completed event は発行しない。
+    """
+    is_fabric = result["source"] == "fabric"
     _emit_evidence_event(
         "search_customer_reviews",
+        source="fabric" if is_fabric else "local",
+        provider="fabric" if is_fabric else "local",
+        fallback=None if is_fabric else "local-csv",
         evidence=_review_evidence(result["results"], source=result["source"], plan_name=plan_name, min_rating=min_rating),
         charts=_review_charts(result["results"], source=result["source"]),
+        trace=trace,
     )
 
 

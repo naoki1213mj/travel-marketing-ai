@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import uuid
 from typing import Any, TypedDict
 
 from azure.ai.projects import AIProjectClient
@@ -967,11 +968,11 @@ async def _dispatch_data_search_function_call(
     canonical tool name (`search_sales_history` / `search_customer_reviews`) で
     `trace_tool_invocation` 経由 running → completed/failed の lifecycle event を発火する。
 
-    rubber-duck `pr3-blocker-fix-final` Blocking #1 反映: sync helper の戻り値から
-    `source="fabric"` のときに evidence event を発行する。frontend の `iq-brand.ts` は
-    `search_*` tool を `event.evidence` の source ベースで `fabric_iq` 分類するため、
-    evidence なしでは Pass 2 success が `null` ブランドに落ちてしまう (= Fabric IQ chip
-    が出ない)。これを防ぐ。
+    rubber-duck `pr3-blocker-fix-final` Blocking #1 反映: sync helper の戻り値の source / evidence を
+    `trace_tool_invocation` の唯一の終端 completed event に載せる (別の completed は出さない)。
+    frontend の `iq-brand.ts` は `search_*` tool を `event.evidence` の source ベースで
+    `fabric_iq` 分類するため、evidence なしでは Pass 2 success が `null` ブランドに落ちてしまう
+    (= Fabric IQ chip が出ない)。これを防ぐ。
     """
     from src.agents.data_search import (
         _get_fallback_executor,
@@ -983,7 +984,7 @@ async def _dispatch_data_search_function_call(
         search_customer_reviews_sync,
         search_sales_history_sync,
     )
-    from src.tool_telemetry import trace_tool_invocation
+    from src.tool_telemetry import ToolTraceOutcome, trace_tool_invocation
 
     try:
         arguments = json.loads(arguments_json) if arguments_json else {}
@@ -1018,13 +1019,39 @@ async def _dispatch_data_search_function_call(
     region_arg = arguments.get("region")
     plan_name_arg = arguments.get("plan_name")
     min_rating_arg = arguments.get("min_rating")
+
+    def _record_sync_result(trace: ToolTraceOutcome, result: _SyncSearchResult) -> None:
+        """sync helper の結果を唯一の終端 completed event に載せる (telemetry は best-effort)。
+
+        frontend は evidence の source で fabric_iq 分類するため、Fabric SQL 成功時は
+        source="fabric"、CSV fallback 時は source="local" + fallback="local-csv" を記録し、
+        silent fallback の信号を消さない。別の completed event は発行しない。
+        """
+        try:
+            if name == "search_sales_history":
+                emit_sales_evidence_for_sync(
+                    result,
+                    season=season_arg if isinstance(season_arg, str) else None,
+                    region=region_arg if isinstance(region_arg, str) else None,
+                    trace=trace,
+                )
+            elif name == "search_customer_reviews":
+                emit_review_evidence_for_sync(
+                    result,
+                    plan_name=plan_name_arg if isinstance(plan_name_arg, str) else None,
+                    min_rating=min_rating_arg if isinstance(min_rating_arg, int) else None,
+                    trace=trace,
+                )
+        except Exception as exc:  # noqa: BLE001 - telemetry は best-effort
+            logger.warning("data-search evidence 記録失敗: %s: %s", name, exc)
+
     try:
         async with trace_tool_invocation(
             name,
             agent_name="data-search-agent",
             source="fabric_sql",
             provider="fabric",
-        ):
+        ) as trace:
             if name == "search_sales_history":
                 sync_result = await _run_sync_in_executor(
                     search_sales_history_sync,
@@ -1040,6 +1067,8 @@ async def _dispatch_data_search_function_call(
                     min_rating=min_rating_arg,
                 )
                 output = sync_result["payload"]
+            if sync_result is not None:
+                _record_sync_result(trace, sync_result)
     except asyncio.TimeoutError:
         output = json.dumps(
             {"error": f"Function {name} timed out after {_FUNCTION_CALL_PER_TOOL_TIMEOUT_SECONDS:.0f}s"},
@@ -1048,27 +1077,6 @@ async def _dispatch_data_search_function_call(
     except (ValueError, TypeError, OSError) as exc:
         logger.warning("data-search function tool 実行失敗: %s: %s", name, exc)
         output = json.dumps({"error": str(exc)}, ensure_ascii=False)
-
-    # rubber-duck `pr3-blocker-fix-final`: sync helper が成功して Fabric SQL から取れた
-    # ときだけ evidence event を発行 (frontend は evidence の source で fabric_iq 分類)。
-    # local fallback (CSV) のときも evidence は出すが source="local" なので fabric_iq には
-    # ならず、silent fallback の信号を消さない。
-    if sync_result is not None:
-        try:
-            if name == "search_sales_history":
-                emit_sales_evidence_for_sync(
-                    sync_result,
-                    season=season_arg if isinstance(season_arg, str) else None,
-                    region=region_arg if isinstance(region_arg, str) else None,
-                )
-            elif name == "search_customer_reviews":
-                emit_review_evidence_for_sync(
-                    sync_result,
-                    plan_name=plan_name_arg if isinstance(plan_name_arg, str) else None,
-                    min_rating=min_rating_arg if isinstance(min_rating_arg, int) else None,
-                )
-        except Exception as exc:  # noqa: BLE001 - telemetry は best-effort
-            logger.warning("data-search evidence event emission 失敗: %s: %s", name, exc)
 
     if output is None:
         output = json.dumps({"error": f"Function {name} returned no output"}, ensure_ascii=False)
@@ -1184,6 +1192,8 @@ async def run_data_search_prompt_agent(
         pass1_response = None
         pass1_failed_recoverable = False
         if fabric_connection_id.strip():
+            # running と終端 (completed / failed) で同じ invocation_id を共有し、dedupe 時の対応付けに使う
+            pass1_invocation_id = uuid.uuid4().hex[:12]
             emit_tool_event(
                 build_tool_event_data(
                     "query_data_agent",
@@ -1192,6 +1202,7 @@ async def run_data_search_prompt_agent(
                     source="fabric_data_agent",
                     provider="foundry",
                     phase="pass1",
+                    invocation_id=pass1_invocation_id,
                 )
             )
             try:
@@ -1288,6 +1299,7 @@ async def run_data_search_prompt_agent(
                                 phase="pass1",
                                 fallback="pass2_function_tools_low_confidence",
                                 error_message=error_message,
+                                invocation_id=pass1_invocation_id,
                             )
                         )
                         pass1_failed_recoverable = True
@@ -1300,6 +1312,7 @@ async def run_data_search_prompt_agent(
                                 source="fabric_data_agent",
                                 provider="foundry",
                                 phase="pass1",
+                                invocation_id=pass1_invocation_id,
                             )
                         )
                         return pass1_response
@@ -1315,6 +1328,7 @@ async def run_data_search_prompt_agent(
                             phase="pass1",
                             fallback="pass2_function_tools",
                             error_message="Fabric tool was not invoked by the model in Pass 1",
+                            invocation_id=pass1_invocation_id,
                         )
                     )
                     pass1_failed_recoverable = True
@@ -1338,6 +1352,7 @@ async def run_data_search_prompt_agent(
                             phase="pass1",
                             fallback="pass2_function_tools",
                             error_message=str(exc)[:200],
+                            invocation_id=pass1_invocation_id,
                         )
                     )
                     pass1_failed_recoverable = True
@@ -1352,6 +1367,7 @@ async def run_data_search_prompt_agent(
                             provider="foundry",
                             phase="pass1",
                             error_message=str(exc)[:200],
+                            invocation_id=pass1_invocation_id,
                         )
                     )
                     raise

@@ -21,12 +21,23 @@ function stringifyScalar(value: JsonScalar | undefined): string {
   return String(value)
 }
 
-function collectEvidence(events: ToolEvent[]): EvidenceItem[] {
-  const byKey = new Map<string, EvidenceItem>()
-  events.flatMap(event => event.evidence ?? []).forEach((item, index) => {
-    const safeUrl = sanitizeHttpUrl(item.url)
-    const key = item.id || safeUrl || `${item.source}:${item.title || index}`
-    byKey.set(key, { ...item, url: safeUrl })
+interface KeyedEvidence {
+  key: string
+  item: EvidenceItem
+}
+
+function collectEvidence(events: ToolEvent[]): KeyedEvidence[] {
+  const byKey = new Map<string, KeyedEvidence>()
+  let position = 0
+  events.forEach(event => {
+    (event.evidence ?? []).forEach(item => {
+      const safeUrl = sanitizeHttpUrl(item.url)
+      const baseKey = item.id || safeUrl || `${item.source}:${item.title || position}`
+      position += 1
+      // 別 invocation の検索結果が同じ id (例: foundry_iq-result-1) を再利用しても上書きしない
+      const key = event.invocation_id ? `${event.invocation_id}::${baseKey}` : baseKey
+      byKey.set(key, { key, item: { ...item, url: safeUrl } })
+    })
   })
   return Array.from(byKey.values()).slice(0, 8)
 }
@@ -106,10 +117,10 @@ export function EvidencePanel({ events, t }: EvidencePanelProps) {
 
       {evidence.length > 0 && (
         <div className="grid gap-2 md:grid-cols-2">
-          {evidence.map((item, index) => {
+          {evidence.map(({ key, item }) => {
             const iqBrand = classifyEvidence(item)
             return (
-            <article key={item.id || `${item.source}-${index}`} className="rounded-xl border border-[var(--panel-border)] bg-[var(--surface)] p-3">
+            <article key={key} className="rounded-xl border border-[var(--panel-border)] bg-[var(--surface)] p-3">
               <div className="mb-2 flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   <p className="text-sm font-medium text-[var(--text-primary)]">{item.title || t('evidence.untitled')}</p>

@@ -182,13 +182,40 @@ def test_identity_boundary_defaults_to_untrusted_header_claims(monkeypatch):
 def test_image_deployment_name_defaults(monkeypatch):
     """画像 deployment 名はモデル名を既定値として解決する"""
     _disable_azd_env(monkeypatch)
-    monkeypatch.delenv("GPT_IMAGE_15_DEPLOYMENT_NAME", raising=False)
-    monkeypatch.delenv("GPT_IMAGE_2_DEPLOYMENT_NAME", raising=False)
+    for key in (
+        "GPT_IMAGE_15_DEPLOYMENT_NAME",
+        "GPT_IMAGE_2_DEPLOYMENT_NAME",
+        "GPT_IMAGE_26_FLARE_DEPLOYMENT_NAME",
+        "GPT_IMAGE_26_SUNBURST_DEPLOYMENT_NAME",
+        "FLUX_2_PRO_DEPLOYMENT_NAME",
+        "MAI_IMAGE_27_DEPLOYMENT_NAME",
+        "MAI_IMAGE_27_FLASH_DEPLOYMENT_NAME",
+    ):
+        monkeypatch.delenv(key, raising=False)
 
     settings = get_settings()
 
     assert settings["gpt_image_15_deployment_name"] == "gpt-image-1.5"
     assert settings["gpt_image_2_deployment_name"] == "gpt-image-2"
+    assert settings["gpt_image_26_flare_deployment_name"] == "gpt-image-2.6-flare"
+    assert settings["gpt_image_26_sunburst_deployment_name"] == "gpt-image-2.6-sunburst"
+    assert settings["flux_2_pro_deployment_name"] == "FLUX.2-pro"
+    assert settings["mai_image_27_deployment_name"] == "MAI-Image-2.7"
+    assert settings["mai_image_27_flash_deployment_name"] == "MAI-Image-2.7-Flash"
+
+
+def test_image_deployment_name_overrides(monkeypatch):
+    """新しい画像モデルの deployment 名も環境変数で上書きできる"""
+    _disable_azd_env(monkeypatch)
+    monkeypatch.setenv("GPT_IMAGE_26_FLARE_DEPLOYMENT_NAME", "flare-prod")
+    monkeypatch.setenv("FLUX_2_PRO_DEPLOYMENT_NAME", "flux-prod")
+    monkeypatch.setenv("MAI_IMAGE_27_FLASH_DEPLOYMENT_NAME", "mai-flash-prod")
+
+    settings = get_settings()
+
+    assert settings["gpt_image_26_flare_deployment_name"] == "flare-prod"
+    assert settings["flux_2_pro_deployment_name"] == "flux-prod"
+    assert settings["mai_image_27_flash_deployment_name"] == "mai-flash-prod"
 
 
 def test_foundry_env_aliases(monkeypatch):

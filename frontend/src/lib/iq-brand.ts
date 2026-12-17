@@ -13,9 +13,25 @@
  */
 
 import type { EvidenceItem } from './event-schemas'
-import { isFoundryWebIqToolEvent, isSuccessfulToolStatus, type ToolEvent } from './tool-events'
+import {
+  isFoundryWebIqToolEvent,
+  isSuccessfulToolStatus,
+  isToolAttentionStatus,
+  pickLatestToolEvent,
+  type ToolEvent,
+} from './tool-events'
 
 export type IQBrand = 'work_iq' | 'fabric_iq' | 'foundry_iq' | 'web_iq'
+
+/**
+ * IQStatusStrip のタイル状態。
+ * - `active`: Azure 由来の根拠で成功完了した (= `collectActiveIQBrands` に含まれる)
+ * - `fallback`: 該当 IQ の tool は終了したが、ローカル代替 / 失敗 / 未証明ソースで終わった
+ * - `idle`: まだ実行されていない、または実行中
+ */
+export type IQBrandStatus = 'active' | 'fallback' | 'idle'
+
+export const IQ_BRAND_ORDER: readonly IQBrand[] = ['work_iq', 'fabric_iq', 'foundry_iq', 'web_iq']
 
 export interface IQBrandMeta {
   brand: IQBrand
@@ -107,16 +123,35 @@ const FOUNDRY_IQ_TOOLS = new Set([
   'foundry_iq_search',
 ])
 
+// `foundry_prompt_agent` は Work IQ OFF でも marketing-plan-agent の Prompt Agent 経路で emit されるため含めない
 const WORK_IQ_TOOLS = new Set([
   'workiq_foundry_tool',
   'workiq_graph_prefetch',
-  'foundry_prompt_agent',
   'generate_workplace_context_brief',
 ])
 
 const WEB_IQ_TOOLS = new Set([
   'web_search',
 ])
+
+/** `fallback` 判定に使う IQ ごとの tool ファミリー (Azure 経路 + ローカル代替経路の両方を含む) */
+const IQ_TOOL_FAMILIES: Record<IQBrand, ReadonlySet<string>> = {
+  fabric_iq: new Set(['query_data_agent', 'search_sales_history', 'search_customer_reviews']),
+  foundry_iq: new Set(['foundry_iq_search', 'search_knowledge_base']),
+  work_iq: WORK_IQ_TOOLS,
+  web_iq: new Set(['web_search', 'search_market_trends', 'search_safety_info']),
+}
+
+/**
+ * `hasIQAttempted` で明示的な fallback 付きローカル代替を「試行済み」とみなす tool ファミリー。
+ * Web IQ はレガシー静的ツール (search_market_trends / search_safety_info) を含めず `web_search` のみ。
+ */
+const IQ_ATTEMPT_TOOLS: Record<IQBrand, ReadonlySet<string>> = {
+  fabric_iq: IQ_TOOL_FAMILIES.fabric_iq,
+  foundry_iq: IQ_TOOL_FAMILIES.foundry_iq,
+  work_iq: IQ_TOOL_FAMILIES.work_iq,
+  web_iq: WEB_IQ_TOOLS,
+}
 
 /** evidence item から IQ brand を推定する。azure-grounded でないなら null。 */
 export function classifyEvidence(item: EvidenceItem): IQBrand | null {
@@ -193,6 +228,38 @@ export function classifyToolEvent(event: ToolEvent): IQBrand | null {
   return null
 }
 
+const IN_PROGRESS_TOOL_STATUSES = new Set(['running', 'pending', 'queued', 'in_progress', 'started'])
+const SETTLED_NON_SUCCESS_TOOL_STATUSES = new Set(['skipped', 'partial'])
+
+/** tool が終了 (成功 / 失敗 / 代替 / skipped / partial) したかを返す。実行中の event は fallback 判定に使わない。 */
+function hasToolSettled(event: ToolEvent): boolean {
+  const status = (event.status || '').trim().toLowerCase()
+  if (IN_PROGRESS_TOOL_STATUSES.has(status)) return false
+  return (
+    Boolean(event.fallback)
+    || isSuccessfulToolStatus(status)
+    || isToolAttentionStatus(status)
+    || SETTLED_NON_SUCCESS_TOOL_STATUSES.has(status)
+  )
+}
+
+/** 終了済み (成功 / 失敗 / 代替) の Work IQ tool event のうち最新のものを返す。 */
+export function pickLatestSettledWorkIqToolEvent(events: ToolEvent[]): ToolEvent | undefined {
+  return pickLatestToolEvent(
+    events.filter(event => WORK_IQ_TOOLS.has((event.tool || '').trim().toLowerCase()) && hasToolSettled(event)),
+  )
+}
+
+/**
+ * Work IQ connector は marketing-plan の生成 / 修正ごとに 1 回だけ実行されるため、
+ * 最新の終了 Work IQ event だけを権威とする (前 revision の成功で後続の失敗 / 退避を上書きしない)。
+ */
+function isLatestWorkIqOutcomeGrounded(events: ToolEvent[]): boolean | null {
+  const latest = pickLatestSettledWorkIqToolEvent(events)
+  if (!latest) return null
+  return classifyToolEvent(latest) === 'work_iq'
+}
+
 /** 配列から使われた IQ ブランド集合を返す (重複排除)。未完了・失敗・fallback・local の event は無視する。 */
 export function collectActiveIQBrands(events: ToolEvent[]): Set<IQBrand> {
   const brands = new Set<IQBrand>()
@@ -207,17 +274,52 @@ export function collectActiveIQBrands(events: ToolEvent[]): Set<IQBrand> {
       if (fromEvidence) brands.add(fromEvidence)
     }
   }
+  if (isLatestWorkIqOutcomeGrounded(events) === false) {
+    brands.delete('work_iq')
+  }
   return brands
 }
 
 /**
- * 指定 IQ ブランドの tool が Azure 経路として attempted されたかを返す。
- * （プロバイダ未指定のレガシーモックや local ソースは除外する）
+ * 4IQ それぞれの状態 (`active` / `fallback` / `idle`) を返す。
+ *
+ * `active` は `collectActiveIQBrands` と完全に一致させ (Azure 由来と確認できたものだけ)、
+ * それ以外で同じ IQ ファミリーの tool が終了していれば `fallback` (ローカル代替 / 失敗 / 未証明ソース) とする。
+ */
+export function collectIQBrandStates(events: ToolEvent[]): Record<IQBrand, IQBrandStatus> {
+  const activeBrands = collectActiveIQBrands(events)
+  const states = {} as Record<IQBrand, IQBrandStatus>
+  for (const brand of IQ_BRAND_ORDER) {
+    if (activeBrands.has(brand)) {
+      states[brand] = 'active'
+      continue
+    }
+    const family = IQ_TOOL_FAMILIES[brand]
+    const settledWithoutGrounding = events.some(
+      event => family.has((event.tool || '').trim().toLowerCase()) && hasToolSettled(event),
+    )
+    states[brand] = settledWithoutGrounding ? 'fallback' : 'idle'
+  }
+  return states
+}
+
+function hasExplicitFallback(event: Pick<ToolEvent, 'fallback'>): boolean {
+  return typeof event.fallback === 'string' && event.fallback.trim().length > 0
+}
+
+/**
+ * 指定 IQ ブランドの tool が attempted されたかを返す。
+ * local ソースは、該当 IQ ファミリーの tool が明示的な `fallback` 理由
+ * (例: `local-csv` / `local-regulation-rules`) を伴う場合だけ試行済みとみなし、
+ * fallback 理由のない純粋なローカルモックは除外する。
  */
 export function hasIQAttempted(events: ToolEvent[], brand: IQBrand): boolean {
   for (const event of events) {
-    if (isLocalToolEvent(event)) continue
     const tool = (event.tool || '').trim().toLowerCase()
+    if (isLocalToolEvent(event)) {
+      if (hasExplicitFallback(event) && IQ_ATTEMPT_TOOLS[brand].has(tool)) return true
+      continue
+    }
     const source = (event.source || '').trim().toLowerCase()
     const provider = (event.provider || '').trim().toLowerCase()
     if (brand === 'fabric_iq') {

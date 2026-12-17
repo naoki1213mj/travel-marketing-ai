@@ -42,7 +42,7 @@ const IMPROVEMENT_STEPS = ALL_STEPS.filter(s => s.key !== 'data-search-agent')
  * 実行が成功 / 失敗 / fallback したかに関わらず、phase header に
  * このフェーズが本来使う IQ をバッジ表示するためのもの。
  * 実際に IQ が使われたかどうかは IQStatusStrip (上部) の
- * 「Used / Not yet used」ラベルで明示される。
+ * 「Used / Fallback / Not yet used」ラベルで明示される。
  *
  * Bug 3 fix 2026-05-02: フォールバック時にバッジが消えるとデモで
  * "そもそもこのフェーズは Fabric IQ を使うつもりだった" という
@@ -139,11 +139,13 @@ function collectGroundedPayload(params: {
   const images = params.images ?? []
   const toolEvents = params.toolEvents ?? []
   const metrics = params.metrics
+  const unscoped = (items: EvidenceItem[] | undefined) => (items ?? []).map(item => ({ item, scope: '' }))
+  // tool event の evidence は invocation 単位で scope し、別 invocation が同じ id を再利用しても潰さない
   const evidence = [
-    ...textContents.flatMap(item => item.evidence ?? []),
-    ...images.flatMap(item => item.evidence ?? []),
-    ...toolEvents.flatMap(item => item.evidence ?? []),
-    ...(metrics?.evidence ?? []),
+    ...textContents.flatMap(item => unscoped(item.evidence)),
+    ...images.flatMap(item => unscoped(item.evidence)),
+    ...toolEvents.flatMap(event => (event.evidence ?? []).map(item => ({ item, scope: event.invocation_id ?? '' }))),
+    ...unscoped(metrics?.evidence),
   ]
   const charts = [
     ...textContents.flatMap(item => item.charts ?? []),
@@ -165,7 +167,10 @@ function collectGroundedPayload(params: {
   ]
 
   return {
-    evidence: uniqueByKey(evidence, (item, index) => item.id ?? `${item.source}:${item.title ?? ''}:${item.url ?? ''}:${index}`),
+    evidence: uniqueByKey(
+      evidence,
+      ({ item, scope }, index) => `${scope}::${item.id ?? `${item.source}:${item.title ?? ''}:${item.url ?? ''}:${index}`}`,
+    ).map(({ item }) => item),
     charts: uniqueByKey(charts, (item, index) => `${item.chart_type}:${item.title ?? ''}:${index}`),
     traceEvents: uniqueByKey(traceEvents, (item, index) => item.event_id ?? `${item.name}:${item.timestamp ?? ''}:${index}`),
     debugEvents: uniqueByKey(debugEvents, (item, index) => item.event_id ?? `${item.level}:${item.message}:${index}`),
@@ -349,7 +354,7 @@ export function WorkflowAccordion({
     //      ONLY when a tool from that IQ family was actually attempted on this
     //      step (succeeded OR failed/fallback) — never as a static design label.
     // This way the chip honestly reflects "this phase tried this IQ" while
-    // the IQStatusStrip at the top tracks "Used / Not yet used" outcome.
+    // the IQStatusStrip at the top tracks "Used / Fallback / Not yet used" outcome.
     // Bug 3 fix 2026-05-02 (rubber-duck pr1-impl-critique non-blocking #3).
     const stepActiveIQBrands = collectActiveIQBrands(stepTools)
     for (const expectedIQ of EXPECTED_IQ_BY_STEP[step.key] ?? []) {

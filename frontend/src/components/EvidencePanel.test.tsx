@@ -58,4 +58,23 @@ describe('EvidencePanel', () => {
     expect(container.querySelector('a[href="https://example.com/report"]')).not.toBeNull()
     expect(container.querySelector('a[href^="javascript:"]')).toBeNull()
   })
+
+  it('keeps evidence from distinct invocations that reuse the same evidence id (Round 3 B2.1)', () => {
+    const events: ToolEvent[] = ['旅行業法', '景品表示法', 'ブランドガイドライン'].map((title, index) => ({
+      invocation_id: `inv-kb-${index + 1}`,
+      tool: 'foundry_iq_search',
+      status: 'completed',
+      agent: 'regulation-check-agent',
+      source: 'foundry',
+      provider: 'foundry',
+      evidence: [{ id: 'foundry_iq-result-1', title, source: 'foundry_iq' }],
+    }))
+
+    const { container } = render(<EvidencePanel events={events} t={t} />)
+
+    expect(container.querySelectorAll('article')).toHaveLength(3)
+    expect(screen.getByText('旅行業法')).toBeInTheDocument()
+    expect(screen.getByText('景品表示法')).toBeInTheDocument()
+    expect(screen.getByText('ブランドガイドライン')).toBeInTheDocument()
+  })
 })

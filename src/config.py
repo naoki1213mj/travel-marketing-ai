@@ -44,6 +44,11 @@ class AppSettings(TypedDict):
     image_project_endpoint_mai: str
     gpt_image_15_deployment_name: str
     gpt_image_2_deployment_name: str
+    gpt_image_26_flare_deployment_name: str
+    gpt_image_26_sunburst_deployment_name: str
+    flux_2_pro_deployment_name: str
+    mai_image_27_deployment_name: str
+    mai_image_27_flash_deployment_name: str
     marketing_plan_runtime: str
     marketing_plan_prompt_agent_name: str
     data_search_runtime: str
@@ -118,6 +123,11 @@ _ENV_CANDIDATES: dict[str, tuple[str, ...]] = {
     "image_project_endpoint_mai": ("IMAGE_PROJECT_ENDPOINT_MAI",),
     "gpt_image_15_deployment_name": ("GPT_IMAGE_15_DEPLOYMENT_NAME",),
     "gpt_image_2_deployment_name": ("GPT_IMAGE_2_DEPLOYMENT_NAME",),
+    "gpt_image_26_flare_deployment_name": ("GPT_IMAGE_26_FLARE_DEPLOYMENT_NAME",),
+    "gpt_image_26_sunburst_deployment_name": ("GPT_IMAGE_26_SUNBURST_DEPLOYMENT_NAME",),
+    "flux_2_pro_deployment_name": ("FLUX_2_PRO_DEPLOYMENT_NAME",),
+    "mai_image_27_deployment_name": ("MAI_IMAGE_27_DEPLOYMENT_NAME",),
+    "mai_image_27_flash_deployment_name": ("MAI_IMAGE_27_FLASH_DEPLOYMENT_NAME",),
     "marketing_plan_runtime": ("MARKETING_PLAN_RUNTIME",),
     "marketing_plan_prompt_agent_name": ("MARKETING_PLAN_PROMPT_AGENT_NAME",),
     "data_search_runtime": ("DATA_SEARCH_RUNTIME",),
@@ -179,6 +189,11 @@ _DEFAULTS: dict[str, str] = {
     "allowed_origins": "http://localhost:5173",
     "gpt_image_15_deployment_name": "gpt-image-1.5",
     "gpt_image_2_deployment_name": "gpt-image-2",
+    "gpt_image_26_flare_deployment_name": "gpt-image-2.6-flare",
+    "gpt_image_26_sunburst_deployment_name": "gpt-image-2.6-sunburst",
+    "flux_2_pro_deployment_name": "FLUX.2-pro",
+    "mai_image_27_deployment_name": "MAI-Image-2.7",
+    "mai_image_27_flash_deployment_name": "MAI-Image-2.7-Flash",
     "marketing_plan_runtime": "foundry_preprovisioned",
     "marketing_plan_prompt_agent_name": "travel-marketing-plan",
     "data_search_runtime": "foundry_preprovisioned",

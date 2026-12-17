@@ -619,6 +619,17 @@ def test_run_data_search_prompt_agent_no_fabric_data_agent_invocation_event_in_a
         f"[{scenario}] fabric_data_agent_invocation must NOT be emitted as SSE event. "
         f"Got: {emitted_tools}"
     )
+    # Pass 1 の running と終端 event は同じ invocation_id を共有する (dedupe で invocation を対応付けるため)
+    pass1_events = [
+        payload
+        for payload in captured
+        if isinstance(payload, dict) and payload.get("tool") == "query_data_agent" and payload.get("phase") == "pass1"
+    ]
+    assert [payload["status"] for payload in pass1_events] == [
+        "running",
+        "completed" if scenario == "pass1_success" else "failed",
+    ]
+    assert pass1_events[0]["invocation_id"] == pass1_events[1]["invocation_id"] != ""
 
 
 def test_run_data_search_prompt_agent_pass1_success_logs_canonical_telemetry(

@@ -41,6 +41,10 @@ approve()
 
 _refine_events() (修正指示パス)
  ├─ 同じ approval_token で context 復元
+ ├─ Work IQ preflight 拒否 (token 欠落など) → tool_event + error を返して終了
+ │   plan / approval_token は変えないため approve() は会話を error で保存せず、
+ │   永続化済みの status=awaiting_approval と pending_approval_token を保持する
+ │   (再起動後も同じ token + 有効な Work IQ token で再試行すると復元できる)
  ├─ marketing-plan-agent で revision 生成
  ├─ secrets.token_urlsafe(32) で **新しい approval_token** を発行 (rotation)
  └─ 新 token を含む approval_request event を再配布

@@ -13,7 +13,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from enum import StrEnum
 from html import escape
 from html.parser import HTMLParser
@@ -419,6 +419,18 @@ _WORK_IQ_BLOCKING_STATUSES = {
     "failed",
     "error",
 }
+# Prompt Agent 不在で Work IQ connector の無い legacy marketing-plan に退避したことを示す fallback 理由
+_WORK_IQ_LEGACY_MARKETING_PLAN_FALLBACK = "legacy_marketing_plan"
+# marketing-plan 実行中に Foundry Work IQ が既に終端失敗として報告済みであることを示す status
+_WORK_IQ_FOUNDRY_FAILURE_STATUSES = {"failed", "unavailable", "auth_required", "timeout"}
+# running 送出済みの Foundry Work IQ invocation を閉じたとみなす終端 status
+_WORK_IQ_FOUNDRY_TERMINAL_STATUSES = frozenset(
+    {"completed", "failed", "timeout", "auth_required", "consent_required", "unavailable", "skipped", "partial"}
+)
+# running 後の早期終了で failed に上書きせず、そのまま終端 status として尊重する session status
+_WORK_IQ_PRESERVED_ABORT_STATUSES = frozenset({"auth_required", "consent_required", "timeout"})
+# agent 実行前の Work IQ preflight 拒否 (`_build_foundry_work_iq_blocked_events`) が返す error code
+_WORK_IQ_PREFLIGHT_BLOCK_ERROR_CODES = frozenset({"WORKIQ_AUTH_REQUIRED", "WORKIQ_UNAVAILABLE"})
 
 
 def _format_tool_event_sse(payload: ToolEventPayload) -> str:
@@ -490,6 +502,7 @@ def _build_agent_tool_event(
     evidence: list[Mapping[str, object]] | None = None,
     charts: list[Mapping[str, object]] | None = None,
     source_metadata: Sequence[Mapping[str, object]] | None = None,
+    invocation_id: str | None = None,
 ) -> ToolEventPayload:
     """agent 実行由来の canonical tool_event payload を構築する。"""
     return build_tool_event_data(
@@ -515,13 +528,26 @@ def _build_agent_tool_event(
         evidence=evidence,
         charts=charts,
         source_metadata=source_metadata,
+        invocation_id=invocation_id,
     )
 
 
+def _new_work_iq_invocation_id() -> str:
+    """Foundry Work IQ 1 試行分の running / 終端 event を束ねる invocation_id を発行する。"""
+    return uuid.uuid4().hex[:12]
+
+
 def _dedupe_tool_event_payloads(events: list[ToolEventPayload]) -> list[ToolEventPayload]:
-    """同一 tool/status/source の重複イベントを順序を保って除外する。"""
+    """同一 tool/status/agent/step/source/fallback/invocation の重複イベントを順序を保って除外する。
+
+    fallback を key に含めることで、ローカル代替で終わった事前検索 (`fallback` 付き) が
+    後続の grounded な実検索 (`fallback` なし) を潰さないようにする。`invocation_id` も key に
+    含め、同じ tool の別 invocation (例: grounded prefetch + モデル起点の KB 検索 2 回) は
+    evidence と tool_calls 件数を保ったまま全件残す。同一 key (= 同一 invocation の重複 emit) が
+    再出現し、後続だけが evidence を持つ場合はより情報量の多い後続 event を採用する。
+    """
     deduped: list[ToolEventPayload] = []
-    seen: set[tuple[str, str, str, str, str]] = set()
+    index_by_key: dict[tuple[str, str, str, str, str, str, str], int] = {}
     for event in events:
         key = (
             str(event.get("tool", "")),
@@ -529,11 +555,16 @@ def _dedupe_tool_event_payloads(events: list[ToolEventPayload]) -> list[ToolEven
             str(event.get("agent", "")),
             str(event.get("step_key", "")),
             str(event.get("source", "")),
+            str(event.get("fallback") or ""),
+            str(event.get("invocation_id") or ""),
         )
-        if key in seen:
+        existing_index = index_by_key.get(key)
+        if existing_index is None:
+            index_by_key[key] = len(deduped)
+            deduped.append(event)
             continue
-        seen.add(key)
-        deduped.append(event)
+        if event.get("evidence") and not deduped[existing_index].get("evidence"):
+            deduped[existing_index] = event
     return deduped
 
 
@@ -1019,13 +1050,30 @@ def _build_work_iq_tool_event_data(
     status: str,
     *,
     work_iq_runtime: WorkIQRuntime = "graph_prefetch",
+    invocation_id: str | None = None,
 ) -> dict[str, object]:
-    """Work IQ status を UI 向け tool_event payload に整形する。"""
+    """Work IQ status を UI 向け tool_event payload に整形する。
+
+    `workiq_foundry_tool` event は試行ごとに一意な `invocation_id` を持たせ、同一 version 内の
+    別 revision の Work IQ 試行が UI の collapse で 1 件に潰れないようにする。running と終端を
+    束ねる場合は呼び出し元が同じ `invocation_id` を渡す。
+    completed 以外 (auth_required / failed / timeout など) では、前 revision の Foundry 成功時に
+    保存した `connector_used` attribution を載せず、失敗 event が stale な成功 badge を表示しないようにする。
+    """
     raw_source_metadata = work_iq_session.get("brief_source_metadata")
     source_metadata: Sequence[Mapping[str, object]] | None = None
     if isinstance(raw_source_metadata, list) and raw_source_metadata:
-        cleaned: list[Mapping[str, object]] = [item for item in raw_source_metadata if isinstance(item, Mapping)]
+        cleaned: list[Mapping[str, object]] = [
+            item
+            for item in raw_source_metadata
+            if isinstance(item, Mapping)
+            and (status == "completed" or _sanitize_optional_text(item.get("status")).lower() != "connector_used")
+        ]
         source_metadata = cleaned or None
+
+    resolved_invocation_id = _sanitize_optional_text(invocation_id)
+    if not resolved_invocation_id and work_iq_runtime == "foundry_tool":
+        resolved_invocation_id = _new_work_iq_invocation_id()
 
     payload: dict[str, object] = _build_agent_tool_event(
         "workiq_foundry_tool" if work_iq_runtime == "foundry_tool" else "generate_workplace_context_brief",
@@ -1037,11 +1085,36 @@ def _build_work_iq_tool_event_data(
         display_name="Work IQ context tools" if work_iq_runtime == "foundry_tool" else None,
         source_scope=None,
         source_metadata=source_metadata,
+        invocation_id=resolved_invocation_id or None,
     )
     source_scope = work_iq_session.get("source_scope")
     if isinstance(source_scope, list) and source_scope:
         payload["source_scope"] = list(source_scope)
     return payload
+
+
+def _resolve_stored_foundry_work_iq_blocking_status(
+    work_iq_session: WorkIQSessionMetadata | None,
+    *,
+    work_iq_runtime: WorkIQRuntime,
+) -> str:
+    """session に保存済みの Foundry Work IQ 拒否状態 (認証 / 同意 / identity 不一致など) を返す。"""
+    if (
+        work_iq_runtime != "foundry_tool"
+        or not isinstance(work_iq_session, dict)
+        or not work_iq_session.get("enabled")
+    ):
+        return ""
+    status = _sanitize_optional_text(work_iq_session.get("status") or work_iq_session.get("warning_code")).lower()
+    if status not in _WORK_IQ_BLOCKING_STATUSES:
+        return ""
+    # 前回 revision が legacy marketing-plan へ退避して記録した unavailable では修正を止めず、
+    # Foundry 経路を再試行する (結果は _reconcile_foundry_work_iq_after_marketing_plan で再判定する)
+    legacy_plan_fallback = (
+        status == "unavailable"
+        and _sanitize_optional_text(work_iq_session.get("fallback_reason")) == _WORK_IQ_LEGACY_MARKETING_PLAN_FALLBACK
+    )
+    return "" if legacy_plan_fallback else status
 
 
 def _resolve_foundry_work_iq_blocking_status(
@@ -1057,9 +1130,9 @@ def _resolve_foundry_work_iq_blocking_status(
         or not work_iq_session.get("enabled")
     ):
         return ""
-    status = _sanitize_optional_text(work_iq_session.get("status") or work_iq_session.get("warning_code")).lower()
-    if status in _WORK_IQ_BLOCKING_STATUSES:
-        return status
+    stored_status = _resolve_stored_foundry_work_iq_blocking_status(work_iq_session, work_iq_runtime=work_iq_runtime)
+    if stored_status:
+        return stored_status
     if not _sanitize_optional_text(work_iq_access_token):
         return "auth_required"
     return ""
@@ -1098,10 +1171,18 @@ def _build_foundry_work_iq_blocked_events(
     if not blocking_status or not isinstance(work_iq_session, dict):
         return []
 
-    work_iq_session["status"] = blocking_status
-    work_iq_session["warning_code"] = blocking_status
-    tool_event = _build_work_iq_tool_event_data(
+    # token 欠落は一時的な preflight 失敗なので、pending approval context と共有する保存済み session を
+    # 書き換えず shallow copy で event を組み立てる (後続の token 付き修正を恒久的に止めない)。
+    # session に永続化済みの拒否状態 (認証 / 同意 / identity 不一致など) はそのまま反映する。
+    stored_blocking_status = _resolve_stored_foundry_work_iq_blocking_status(
         work_iq_session,
+        work_iq_runtime=work_iq_runtime,
+    )
+    event_work_iq_session = work_iq_session if stored_blocking_status else work_iq_session.copy()
+    event_work_iq_session["status"] = blocking_status
+    event_work_iq_session["warning_code"] = blocking_status
+    tool_event = _build_work_iq_tool_event_data(
+        event_work_iq_session,
         blocking_status,
         work_iq_runtime=work_iq_runtime,
     )
@@ -1113,6 +1194,52 @@ def _build_foundry_work_iq_blocked_events(
         _format_tool_event_sse(tool_event),
         format_sse(SSEEventType.ERROR, _build_work_iq_blocked_error(blocking_status)),
     ]
+
+
+def _is_work_iq_preflight_block_stream(collected_events: Sequence[Mapping[str, object]]) -> bool:
+    """保存用 event 列が `_build_foundry_work_iq_blocked_events` の preflight 拒否だけか判定する。
+
+    preflight 拒否は agent を実行せず Work IQ tool_event と error だけを返すため、agent_progress を
+    伴う失敗 (agent 実行中の OBO 失敗など) や成功した修正とは区別できる。
+    """
+    has_error = False
+    for event in collected_events:
+        event_name = event.get("event")
+        data = event.get("data")
+        if not isinstance(data, Mapping):
+            return False
+        if event_name == SSEEventType.TOOL_EVENT:
+            if (
+                data.get("tool") not in {"workiq_foundry_tool", "generate_workplace_context_brief"}
+                or data.get("status") not in _WORK_IQ_BLOCKING_STATUSES
+                or data.get("error_code") not in _WORK_IQ_PREFLIGHT_BLOCK_ERROR_CODES
+            ):
+                return False
+        elif event_name == SSEEventType.ERROR:
+            if data.get("code") not in _WORK_IQ_PREFLIGHT_BLOCK_ERROR_CODES:
+                return False
+            has_error = True
+        else:
+            return False
+    return has_error
+
+
+def _should_preserve_pending_approval_after_refine(
+    collected_events: Sequence[Mapping[str, object]],
+    *,
+    conversation_id: str,
+    owner_id: str,
+    approval_token: str,
+) -> bool:
+    """承認待ち修正が Work IQ preflight 拒否だけで終わり、pending approval が有効なままか判定する。
+
+    preflight 拒否は企画書も approval_token も変更しないため、`error` で保存すると永続化済みの
+    `awaiting_approval` / `pending_approval_token` を失い、再起動後に有効な token で再試行しても
+    承認待ちを復元できなくなる。
+    """
+    if not _is_work_iq_preflight_block_stream(collected_events):
+        return False
+    return _get_pending_approval_context_from_memory(conversation_id, owner_id, approval_token) is not None
 
 
 def _build_evaluation_refine_workflow_settings(workflow_settings: WorkflowSettings | None) -> WorkflowSettings:
@@ -1127,17 +1254,10 @@ def _build_evaluation_refine_workflow_settings(workflow_settings: WorkflowSettin
     }
 
 
-def _extract_terminal_tool_events(
-    raw_events: object,
-    *,
-    tool_names: set[str],
-    statuses: set[str],
-) -> list[str]:
-    """SSE 配列から fallback 後も残すべき終端 tool_event を抽出する。"""
+def _iter_sse_tool_event_payloads(raw_events: object) -> Iterator[tuple[str, dict[str, object]]]:
+    """SSE 文字列配列から tool_event の (元 SSE, payload) を順に取り出す。"""
     if not isinstance(raw_events, list):
-        return []
-
-    matched_events: list[str] = []
+        return
     for event in raw_events:
         if not isinstance(event, str):
             continue
@@ -1149,14 +1269,193 @@ def _extract_terminal_tool_events(
             payload = json.loads(lines[1].replace("data: ", "", 1)) if len(lines) > 1 else {}
         except (json.JSONDecodeError, TypeError, ValueError):
             continue
-        if not isinstance(payload, dict):
-            continue
+        if isinstance(payload, dict):
+            yield event, payload
+
+
+def _extract_terminal_tool_events(
+    raw_events: object,
+    *,
+    tool_names: set[str],
+    statuses: set[str],
+) -> list[str]:
+    """SSE 配列から fallback 後も残すべき終端 tool_event を抽出する。"""
+    matched_events: list[str] = []
+    for event, payload in _iter_sse_tool_event_payloads(raw_events):
         tool_name = _sanitize_optional_text(payload.get("tool"))
         status = _sanitize_optional_text(payload.get("status"))
         if tool_name not in tool_names or status not in statuses:
             continue
         matched_events.append(event)
     return matched_events
+
+
+def _drop_foundry_connector_source_metadata(work_iq_session: WorkIQSessionMetadata) -> None:
+    """Foundry MCP 由来の connector_used attribution だけを brief_source_metadata から除去する。
+
+    Graph prefetch 由来の再利用可能な metadata は残し、何も残らなければ key ごと削除する。
+    """
+    raw_source_metadata = work_iq_session.get("brief_source_metadata")
+    remaining: list[Mapping[str, object]] = []
+    if isinstance(raw_source_metadata, list):
+        remaining = [
+            item
+            for item in raw_source_metadata
+            if isinstance(item, Mapping) and _sanitize_optional_text(item.get("status")).lower() != "connector_used"
+        ]
+    if remaining:
+        work_iq_session["brief_source_metadata"] = remaining
+    else:
+        work_iq_session.pop("brief_source_metadata", None)
+
+
+def _reconcile_foundry_work_iq_after_marketing_plan(
+    work_iq_session: WorkIQSessionMetadata | None,
+    *,
+    work_iq_runtime: WorkIQRuntime,
+    plan_outcome: Mapping[str, object],
+    conversation_id: str = "",
+    invocation_id: str | None = None,
+) -> list[str]:
+    """marketing-plan-agent 成功後に Foundry Work IQ の実使用有無を session と SSE へ反映する。
+
+    初回フロー (`workflow_event_generator`) と承認前の修正 (`_refine_events`) の共通処理。
+    - 終端 `workiq_foundry_tool` completed がある → completed に確定し、追加 event は出さない
+    - この turn で graph_prefetch 退避 (`generate_workplace_context_brief` の終端 event) が走った →
+      その結果を尊重して session を変更しない
+    - それ以外 (Prompt Agent 不在で Work IQ connector の無い legacy marketing-plan に退避) →
+      前回 revision の Foundry 成功 attribution (brief_source_metadata の connector_used) と completed を
+      消して unavailable を記録し、終端 Work IQ event が未送出なら unavailable event を返す。
+      以前の turn で保存した Graph brief (`brief_summary`) は再利用可能な職場コンテキストなので残す
+    `invocation_id` は初回フローで送出済みの running event と unavailable event を束ねるために使う。
+    """
+    if (
+        work_iq_runtime != "foundry_tool"
+        or not isinstance(work_iq_session, dict)
+        or not work_iq_session.get("enabled")
+        or plan_outcome.get("success") is not True
+    ):
+        return []
+
+    terminal_work_iq_statuses: set[str] = set()
+    graph_prefetch_reported = False
+    for _event, payload in _iter_sse_tool_event_payloads(plan_outcome.get("events")):
+        tool_name = _sanitize_optional_text(payload.get("tool"))
+        status = _sanitize_optional_text(payload.get("status"))
+        if not status or status == "running":
+            continue
+        if tool_name == "workiq_foundry_tool":
+            terminal_work_iq_statuses.add(status)
+        elif tool_name == "generate_workplace_context_brief":
+            graph_prefetch_reported = True
+
+    if "completed" in terminal_work_iq_statuses:
+        # _execute_agent が Work IQ MCP 呼び出しを確認した completed event を送出済みなので再送しない
+        work_iq_session["status"] = "completed"
+        work_iq_session.pop("warning_code", None)
+        work_iq_session.pop("fallback_reason", None)
+        return []
+    if graph_prefetch_reported:
+        work_iq_session.pop("fallback_reason", None)
+        return []
+
+    logger.warning(
+        "marketing-plan-agent は Work IQ connector を使わずに完了しました (conversation=%s)。Work IQ を unavailable として記録します。",
+        conversation_id,
+    )
+    work_iq_session["status"] = "unavailable"
+    work_iq_session["warning_code"] = "unavailable"
+    work_iq_session["fallback_reason"] = _WORK_IQ_LEGACY_MARKETING_PLAN_FALLBACK
+    _drop_foundry_connector_source_metadata(work_iq_session)
+    if terminal_work_iq_statuses & _WORK_IQ_FOUNDRY_FAILURE_STATUSES:
+        return []
+    unavailable_event = _build_work_iq_tool_event_data(
+        work_iq_session,
+        "unavailable",
+        work_iq_runtime=work_iq_runtime,
+        invocation_id=invocation_id,
+    )
+    unavailable_event["fallback"] = _WORK_IQ_LEGACY_MARKETING_PLAN_FALLBACK
+    # Foundry 試行の unavailable には Graph brief 由来の metadata も載せず、UI の connector badge を残さない
+    unavailable_event.pop("source_metadata", None)
+    return [format_sse(SSEEventType.TOOL_EVENT, unavailable_event)]
+
+
+def _has_foundry_work_iq_terminal_event(raw_events: object, invocation_id: str) -> bool:
+    """`invocation_id` の running を閉じる終端 `workiq_foundry_tool` event が SSE 配列にあるか判定する。
+
+    invocation_id を持たない終端 event も同じ試行の終端として扱い、二重送出を避ける。
+    """
+    for _event, payload in _iter_sse_tool_event_payloads(raw_events):
+        if _sanitize_optional_text(payload.get("tool")) != "workiq_foundry_tool":
+            continue
+        if _sanitize_optional_text(payload.get("status")) not in _WORK_IQ_FOUNDRY_TERMINAL_STATUSES:
+            continue
+        event_invocation_id = _sanitize_optional_text(payload.get("invocation_id"))
+        if not event_invocation_id or event_invocation_id == invocation_id:
+            return True
+    return False
+
+
+def _extract_last_sse_error_code(raw_events: object) -> str:
+    """SSE 配列で最後に送出された error event の code を返す。"""
+    if not isinstance(raw_events, list):
+        return ""
+    for event in reversed(raw_events):
+        if not isinstance(event, str):
+            continue
+        lines = event.strip().split("\n")
+        if not lines or lines[0].replace("event: ", "") != SSEEventType.ERROR:
+            continue
+        try:
+            payload = json.loads(lines[1].replace("data: ", "", 1)) if len(lines) > 1 else {}
+        except (json.JSONDecodeError, TypeError, ValueError):
+            continue
+        if isinstance(payload, dict):
+            return _sanitize_optional_text(payload.get("code"))
+    return ""
+
+
+def _build_foundry_work_iq_abort_events(
+    work_iq_session: WorkIQSessionMetadata | None,
+    *,
+    invocation_id: str,
+    emitted_events: Sequence[str] = (),
+    reason_code: str = "",
+) -> list[str]:
+    """running 送出後に終端 event 無しで打ち切る場合の終端 `workiq_foundry_tool` event を返す。
+
+    初回フローは marketing-plan 実行前に running を送出するため、分析不足 / deployment 不在 /
+    agent 実行失敗 / 例外で打ち切ると UI の spinner が running のまま残る。`emitted_events` に
+    同じ invocation の終端 event が無いときだけ 1 件返す (正常系や `_execute_agent` が終端を
+    送出済みの失敗では二重送出しない)。session の auth_required / consent_required / timeout は
+    上書きせず、それ以外は failed として記録する。stale な connector_used attribution は載せない。
+    """
+    if not invocation_id or not isinstance(work_iq_session, dict):
+        return []
+    if _has_foundry_work_iq_terminal_event(list(emitted_events), invocation_id):
+        return []
+    current_status = _sanitize_optional_text(work_iq_session.get("status")).lower()
+    if current_status in _WORK_IQ_PRESERVED_ABORT_STATUSES:
+        terminal_status = current_status
+    else:
+        terminal_status = "failed"
+        work_iq_session["status"] = "failed"
+        work_iq_session["warning_code"] = "failed"
+    _drop_foundry_connector_source_metadata(work_iq_session)
+    abort_event = _build_work_iq_tool_event_data(
+        work_iq_session,
+        terminal_status,
+        work_iq_runtime="foundry_tool",
+        invocation_id=invocation_id,
+    )
+    abort_event.pop("source_metadata", None)
+    abort_event["error_code"] = "WORKIQ_NOT_COMPLETED"
+    abort_event["error_message"] = (
+        f"marketing-plan-agent stopped ({_sanitize_optional_text(reason_code) or 'UNKNOWN'}) "
+        "before Foundry Work IQ completed."
+    )
+    return [format_sse(SSEEventType.TOOL_EVENT, abort_event)]
 
 
 def _should_retry_marketing_plan_with_graph_prefetch(plan_outcome: dict[str, object]) -> bool:
@@ -3269,6 +3568,10 @@ def _derive_regulation_kb_query(user_input: str) -> str:
     return f"{snippet} {regulation_terms}".strip() if snippet else regulation_terms
 
 
+# KB 未作成 (404) 時の Azure AI Search 直接 index 検索も実データ応答なので grounded として扱う
+_GROUNDED_REGULATION_KB_SOURCES = frozenset({"Foundry IQ Agentic Retrieval", "Azure AI Search (直接検索)"})
+
+
 async def _prefetch_regulation_foundry_iq(
     user_input: str,
     step: int,
@@ -3277,8 +3580,8 @@ async def _prefetch_regulation_foundry_iq(
     """規制チェック判定の「前」に Foundry IQ ナレッジベース検索を実行し、(参照状態, 安全な根拠抜粋) を返す。
 
     - 取得テキストはモデル入力へ注入する前に必ず check_tool_response ガードを通し、指示上書きを含む場合は拒否する。
-    - 応答の provenance (source == 'Foundry IQ Agentic Retrieval' かつ results 非空) を厳密に検査し、
-      'grounded' / 'fallback' / 'blocked' / 'error' を明確に区別する。
+    - 応答の provenance (source が Foundry IQ Agentic Retrieval / Azure AI Search 直接検索 かつ results 非空) を
+      厳密に検査し、'grounded' / 'fallback' / 'blocked' / 'error' を明確に区別する。
     """
     from src.agents.regulation_check import search_knowledge_base
 
@@ -3314,7 +3617,7 @@ async def _prefetch_regulation_foundry_iq(
                         if ev.get("tool") == "foundry_iq_search":
                             ev["fallback"] = "blocked_by_guard"
                     return "blocked", ""
-                if source_name == "Foundry IQ Agentic Retrieval" and bool(parsed.get("results")):
+                if source_name in _GROUNDED_REGULATION_KB_SOURCES and bool(parsed.get("results")):
                     provenance = "grounded"
         except json.JSONDecodeError:
             provenance = "fallback"
@@ -3353,8 +3656,13 @@ async def _execute_agent(
     total_steps: int = _PIPELINE_TOTAL_STEPS,
     include_done: bool = False,
     caller_auth_mode: str = "anonymous",
+    work_iq_invocation_id: str = "",
 ) -> AgentExecutionOutcome:
-    """単一エージェントを実行し、SSE イベント列と結果テキストを返す。"""
+    """単一エージェントを実行し、SSE イベント列と結果テキストを返す。
+
+    `work_iq_invocation_id` は呼び出し元が送出済みの `workiq_foundry_tool` running event と
+    終端 event を束ねる ID。未指定なら実行ごとに一意な ID を発行する。
+    """
     from src.agents import (
         create_brochure_gen_agent,
         create_data_search_agent,
@@ -3365,6 +3673,7 @@ async def _execute_agent(
     )
     from src.agents.data_search import original_user_prompt_context
 
+    resolved_work_iq_invocation_id = _sanitize_optional_text(work_iq_invocation_id) or _new_work_iq_invocation_id()
     work_iq_enabled_for_span = bool(isinstance(work_iq_session, dict) and work_iq_session.get("enabled"))
     work_iq_status_for_span = (
         _sanitize_optional_text(work_iq_session.get("status") or work_iq_session.get("warning_code"))
@@ -3640,6 +3949,7 @@ async def _execute_agent(
                                 source="workiq",
                                 provider="foundry",
                                 display_name="Work IQ context tools",
+                                invocation_id=resolved_work_iq_invocation_id,
                                 error_code="WORKIQ_OBO_TOKEN_FAILED",
                                 error_message="Foundry Work IQ delegated auth failed during OBO token exchange.",
                                 source_scope=source_scope,
@@ -3679,6 +3989,7 @@ async def _execute_agent(
                                 source="workiq",
                                 provider="foundry",
                                 display_name="Work IQ context tools",
+                                invocation_id=resolved_work_iq_invocation_id,
                                 error_code="WORKIQ_TIMEOUT",
                                 error_message=str(exc) or "Foundry Work IQ connector timed out.",
                                 source_scope=source_scope,
@@ -3844,6 +4155,7 @@ async def _execute_agent(
                     source="workiq",
                     provider="foundry",
                     display_name="Work IQ context tools",
+                    invocation_id=resolved_work_iq_invocation_id,
                     error_code="WORKIQ_CONSENT_REQUIRED",
                     error_message="Foundry Work IQ requires OAuth consent before the marketing plan can run.",
                     source_scope=list(work_iq_session.get("source_scope", [])) if work_iq_session else [],
@@ -3884,6 +4196,7 @@ async def _execute_agent(
                     source="workiq",
                     provider="foundry",
                     display_name="Work IQ context tools",
+                    invocation_id=resolved_work_iq_invocation_id,
                     error_code="WORKIQ_APPROVAL_REQUIRED",
                     error_message="Foundry Work IQ returned an MCP approval request.",
                     source_scope=list(work_iq_session.get("source_scope", [])) if work_iq_session else [],
@@ -3924,6 +4237,7 @@ async def _execute_agent(
                             source="workiq",
                             provider="foundry",
                             display_name="Work IQ context tools",
+                            invocation_id=resolved_work_iq_invocation_id,
                             error_code="WORKIQ_NOT_USED",
                             error_message="Foundry marketing-plan completed without any Work IQ MCP calls.",
                             source_scope=list(work_iq_session.get("source_scope", [])) if work_iq_session else [],
@@ -3964,6 +4278,7 @@ async def _execute_agent(
                             source="workiq",
                             provider="foundry",
                             display_name="Work IQ context tools",
+                            invocation_id=resolved_work_iq_invocation_id,
                             error_code="WORKIQ_CALL_FAILED",
                             error_message=failure_message,
                             source_scope=list(work_iq_session.get("source_scope", [])) if work_iq_session else [],
@@ -4001,6 +4316,7 @@ async def _execute_agent(
                     source="workiq",
                     provider="foundry",
                     display_name="Work IQ context tools",
+                    invocation_id=resolved_work_iq_invocation_id,
                     source_scope=list(work_iq_session.get("source_scope", [])) if work_iq_session else [],
                     source_metadata=_build_foundry_workiq_source_metadata(work_iq_session) or None,
                     evidence=workiq_evidence or None,
@@ -4193,6 +4509,7 @@ async def _execute_agent_with_runtime(
     total_steps: int = _PIPELINE_TOTAL_STEPS,
     include_done: bool = False,
     caller_auth_mode: str = "anonymous",
+    work_iq_invocation_id: str = "",
 ) -> AgentExecutionOutcome:
     """workflow_settings 非対応の monkeypatch とも両立させる。"""
     kwargs = {
@@ -4208,6 +4525,7 @@ async def _execute_agent_with_runtime(
         "total_steps": total_steps,
         "include_done": include_done,
         "caller_auth_mode": caller_auth_mode,
+        "work_iq_invocation_id": work_iq_invocation_id,
     }
     if "workflow_settings" not in inspect.signature(_execute_agent).parameters:
         kwargs.pop("workflow_settings")
@@ -4219,6 +4537,8 @@ async def _execute_agent_with_runtime(
         kwargs.pop("work_iq_mcp_access_token")
     if "caller_auth_mode" not in inspect.signature(_execute_agent).parameters:
         kwargs.pop("caller_auth_mode")
+    if "work_iq_invocation_id" not in inspect.signature(_execute_agent).parameters:
+        kwargs.pop("work_iq_invocation_id")
     return await _execute_agent(**kwargs)
 
 
@@ -4851,6 +5171,16 @@ async def _refine_events(
             yield event
         if not outcome["success"]:
             return
+
+        # 初回フローと同じ判定で Work IQ の実使用を再確認する (前 revision の completed /
+        # connector_used を legacy 退避後の revision に持ち越さない)
+        for event in _reconcile_foundry_work_iq_after_marketing_plan(
+            pending_work_iq_session if isinstance(pending_work_iq_session, dict) else None,
+            work_iq_runtime=_resolve_work_iq_runtime(pending_context.get("workflow_settings")),
+            plan_outcome=outcome,
+            conversation_id=conversation_id,
+        ):
+            yield event
 
         # 修正フローでも新しい approval_token を発行する (前 token を再利用すると
         # 漏洩時の影響範囲が広がるため per-revision で rotation)
@@ -5976,6 +6306,10 @@ async def workflow_event_generator(
 ):
     """実際の Workflow を実行して SSE イベントを生成する（Azure 接続時）"""
     work_iq_runtime = _resolve_work_iq_runtime(workflow_settings)
+    # Foundry Work IQ の running / 終端 / legacy 退避時の unavailable event を 1 試行として束ねる
+    work_iq_invocation_id = _new_work_iq_invocation_id() if work_iq_runtime == "foundry_tool" else ""
+    # running 送出済みで終端未確定の Foundry Work IQ invocation。早期終了時は終端 event で閉じる
+    open_work_iq_invocation_id = ""
     analysis_outcome = await _execute_agent_with_runtime(
         agent_name="data-search-agent",
         agent_step=1,
@@ -6039,9 +6373,11 @@ async def workflow_event_generator(
                         work_iq_session,
                         "running",
                         work_iq_runtime=work_iq_runtime,
+                        invocation_id=work_iq_invocation_id,
                     ),
                 )
                 if work_iq_runtime == "foundry_tool":
+                    open_work_iq_invocation_id = work_iq_invocation_id
                     work_iq_session.pop("brief_summary", None)
                     work_iq_session.pop("brief_source_metadata", None)
                     work_iq_session["status"] = "running"
@@ -6074,6 +6410,12 @@ async def workflow_event_generator(
             work_iq_runtime,
         )
     except ValueError as exc:
+        for event in _build_foundry_work_iq_abort_events(
+            work_iq_session,
+            invocation_id=open_work_iq_invocation_id,
+            reason_code="INSUFFICIENT_ANALYSIS_INPUT",
+        ):
+            yield event
         yield format_sse(
             SSEEventType.ERROR,
             {
@@ -6083,62 +6425,73 @@ async def workflow_event_generator(
         )
         return
 
-    plan_outcome = await _execute_agent_with_runtime(
-        agent_name="marketing-plan-agent",
-        agent_step=2,
-        user_input=marketing_plan_input,
-        conversation_id=conversation_id,
-        model_settings=model_settings,
-        workflow_settings=workflow_settings,
-        work_iq_session=work_iq_session,
-        work_iq_access_token=work_iq_access_token,
-        work_iq_mcp_access_token=work_iq_mcp_access_token,
-    )
-    if (
-        work_iq_session
-        and work_iq_session.get("enabled")
-        and work_iq_runtime == "foundry_tool"
-        and _should_retry_marketing_plan_with_graph_prefetch(plan_outcome)
-    ):
-        fallback_outcome = await _retry_marketing_plan_with_graph_prefetch(
-            user_input=user_input,
-            analysis_markdown=analysis_outcome["text"],
+    try:
+        plan_outcome = await _execute_agent_with_runtime(
+            agent_name="marketing-plan-agent",
+            agent_step=2,
+            user_input=marketing_plan_input,
             conversation_id=conversation_id,
             model_settings=model_settings,
             workflow_settings=workflow_settings,
             work_iq_session=work_iq_session,
             work_iq_access_token=work_iq_access_token,
-            work_iq_graph_access_token=work_iq_graph_access_token,
-            user_time_zone=user_time_zone,
+            work_iq_mcp_access_token=work_iq_mcp_access_token,
+            work_iq_invocation_id=work_iq_invocation_id,
         )
-        if fallback_outcome is not None and fallback_outcome.get("success"):
-            foundry_terminal_events = _extract_terminal_tool_events(
-                plan_outcome.get("events"),
-                tool_names={"workiq_foundry_tool", "foundry_prompt_agent"},
-                statuses={"failed", "auth_required", "timeout"},
+        if (
+            work_iq_session
+            and work_iq_session.get("enabled")
+            and work_iq_runtime == "foundry_tool"
+            and _should_retry_marketing_plan_with_graph_prefetch(plan_outcome)
+        ):
+            fallback_outcome = await _retry_marketing_plan_with_graph_prefetch(
+                user_input=user_input,
+                analysis_markdown=analysis_outcome["text"],
+                conversation_id=conversation_id,
+                model_settings=model_settings,
+                workflow_settings=workflow_settings,
+                work_iq_session=work_iq_session,
+                work_iq_access_token=work_iq_access_token,
+                work_iq_graph_access_token=work_iq_graph_access_token,
+                user_time_zone=user_time_zone,
             )
-            fallback_outcome["events"] = foundry_terminal_events + list(fallback_outcome.get("events", []))
-            plan_outcome = fallback_outcome
+            if fallback_outcome is not None and fallback_outcome.get("success"):
+                foundry_terminal_events = _extract_terminal_tool_events(
+                    plan_outcome.get("events"),
+                    tool_names={"workiq_foundry_tool", "foundry_prompt_agent"},
+                    statuses={"failed", "auth_required", "timeout"},
+                )
+                fallback_outcome["events"] = foundry_terminal_events + list(fallback_outcome.get("events", []))
+                plan_outcome = fallback_outcome
+    except Exception:
+        # 想定外の例外でも running の spinner を残さないよう終端 event を送ってから再送出する
+        for event in _build_foundry_work_iq_abort_events(
+            work_iq_session,
+            invocation_id=open_work_iq_invocation_id,
+            reason_code="UNHANDLED_EXCEPTION",
+        ):
+            yield event
+        raise
     for event in plan_outcome["events"]:
         yield event
     if not plan_outcome["success"]:
+        for event in _build_foundry_work_iq_abort_events(
+            work_iq_session,
+            invocation_id=open_work_iq_invocation_id,
+            emitted_events=plan_outcome["events"],
+            reason_code=_extract_last_sse_error_code(plan_outcome["events"]),
+        ):
+            yield event
         return
 
-    if (
-        work_iq_session
-        and work_iq_session.get("enabled")
-        and work_iq_runtime == "foundry_tool"
-        and _sanitize_optional_text(work_iq_session.get("status")) == "running"
+    for event in _reconcile_foundry_work_iq_after_marketing_plan(
+        work_iq_session,
+        work_iq_runtime=work_iq_runtime,
+        plan_outcome=plan_outcome,
+        conversation_id=conversation_id,
+        invocation_id=work_iq_invocation_id,
     ):
-        work_iq_session["status"] = "completed"
-        yield format_sse(
-            SSEEventType.TOOL_EVENT,
-            _build_work_iq_tool_event_data(
-                work_iq_session,
-                "completed",
-                work_iq_runtime=work_iq_runtime,
-            ),
-        )
+        yield event
 
     initial_agent_metrics = _merge_agent_metric_snapshots(
         {"data-search-agent": _build_agent_metric_snapshot(analysis_outcome)},
@@ -6434,7 +6787,24 @@ async def approve(
             SSE 切断 (GeneratorExit) でも確実に走るよう finally から呼ばれる。
             video poll などの post-completion 更新は asyncio.create_task で
             起動して、StreamingResponse のライフサイクルから独立させる。
+            承認待ち修正が Work IQ preflight 拒否だけで終わった場合は、永続化済みの
+            `awaiting_approval` と `pending_approval_token` を `error` で上書きしない。
             """
+            if (
+                not is_approved
+                and pending_context is not None
+                and _should_preserve_pending_approval_after_refine(
+                    collected_events,
+                    conversation_id=thread_id,
+                    owner_id=save_owner_id,
+                    approval_token=_sanitize_optional_text(body.approval_token),
+                )
+            ):
+                logger.info(
+                    "approve revision stopped by Work IQ preflight block; keeping durable pending approval: conv=%s",
+                    thread_id,
+                )
+                return
             previous_messages: list[dict] = []
             merged_messages: list[dict] = []
             user_messages: list[dict] = []

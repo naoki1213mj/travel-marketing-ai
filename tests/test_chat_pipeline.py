@@ -2456,11 +2456,18 @@ async def test_workflow_event_generator_keeps_foundry_failure_without_graph_pref
     assert [payload["tool"] for payload in tool_events] == [
         "workiq_foundry_tool",
         "foundry_prompt_agent",
+        "workiq_foundry_tool",
     ]
     assert [payload["status"] for payload in tool_events] == [
         "running",
         "failed",
+        "failed",
     ]
+    # agent 実行失敗でも running を同じ invocation の終端 failed で閉じ、spinner を残さない
+    assert tool_events[0]["invocation_id"]
+    assert tool_events[2]["invocation_id"] == tool_events[0]["invocation_id"]
+    assert tool_events[2]["error_code"] == "WORKIQ_NOT_COMPLETED"
+    assert "AGENT_RUNTIME_ERROR" in tool_events[2]["error_message"]
     assert not any(
         payload.get("tool") == "foundry_prompt_agent" and payload.get("status") == "completed"
         for payload in tool_events
@@ -2960,9 +2967,26 @@ async def test_workflow_event_generator_uses_foundry_work_iq_tool_event_semantic
         total_steps: int = 5,
         include_done: bool = False,
     ):
-        del agent_step, user_input, conversation_id, model_settings, workflow_settings, work_iq_session, work_iq_access_token, total_steps, include_done
+        del agent_step, user_input, conversation_id, model_settings, workflow_settings, work_iq_access_token, total_steps, include_done
+        events: list[str] = []
+        if agent_name == "marketing-plan-agent":
+            # 実 _execute_agent は Work IQ MCP 呼び出しを確認した場合だけ completed event を送出する
+            events.append(
+                chat_module._format_tool_event_sse(
+                    chat_module._build_agent_tool_event(
+                        "workiq_foundry_tool",
+                        "completed",
+                        agent_name="marketing-plan-agent",
+                        step=2,
+                        source="workiq",
+                        provider="foundry",
+                        display_name="Work IQ context tools",
+                        source_scope=list((work_iq_session or {}).get("source_scope", [])),
+                    )
+                )
+            )
         return {
-            "events": [],
+            "events": events,
             "text": "analysis output" if agent_name == "data-search-agent" else "plan output",
             "success": True,
             "latency_seconds": 0.1,
@@ -3000,6 +3024,558 @@ async def test_workflow_event_generator_uses_foundry_work_iq_tool_event_semantic
     assert all(payload["display_name"] == "Work IQ context tools" for payload in tool_events)
     assert all(payload["source_scope"] == ["meeting_notes"] for payload in tool_events)
     assert not any(payload.get("tool") == "generate_workplace_context_brief" for payload in tool_events)
+
+
+@pytest.mark.asyncio
+async def test_workflow_event_generator_marks_work_iq_unavailable_after_legacy_marketing_fallback(monkeypatch) -> None:
+    """Prompt Agent 不在で Work IQ connector の無い legacy marketing-plan に退避した場合、Work IQ を completed と偽らない。"""
+
+    class _FakeLegacyAgent:
+        async def run(self, user_input: str):
+            del user_input
+            return SimpleNamespace(output_text="# 沖縄ファミリープラン\nlegacy plan output")
+
+    def fake_run_marketing_plan_prompt_agent(*args, **kwargs):
+        del args, kwargs
+        raise ValueError("Foundry Agent が未作成です: travel-marketing-plan")
+
+    monkeypatch.setattr("src.agents.create_marketing_plan_agent", lambda model_settings=None: _FakeLegacyAgent())
+    monkeypatch.setattr("src.foundry_prompt_agents.run_marketing_plan_prompt_agent", fake_run_marketing_plan_prompt_agent)
+    real_execute_agent = chat_module._execute_agent
+
+    async def fake_execute_agent(
+        agent_name: str,
+        agent_step: int,
+        user_input: str,
+        conversation_id: str,
+        model_settings: dict | None = None,
+        workflow_settings: chat_module.WorkflowSettings | None = None,
+        work_iq_session: dict | None = None,
+        work_iq_access_token: str = "",
+        work_iq_mcp_access_token: str = "",
+        total_steps: int = 5,
+        include_done: bool = False,
+        caller_auth_mode: str = "anonymous",
+    ):
+        if agent_name == "data-search-agent":
+            return {"events": [], "text": "analysis output", "success": True, "latency_seconds": 0.1, "tool_calls": 1}
+        return await real_execute_agent(
+            agent_name=agent_name,
+            agent_step=agent_step,
+            user_input=user_input,
+            conversation_id=conversation_id,
+            model_settings=model_settings,
+            workflow_settings=workflow_settings,
+            work_iq_session=work_iq_session,
+            work_iq_access_token=work_iq_access_token,
+            work_iq_mcp_access_token=work_iq_mcp_access_token,
+            total_steps=total_steps,
+            include_done=include_done,
+            caller_auth_mode=caller_auth_mode,
+        )
+
+    monkeypatch.setattr(chat_module, "_execute_agent", fake_execute_agent)
+    chat_module._pending_approvals.clear()
+    work_iq_session = {
+        "enabled": True,
+        "source_scope": ["meeting_notes"],
+        "auth_mode": "delegated",
+        "owner_oid": "oid-123",
+        "owner_tid": "tid-123",
+        "owner_upn": "user@example.com",
+    }
+
+    events = [
+        event
+        async for event in chat_module.workflow_event_generator(
+            "沖縄のファミリープランを企画して",
+            "conv-workiq-legacy-fallback",
+            {"temperature": 0.2},
+            workflow_settings={
+                "manager_approval_enabled": False,
+                "manager_email": "",
+                "marketing_plan_runtime": "foundry_preprovisioned",
+                "work_iq_runtime": "foundry_tool",
+            },
+            conversation_settings={"work_iq_enabled": True, "source_scope": ["meeting_notes"]},
+            work_iq_session=work_iq_session,
+            work_iq_access_token="foundry-token",
+        )
+    ]
+    parsed = [_parse_sse(event) for event in events]
+    work_iq_events = [
+        payload
+        for event_name, payload in parsed
+        if event_name == chat_module.SSEEventType.TOOL_EVENT and payload.get("tool") == "workiq_foundry_tool"
+    ]
+
+    assert any(event_name == chat_module.SSEEventType.APPROVAL_REQUEST for event_name, _payload in parsed)
+    assert not any(payload.get("status") == "completed" for payload in work_iq_events)
+    assert [payload["status"] for payload in work_iq_events] == ["running", "unavailable"]
+    assert work_iq_events[-1]["fallback"] == "legacy_marketing_plan"
+    # 初回フローの running と legacy 退避の unavailable は同じ試行として UI で束ねられる
+    assert work_iq_events[0]["invocation_id"]
+    assert work_iq_events[0]["invocation_id"] == work_iq_events[1]["invocation_id"]
+    assert work_iq_session["status"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_refine_events_marks_work_iq_unavailable_after_prior_success_and_legacy_fallback(monkeypatch) -> None:
+    """前 revision で Work IQ が成功していても、修正が legacy marketing-plan に退避したら stale な成功状態を消して unavailable を報告する。"""
+    from src.work_iq_session import sanitize_work_iq_session_for_storage
+
+    class _FakeLegacyAgent:
+        async def run(self, user_input: str):
+            del user_input
+            return SimpleNamespace(output_text="# 沖縄ファミリープラン\nlegacy revision output")
+
+    def fake_run_marketing_plan_prompt_agent(*args, **kwargs):
+        del args, kwargs
+        raise ValueError("Foundry Agent が未作成です: travel-marketing-plan")
+
+    monkeypatch.setattr("src.agents.create_marketing_plan_agent", lambda model_settings=None: _FakeLegacyAgent())
+    monkeypatch.setattr("src.foundry_prompt_agents.run_marketing_plan_prompt_agent", fake_run_marketing_plan_prompt_agent)
+    chat_module._pending_approvals.clear()
+    work_iq_session = {
+        "enabled": True,
+        "source_scope": ["meeting_notes", "emails"],
+        "auth_mode": "delegated",
+        "owner_oid": "oid-123",
+        "owner_tid": "tid-123",
+        "owner_upn": "user@example.com",
+        "status": "completed",
+    }
+    chat_module._build_foundry_workiq_source_metadata(work_iq_session)
+    assert work_iq_session["brief_source_metadata"][0]["status"] == "connector_used"
+    chat_module._pending_approvals["conv-refine-workiq-legacy"] = {
+        "user_input": "沖縄のファミリープランを企画して",
+        "analysis_markdown": "分析結果",
+        "plan_markdown": "# 沖縄ファミリープラン\n初稿",
+        "model_settings": None,
+        "workflow_settings": {
+            "manager_approval_enabled": False,
+            "manager_email": "",
+            "marketing_plan_runtime": "foundry_preprovisioned",
+            "work_iq_runtime": "foundry_tool",
+        },
+        "work_iq_session": work_iq_session,
+    }
+
+    revision_invocation_ids: list[str] = []
+    for revision in ("キャッチコピーを爽やかに", "価格表記を見直して"):
+        events = [
+            event
+            async for event in chat_module._refine_events(
+                revision,
+                "conv-refine-workiq-legacy",
+                work_iq_access_token="foundry-token",
+            )
+        ]
+        parsed = [_parse_sse(event) for event in events]
+        work_iq_events = [
+            payload
+            for event_name, payload in parsed
+            if event_name == chat_module.SSEEventType.TOOL_EVENT and payload.get("tool") == "workiq_foundry_tool"
+        ]
+
+        # 2 回目の修正も前回の legacy 退避で記録した unavailable で止めず、Foundry 経路を再試行する
+        assert not any(event_name == chat_module.SSEEventType.ERROR for event_name, _payload in parsed)
+        assert any(event_name == chat_module.SSEEventType.APPROVAL_REQUEST for event_name, _payload in parsed)
+        assert [(payload["status"], payload.get("fallback")) for payload in work_iq_events] == [
+            ("unavailable", "legacy_marketing_plan")
+        ]
+        assert "source_metadata" not in work_iq_events[0]
+        assert work_iq_session["status"] == "unavailable"
+        assert "brief_source_metadata" not in work_iq_session
+        assert "connector_used" not in json.dumps(work_iq_session, ensure_ascii=False)
+        revision_invocation_ids.append(work_iq_events[0]["invocation_id"])
+
+    # 同一 version 内の別 revision の Work IQ 試行は UI の collapse で潰れないよう別 ID を持つ
+    assert all(revision_invocation_ids)
+    assert len(set(revision_invocation_ids)) == 2
+
+    stored_context = chat_module._get_pending_approval_context_from_memory("conv-refine-workiq-legacy")
+    assert stored_context is not None
+    assert stored_context["work_iq_session"]["status"] == "unavailable"
+    # Cosmos 復元後も legacy 退避由来の unavailable と判別できる
+    assert sanitize_work_iq_session_for_storage(work_iq_session)["fallback_reason"] == "legacy_marketing_plan"
+
+
+def _install_legacy_marketing_plan_fallback(monkeypatch) -> None:
+    """Foundry Prompt Agent 不在で legacy marketing-plan に退避する状況を再現する。"""
+
+    class _FakeLegacyAgent:
+        async def run(self, user_input: str):
+            del user_input
+            return SimpleNamespace(output_text="# 沖縄ファミリープラン\nlegacy revision output")
+
+    def fake_run_marketing_plan_prompt_agent(*args, **kwargs):
+        del args, kwargs
+        raise ValueError("Foundry Agent が未作成です: travel-marketing-plan")
+
+    monkeypatch.setattr("src.agents.create_marketing_plan_agent", lambda model_settings=None: _FakeLegacyAgent())
+    monkeypatch.setattr("src.foundry_prompt_agents.run_marketing_plan_prompt_agent", fake_run_marketing_plan_prompt_agent)
+
+
+def _store_foundry_work_iq_pending_context(conversation_id: str, work_iq_session: dict) -> None:
+    chat_module._pending_approvals.clear()
+    chat_module._pending_approvals[conversation_id] = {
+        "user_input": "沖縄のファミリープランを企画して",
+        "analysis_markdown": "分析結果",
+        "plan_markdown": "# 沖縄ファミリープラン\n初稿",
+        "model_settings": None,
+        "workflow_settings": {
+            "manager_approval_enabled": False,
+            "manager_email": "",
+            "marketing_plan_runtime": "foundry_preprovisioned",
+            "work_iq_runtime": "foundry_tool",
+        },
+        "work_iq_session": work_iq_session,
+    }
+
+
+@pytest.mark.asyncio
+async def test_refine_events_clears_foundry_attribution_over_saved_graph_brief_after_legacy_fallback(monkeypatch) -> None:
+    """Graph brief 保存済み + 前 revision の Foundry connector_used でも、legacy 退避した修正では Foundry 帰属を消す。"""
+    _install_legacy_marketing_plan_fallback(monkeypatch)
+    graph_metadata = {"source": "emails", "label": "メール", "status": "completed", "count": 2}
+    work_iq_session = {
+        "enabled": True,
+        "source_scope": ["meeting_notes", "emails"],
+        "auth_mode": "delegated",
+        "owner_oid": "oid-123",
+        "owner_tid": "tid-123",
+        "owner_upn": "user@example.com",
+        "brief_summary": "Graph 先読みで取得した職場コンテキストの要約",
+        "brief_source_metadata": [
+            dict(graph_metadata),
+            {"source": "meeting_notes", "label": "会議メモ", "status": "connector_used"},
+        ],
+        "status": "completed",
+    }
+    _store_foundry_work_iq_pending_context("conv-refine-workiq-graph-brief", work_iq_session)
+
+    events = [
+        event
+        async for event in chat_module._refine_events(
+            "キャッチコピーを爽やかに",
+            "conv-refine-workiq-graph-brief",
+            work_iq_access_token="foundry-token",
+        )
+    ]
+    parsed = [_parse_sse(event) for event in events]
+    work_iq_events = [
+        payload
+        for event_name, payload in parsed
+        if event_name == chat_module.SSEEventType.TOOL_EVENT and payload.get("tool") == "workiq_foundry_tool"
+    ]
+
+    assert not any(event_name == chat_module.SSEEventType.ERROR for event_name, _payload in parsed)
+    assert any(event_name == chat_module.SSEEventType.APPROVAL_REQUEST for event_name, _payload in parsed)
+    assert [(payload["status"], payload.get("fallback")) for payload in work_iq_events] == [
+        ("unavailable", "legacy_marketing_plan")
+    ]
+    assert work_iq_events[0]["invocation_id"]
+    assert "source_metadata" not in work_iq_events[0]
+    assert work_iq_session["status"] == "unavailable"
+    assert work_iq_session["warning_code"] == "unavailable"
+    assert work_iq_session["fallback_reason"] == "legacy_marketing_plan"
+    assert work_iq_session["brief_summary"] == "Graph 先読みで取得した職場コンテキストの要約"
+    assert work_iq_session["brief_source_metadata"] == [graph_metadata]
+    assert "connector_used" not in json.dumps(work_iq_session, ensure_ascii=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prior_status", "prior_fallback_reason"),
+    [("unavailable", "legacy_marketing_plan"), ("completed", None)],
+)
+async def test_refine_events_missing_token_block_does_not_persist_auth_required(
+    monkeypatch, prior_status: str, prior_fallback_reason: str | None
+) -> None:
+    """token 欠落の一時的な拒否で保存済み session を auth_required に書き換えず、次の token 付き修正を止めない。"""
+    _install_legacy_marketing_plan_fallback(monkeypatch)
+    work_iq_session = {
+        "enabled": True,
+        "source_scope": ["meeting_notes"],
+        "auth_mode": "delegated",
+        "owner_oid": "oid-123",
+        "owner_tid": "tid-123",
+        "owner_upn": "user@example.com",
+        "status": prior_status,
+    }
+    if prior_fallback_reason:
+        work_iq_session["warning_code"] = prior_status
+        work_iq_session["fallback_reason"] = prior_fallback_reason
+    conversation_id = "conv-refine-workiq-missing-token"
+    _store_foundry_work_iq_pending_context(conversation_id, work_iq_session)
+    stored_before = dict(work_iq_session)
+
+    blocked = [_parse_sse(event) async for event in chat_module._refine_events("価格表記を見直して", conversation_id)]
+
+    assert [(event_name, payload.get("status") or payload.get("code")) for event_name, payload in blocked] == [
+        (chat_module.SSEEventType.TOOL_EVENT, "auth_required"),
+        (chat_module.SSEEventType.ERROR, "WORKIQ_AUTH_REQUIRED"),
+    ]
+    stored_context = chat_module._get_pending_approval_context_from_memory(conversation_id)
+    assert stored_context is not None
+    assert stored_context["work_iq_session"] == stored_before
+
+    retried = [
+        _parse_sse(event)
+        async for event in chat_module._refine_events(
+            "価格表記を見直して",
+            conversation_id,
+            work_iq_access_token="foundry-token",
+        )
+    ]
+
+    assert not any(event_name == chat_module.SSEEventType.ERROR for event_name, _payload in retried)
+    assert any(event_name == chat_module.SSEEventType.APPROVAL_REQUEST for event_name, _payload in retried)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("brief_source_metadata", "expected_sources"),
+    [
+        (
+            [
+                {"source": "meeting_notes", "label": "会議メモ", "status": "connector_used"},
+                {"source": "emails", "label": "メール", "status": "connector_used"},
+            ],
+            None,
+        ),
+        (
+            [
+                {"source": "emails", "label": "メール", "status": "completed", "count": 2},
+                {"source": "meeting_notes", "label": "会議メモ", "status": "connector_used"},
+            ],
+            ["emails"],
+        ),
+    ],
+    ids=["connector_used_only", "graph_and_connector_used"],
+)
+async def test_refine_events_missing_token_block_strips_stale_connector_used_metadata(
+    brief_source_metadata: list[dict], expected_sources: list[str] | None
+) -> None:
+    """前 revision の Foundry 成功後に token 欠落で拒否した auth_required は stale な connector_used を載せない。"""
+    work_iq_session = {
+        "enabled": True,
+        "source_scope": ["meeting_notes", "emails"],
+        "auth_mode": "delegated",
+        "owner_oid": "oid-123",
+        "owner_tid": "tid-123",
+        "owner_upn": "user@example.com",
+        "status": "completed",
+        "brief_source_metadata": brief_source_metadata,
+    }
+    conversation_id = "conv-refine-workiq-stale-connector"
+    _store_foundry_work_iq_pending_context(conversation_id, work_iq_session)
+
+    blocked = [_parse_sse(event) async for event in chat_module._refine_events("価格表記を見直して", conversation_id)]
+
+    tool_events = [payload for event_name, payload in blocked if event_name == chat_module.SSEEventType.TOOL_EVENT]
+    assert [(payload["tool"], payload["status"]) for payload in tool_events] == [("workiq_foundry_tool", "auth_required")]
+    assert "connector_used" not in json.dumps(tool_events[0], ensure_ascii=False)
+    if expected_sources is None:
+        assert "source_metadata" not in tool_events[0]
+    else:
+        assert [item["source"] for item in tool_events[0]["source_metadata"]] == expected_sources
+    # 実際に Work IQ が成功した completed event では connector_used badge を維持する
+    completed_event = chat_module._build_work_iq_tool_event_data(
+        work_iq_session,
+        "completed",
+        work_iq_runtime="foundry_tool",
+    )
+    assert any(item["status"] == "connector_used" for item in completed_event["source_metadata"])
+
+
+_SUFFICIENT_ANALYSIS_TEXT = "## 分析結果\n- 30 代ファミリー層の沖縄予約が前年比で増加"
+
+
+def _new_foundry_work_iq_initial_session() -> dict:
+    return {
+        "enabled": True,
+        "source_scope": ["meeting_notes"],
+        "auth_mode": "delegated",
+        "owner_oid": "oid-123",
+        "owner_tid": "tid-123",
+        "owner_upn": "user@example.com",
+        "brief_source_metadata": [{"source": "meeting_notes", "label": "会議メモ", "status": "connector_used"}],
+    }
+
+
+def _install_stub_analysis_with_real_marketing_plan(
+    monkeypatch,
+    *,
+    analysis_text: str = _SUFFICIENT_ANALYSIS_TEXT,
+    prompt_agent_error: Exception | None = None,
+    execute_agent_error: Exception | None = None,
+) -> None:
+    """data-search は stub にし、marketing-plan は実 `_execute_agent` の Foundry Work IQ 経路で実行する。"""
+    real_execute_agent = chat_module._execute_agent
+
+    def fake_run_marketing_plan_prompt_agent(*args, **kwargs):
+        del args, kwargs
+        raise prompt_agent_error or AssertionError("marketing-plan Prompt Agent は呼ばれない想定")
+
+    async def fake_execute_agent(
+        agent_name: str,
+        agent_step: int,
+        user_input: str,
+        conversation_id: str,
+        model_settings: dict | None = None,
+        workflow_settings: chat_module.WorkflowSettings | None = None,
+        work_iq_session: dict | None = None,
+        work_iq_access_token: str = "",
+        work_iq_mcp_access_token: str = "",
+        total_steps: int = 5,
+        include_done: bool = False,
+        caller_auth_mode: str = "anonymous",
+        work_iq_invocation_id: str = "",
+    ):
+        if agent_name == "data-search-agent":
+            return {"events": [], "text": analysis_text, "success": True, "latency_seconds": 0.1, "tool_calls": 1}
+        if execute_agent_error is not None:
+            raise execute_agent_error
+        return await real_execute_agent(
+            agent_name=agent_name,
+            agent_step=agent_step,
+            user_input=user_input,
+            conversation_id=conversation_id,
+            model_settings=model_settings,
+            workflow_settings=workflow_settings,
+            work_iq_session=work_iq_session,
+            work_iq_access_token=work_iq_access_token,
+            work_iq_mcp_access_token=work_iq_mcp_access_token,
+            total_steps=total_steps,
+            include_done=include_done,
+            caller_auth_mode=caller_auth_mode,
+            work_iq_invocation_id=work_iq_invocation_id,
+        )
+
+    monkeypatch.setattr("src.foundry_prompt_agents.run_marketing_plan_prompt_agent", fake_run_marketing_plan_prompt_agent)
+    monkeypatch.setattr(chat_module, "_execute_agent", fake_execute_agent)
+    chat_module._pending_approvals.clear()
+
+
+async def _collect_foundry_work_iq_workflow(
+    parsed: list[tuple[str, dict]],
+    work_iq_session: dict,
+    conversation_id: str,
+) -> None:
+    async for event in chat_module.workflow_event_generator(
+        "沖縄のファミリープランを企画して",
+        conversation_id,
+        {"temperature": 0.2},
+        workflow_settings={
+            "manager_approval_enabled": False,
+            "manager_email": "",
+            "marketing_plan_runtime": "foundry_preprovisioned",
+            "work_iq_runtime": "foundry_tool",
+        },
+        conversation_settings={"work_iq_enabled": True, "source_scope": ["meeting_notes"]},
+        work_iq_session=work_iq_session,
+        work_iq_access_token="foundry-token",
+    ):
+        parsed.append(_parse_sse(event))
+
+
+def _work_iq_foundry_events(parsed: list[tuple[str, dict]]) -> list[dict]:
+    return [
+        payload
+        for event_name, payload in parsed
+        if event_name == chat_module.SSEEventType.TOOL_EVENT and payload.get("tool") == "workiq_foundry_tool"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("analysis_text", "prompt_agent_error", "expected_error_code"),
+    [
+        ("", None, "INSUFFICIENT_ANALYSIS_INPUT"),
+        (
+            _SUFFICIENT_ANALYSIS_TEXT,
+            RuntimeError("The API deployment for this resource does not exist."),
+            "MODEL_DEPLOYMENT_UNAVAILABLE",
+        ),
+        (
+            _SUFFICIENT_ANALYSIS_TEXT,
+            RuntimeError("invalid_request_error: upstream rejected the request"),
+            "AGENT_RUNTIME_ERROR",
+        ),
+    ],
+    ids=["insufficient_analysis", "deployment_unavailable", "agent_runtime_failure"],
+)
+async def test_workflow_event_generator_closes_running_work_iq_on_early_exit(
+    monkeypatch,
+    analysis_text: str,
+    prompt_agent_error: Exception | None,
+    expected_error_code: str,
+) -> None:
+    """running 送出後の早期終了でも同じ invocation の終端 failed を 1 件だけ送り、spinner を残さない。"""
+    _install_stub_analysis_with_real_marketing_plan(
+        monkeypatch,
+        analysis_text=analysis_text,
+        prompt_agent_error=prompt_agent_error,
+    )
+    work_iq_session = _new_foundry_work_iq_initial_session()
+    parsed: list[tuple[str, dict]] = []
+
+    await _collect_foundry_work_iq_workflow(parsed, work_iq_session, f"conv-workiq-early-exit-{expected_error_code}")
+
+    work_iq_events = _work_iq_foundry_events(parsed)
+    assert [payload["status"] for payload in work_iq_events] == ["running", "failed"]
+    assert work_iq_events[0]["invocation_id"]
+    assert work_iq_events[1]["invocation_id"] == work_iq_events[0]["invocation_id"]
+    assert work_iq_events[1]["error_code"] == "WORKIQ_NOT_COMPLETED"
+    assert expected_error_code in work_iq_events[1]["error_message"]
+    assert "connector_used" not in json.dumps(work_iq_events, ensure_ascii=False)
+    assert any(
+        event_name == chat_module.SSEEventType.ERROR and payload.get("code") == expected_error_code
+        for event_name, payload in parsed
+    )
+    assert not any(event_name == chat_module.SSEEventType.APPROVAL_REQUEST for event_name, _payload in parsed)
+    assert work_iq_session["status"] == "failed"
+    assert "brief_source_metadata" not in work_iq_session
+
+
+@pytest.mark.asyncio
+async def test_workflow_event_generator_does_not_duplicate_terminal_work_iq_after_timeout(monkeypatch) -> None:
+    """`_execute_agent` が timeout 終端を送出済みなら早期終了時に failed を重ねない。"""
+    _install_stub_analysis_with_real_marketing_plan(
+        monkeypatch,
+        prompt_agent_error=TimeoutError("Foundry Work IQ connector timed out after 120s"),
+    )
+    work_iq_session = _new_foundry_work_iq_initial_session()
+    parsed: list[tuple[str, dict]] = []
+
+    await _collect_foundry_work_iq_workflow(parsed, work_iq_session, "conv-workiq-timeout-no-dup")
+
+    work_iq_events = _work_iq_foundry_events(parsed)
+    assert [payload["status"] for payload in work_iq_events] == ["running", "timeout"]
+    assert work_iq_events[1]["invocation_id"] == work_iq_events[0]["invocation_id"]
+    assert work_iq_session["status"] == "timeout"
+
+
+@pytest.mark.asyncio
+async def test_workflow_event_generator_closes_running_work_iq_before_unhandled_exception(monkeypatch) -> None:
+    """想定外の例外でも running を終端 failed で閉じてから例外を伝播する。"""
+    _install_stub_analysis_with_real_marketing_plan(
+        monkeypatch,
+        execute_agent_error=RuntimeError("unexpected marketing-plan crash"),
+    )
+    work_iq_session = _new_foundry_work_iq_initial_session()
+    parsed: list[tuple[str, dict]] = []
+
+    with pytest.raises(RuntimeError, match="unexpected marketing-plan crash"):
+        await _collect_foundry_work_iq_workflow(parsed, work_iq_session, "conv-workiq-unhandled-exception")
+
+    work_iq_events = _work_iq_foundry_events(parsed)
+    assert [payload["status"] for payload in work_iq_events] == ["running", "failed"]
+    assert work_iq_events[1]["invocation_id"] == work_iq_events[0]["invocation_id"]
+    assert "UNHANDLED_EXCEPTION" in work_iq_events[1]["error_message"]
+    assert work_iq_session["status"] == "failed"
 
 
 def test_build_foundry_workiq_source_metadata_marks_selected_sources_connector_used() -> None:
@@ -3159,15 +3735,31 @@ async def test_workflow_event_generator_propagates_connector_used_source_metadat
     ):
         del agent_step, user_input, conversation_id, model_settings, workflow_settings, work_iq_access_token
         del total_steps, include_done
-        # 実 foundry 成功 path が brief_source_metadata を populate するのを simulate する
+        events: list[str] = []
+        # 実 foundry 成功 path が brief_source_metadata を populate し、確認済み completed event を出すのを simulate する
         if (
             agent_name == "marketing-plan-agent"
             and isinstance(work_iq_session, dict)
             and work_iq_session.get("enabled")
         ):
-            chat_module._build_foundry_workiq_source_metadata(work_iq_session)
+            source_metadata = chat_module._build_foundry_workiq_source_metadata(work_iq_session)
+            events.append(
+                chat_module._format_tool_event_sse(
+                    chat_module._build_agent_tool_event(
+                        "workiq_foundry_tool",
+                        "completed",
+                        agent_name="marketing-plan-agent",
+                        step=2,
+                        source="workiq",
+                        provider="foundry",
+                        display_name="Work IQ context tools",
+                        source_scope=list(work_iq_session.get("source_scope", [])),
+                        source_metadata=source_metadata or None,
+                    )
+                )
+            )
         return {
-            "events": [],
+            "events": events,
             "text": "analysis output" if agent_name == "data-search-agent" else "plan output",
             "success": True,
             "latency_seconds": 0.1,

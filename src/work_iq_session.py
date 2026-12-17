@@ -9,6 +9,8 @@ from src.request_identity import RequestIdentity
 CONVERSATION_SETTINGS_METADATA_KEY = "conversation_settings"
 WORK_IQ_SESSION_METADATA_KEY = "work_iq_session"
 _DEFAULT_SOURCE_SCOPE = ["meeting_notes", "emails", "teams_chats", "documents_notes"]
+# Work IQ を使わずに企画書生成を続行した理由 (永続化を許可する値のみ)
+_ALLOWED_FALLBACK_REASONS = {"legacy_marketing_plan"}
 _SOURCE_SCOPE_ALIASES = {
     "meeting_notes": "meeting_notes",
     "meeting-notes": "meeting_notes",
@@ -48,6 +50,7 @@ class WorkIQSessionMetadata(TypedDict):
     status: NotRequired[str]
     brief_summary: NotRequired[str]
     brief_source_metadata: NotRequired[list[WorkIQSourceMetadata]]
+    fallback_reason: NotRequired[str]
 
 
 def _sanitize_text(value: object) -> str:
@@ -181,6 +184,10 @@ def sanitize_work_iq_session_for_storage(value: object) -> WorkIQSessionMetadata
     if brief_summary:
         session["brief_summary"] = brief_summary
 
+    fallback_reason = _sanitize_text(value.get("fallback_reason"))
+    if fallback_reason in _ALLOWED_FALLBACK_REASONS:
+        session["fallback_reason"] = fallback_reason
+
     raw_source_metadata = value.get("brief_source_metadata")
     if isinstance(raw_source_metadata, list):
         sanitized_source_metadata = [
@@ -232,6 +239,8 @@ def build_work_iq_session_metadata(
         }
     )
 
+    # 前 turn の legacy 退避理由は新しい turn の状態判定に持ち越さない
+    session.pop("fallback_reason", None)
     if (
         conversation_settings["work_iq_enabled"]
         and identity["auth_mode"] != "delegated"

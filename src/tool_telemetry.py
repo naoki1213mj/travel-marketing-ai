@@ -5,11 +5,12 @@ from __future__ import annotations
 import re
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar, Token
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from src.foundry_tracing import end_foundry_span, set_foundry_span_attributes, start_foundry_tool_span
 from src.pipeline_schemas import (
@@ -32,6 +33,8 @@ class ToolEventPayload(TypedDict, total=False):
     """SSE で流す tool_event payload。"""
 
     event_id: str
+    # 1 回の tool 実行 (running → completed/failed) で共有する ID。dedupe で別 invocation を潰さないために使う
+    invocation_id: NotRequired[str]
     tool: str
     status: str
     agent: str
@@ -215,6 +218,7 @@ def build_tool_event_data(
     debug_events: Sequence[Mapping[str, object]] | None = None,
     source_metadata: Sequence[Mapping[str, object]] | None = None,
     source_ingestion: Sequence[Mapping[str, object]] | None = None,
+    invocation_id: str | None = None,
 ) -> ToolEventPayload:
     """tool_event payload を canonical schema に整形する。"""
     context = _context_var.get() or {}
@@ -236,6 +240,9 @@ def build_tool_event_data(
         "phase": resolved_phase or "tool",
     }
 
+    normalized_invocation_id = (invocation_id or "").strip()
+    if normalized_invocation_id:
+        payload["invocation_id"] = normalized_invocation_id
     if resolved_step > 0:
         payload["step"] = resolved_step
     if resolved_source:
@@ -333,6 +340,59 @@ def tool_event_context(
         _collector_var.reset(collector_token)
 
 
+class _Unset:
+    """`ToolTraceOutcome.set_result` で「未指定」と明示的な None を区別する sentinel 型。"""
+
+    def __repr__(self) -> str:
+        return "<UNSET>"
+
+
+_UNSET = _Unset()
+
+
+@dataclass
+class ToolTraceOutcome:
+    """`trace_tool_invocation` が終端 `completed` event に載せる帰属・根拠情報。
+
+    tool 本体は実行結果に応じて `set_result(...)` で上書きし、終端 event を
+    1 invocation につき 1 件だけ発行する (別途 `completed` を emit しない)。
+    `invocation_id` は running / completed / failed event と共通の ID で、tool 本体が
+    evidence ID などを invocation 単位にスコープするために参照できる。
+    """
+
+    source: str | None = None
+    provider: str | None = None
+    evidence: Sequence[Mapping[str, object]] | None = None
+    charts: Sequence[Mapping[str, object]] | None = None
+    fallback: str | None = None
+    source_metadata: Sequence[Mapping[str, object]] | None = None
+    invocation_id: str = ""
+
+    def set_result(
+        self,
+        *,
+        source: str | None | _Unset = _UNSET,
+        provider: str | None | _Unset = _UNSET,
+        evidence: Sequence[Mapping[str, object]] | None | _Unset = _UNSET,
+        charts: Sequence[Mapping[str, object]] | None | _Unset = _UNSET,
+        fallback: str | None | _Unset = _UNSET,
+        source_metadata: Sequence[Mapping[str, object]] | None | _Unset = _UNSET,
+    ) -> None:
+        """明示的に渡されたフィールドだけを更新する (`fallback=None` は明示的なクリア)。"""
+        if not isinstance(source, _Unset):
+            self.source = source
+        if not isinstance(provider, _Unset):
+            self.provider = provider
+        if not isinstance(evidence, _Unset):
+            self.evidence = evidence
+        if not isinstance(charts, _Unset):
+            self.charts = charts
+        if not isinstance(fallback, _Unset):
+            self.fallback = fallback
+        if not isinstance(source_metadata, _Unset):
+            self.source_metadata = source_metadata
+
+
 @asynccontextmanager
 async def trace_tool_invocation(
     tool_name: str,
@@ -344,8 +404,21 @@ async def trace_tool_invocation(
     provider: str | None = "local",
     display_name: str | None = None,
     source_scope: Sequence[str] | None = None,
-):
-    """local tool 実行の開始・完了・失敗を自動記録する。"""
+    evidence: Sequence[Mapping[str, object]] | None = None,
+    charts: Sequence[Mapping[str, object]] | None = None,
+    fallback: str | None = None,
+    source_metadata: Sequence[Mapping[str, object]] | None = None,
+    invocation_id: str | None = None,
+) -> AsyncIterator[ToolTraceOutcome]:
+    """local tool 実行の開始・完了・失敗を自動記録する。
+
+    `async with trace_tool_invocation(...) as trace:` で受け取った `ToolTraceOutcome` に
+    `trace.set_result(...)` で最終的な source / provider / evidence / fallback を設定すると、
+    正常終了時の唯一の `completed` event にそれが反映される。
+    running / completed / failed の各 event には同じ `invocation_id` を載せ、
+    同一 tool の別 invocation が dedupe で 1 件に潰れないようにする。
+    """
+    resolved_invocation_id = (invocation_id or "").strip() or uuid.uuid4().hex[:12]
     started_at = _utc_now_iso()
     started_perf = time.perf_counter()
     context = _context_var.get() or {}
@@ -356,6 +429,15 @@ async def trace_tool_invocation(
         normalized_tool_name,
         source,
         provider or str(context.get("provider") or ""),
+    )
+    outcome = ToolTraceOutcome(
+        source=source,
+        provider=provider,
+        evidence=evidence,
+        charts=charts,
+        fallback=fallback,
+        source_metadata=source_metadata,
+        invocation_id=resolved_invocation_id,
     )
     span = start_foundry_tool_span(
         tool_name=normalized_tool_name,
@@ -377,10 +459,11 @@ async def trace_tool_invocation(
             display_name=display_name,
             started_at=started_at,
             source_scope=source_scope,
+            invocation_id=resolved_invocation_id,
         )
     )
     try:
-        yield
+        yield outcome
     except Exception as exc:
         duration_ms = max(int((time.perf_counter() - started_perf) * 1000), 0)
         set_foundry_span_attributes(
@@ -399,8 +482,8 @@ async def trace_tool_invocation(
                 agent_name=agent_name,
                 step=step,
                 step_key=step_key,
-                source=source,
-                provider=provider,
+                source=outcome.source,
+                provider=outcome.provider,
                 display_name=display_name,
                 started_at=started_at,
                 finished_at=_utc_now_iso(),
@@ -408,26 +491,40 @@ async def trace_tool_invocation(
                 error_code=exc.__class__.__name__,
                 error_message=str(exc)[:500],
                 source_scope=source_scope,
+                invocation_id=resolved_invocation_id,
             )
         )
         raise
 
     duration_ms = max(int((time.perf_counter() - started_perf) * 1000), 0)
-    set_foundry_span_attributes(span, {"app.tool.duration_ms": duration_ms, "app.tool.success": True})
-    end_foundry_span(span, success=True)
-    emit_tool_event(
-        build_tool_event_data(
-            tool_name,
-            "completed",
-            agent_name=agent_name,
-            step=step,
-            step_key=step_key,
-            source=source,
-            provider=provider,
-            display_name=display_name,
-            started_at=started_at,
-            finished_at=_utc_now_iso(),
-            duration_ms=duration_ms,
-            source_scope=source_scope,
-        )
+    completed_payload = build_tool_event_data(
+        tool_name,
+        "completed",
+        agent_name=agent_name,
+        step=step,
+        step_key=step_key,
+        source=outcome.source,
+        provider=outcome.provider,
+        display_name=display_name,
+        fallback=outcome.fallback,
+        started_at=started_at,
+        finished_at=_utc_now_iso(),
+        duration_ms=duration_ms,
+        source_scope=source_scope,
+        evidence=outcome.evidence,
+        charts=outcome.charts,
+        source_metadata=outcome.source_metadata,
+        invocation_id=resolved_invocation_id,
     )
+    set_foundry_span_attributes(
+        span,
+        {
+            "app.tool.duration_ms": duration_ms,
+            "app.tool.success": True,
+            "app.tool.source": completed_payload.get("source"),
+            "app.tool.provider": completed_payload.get("provider"),
+            "app.tool.fallback": completed_payload.get("fallback"),
+        },
+    )
+    end_foundry_span(span, success=True)
+    emit_tool_event(completed_payload)

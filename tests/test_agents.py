@@ -1672,6 +1672,146 @@ class TestDataSearchTools:
         assert 0.85 in evidence_relevances
 
 
+_FABRIC_ATTRIBUTION = {"source": "fabric", "provider": "fabric", "fallback": None}
+_LOCAL_CSV_ATTRIBUTION = {"source": "local", "provider": "local", "fallback": "local-csv"}
+_DATA_AGENT_UNAVAILABLE_ATTRIBUTION = {"source": "local", "provider": "local", "fallback": "fabric-data-agent-unavailable"}
+_FABRIC_SALES_ROW = {
+    "plan_name": "沖縄 2泊3日",
+    "destination": "沖縄",
+    "season": "spring",
+    "revenue": 1022000,
+    "pax": 16,
+    "customer_segment": "30代",
+    "booking_count": 8,
+}
+_FABRIC_REVIEW_ROW = {"plan_name": "沖縄", "rating": 5, "comment": "海がとても綺麗でした"}
+
+
+def _single_evidence_attribution(events: list[dict], tool_name: str) -> dict[str, object]:
+    evidence_events = [event for event in events if event.get("tool") == tool_name and event.get("evidence")]
+    assert len(evidence_events) == 1
+    event = evidence_events[0]
+    return {"source": event.get("source"), "provider": event.get("provider"), "fallback": event.get("fallback")}
+
+
+class TestDataSearchEvidenceAttribution:
+    """Fabric 実データ取得時だけ Fabric IQ として tool_event を発行する"""
+
+    @pytest.mark.asyncio
+    async def test_query_data_agent_success_is_attributed_to_fabric(self, monkeypatch):
+        import src.agents.data_search as ds
+
+        async def grounded_data_agent(question: str) -> str:
+            return "## 結論\n沖縄の売上は ¥12,000,000、予約 120 件です。\n"
+
+        monkeypatch.setattr(ds, "_resolve_fabric_data_agent_runtime", lambda: "rest")
+        monkeypatch.setattr(ds, "_resolve_data_agent_version", lambda: "v2")
+        monkeypatch.setattr(ds, "_query_data_agent", grounded_data_agent)
+        events: list[dict] = []
+
+        with tool_event_context(events.append, agent_name="data-search-agent", step=1):
+            result = await ds.query_data_agent("沖縄の売上を教えて")
+
+        assert json.loads(result)["source"] == "Fabric Data Agent"
+        assert _single_evidence_attribution(events, "query_data_agent") == _FABRIC_ATTRIBUTION
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("sql_answer", "expected"),
+        [("Fabric SQL 集計: 沖縄 2泊3日", _FABRIC_ATTRIBUTION), (None, _DATA_AGENT_UNAVAILABLE_ATTRIBUTION)],
+    )
+    async def test_query_data_agent_sql_and_fallback_attribution(self, monkeypatch, sql_answer, expected):
+        import src.agents.data_search as ds
+
+        monkeypatch.setattr(ds, "_resolve_fabric_data_agent_runtime", lambda: "sql")
+        monkeypatch.setattr(ds, "_build_fabric_sql_analysis", lambda _question: sql_answer)
+        events: list[dict] = []
+
+        with tool_event_context(events.append, agent_name="data-search-agent", step=1):
+            await ds.query_data_agent("沖縄の売上を教えて")
+
+        assert _single_evidence_attribution(events, "query_data_agent") == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("fabric_rows", "expected"),
+        [([_FABRIC_SALES_ROW], _FABRIC_ATTRIBUTION), ([], _LOCAL_CSV_ATTRIBUTION)],
+    )
+    async def test_search_sales_history_attribution(self, monkeypatch, fabric_rows, expected):
+        import src.agents.data_search as ds
+
+        monkeypatch.setattr(ds, "_get_sales_data_from_fabric", lambda **_kwargs: fabric_rows)
+        events: list[dict] = []
+
+        with tool_event_context(events.append, agent_name="data-search-agent", step=1):
+            await ds.search_sales_history(query="沖縄")
+
+        assert _single_evidence_attribution(events, "search_sales_history") == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("fabric_rows", "expected"),
+        [([_FABRIC_REVIEW_ROW], _FABRIC_ATTRIBUTION), ([], _LOCAL_CSV_ATTRIBUTION)],
+    )
+    async def test_search_customer_reviews_attribution(self, monkeypatch, fabric_rows, expected):
+        import src.agents.data_search as ds
+
+        monkeypatch.setattr(ds, "_get_reviews_from_fabric", lambda **_kwargs: fabric_rows)
+        events: list[dict] = []
+
+        with tool_event_context(events.append, agent_name="data-search-agent", step=1):
+            await ds.search_customer_reviews()
+
+        assert _single_evidence_attribution(events, "search_customer_reviews") == expected
+
+    @pytest.mark.parametrize(
+        ("result_source", "expected"),
+        [("fabric", _FABRIC_ATTRIBUTION), ("local", _LOCAL_CSV_ATTRIBUTION)],
+    )
+    def test_sync_emitters_attribution(self, result_source, expected):
+        import src.agents.data_search as ds
+
+        events: list[dict] = []
+        with tool_event_context(events.append, agent_name="data-search-agent", step=1):
+            ds.emit_sales_evidence_for_sync(
+                {"source": result_source, "results": [_FABRIC_SALES_ROW], "payload": "[]"},
+                season=None,
+                region=None,
+            )
+            ds.emit_review_evidence_for_sync(
+                {"source": result_source, "results": [_FABRIC_REVIEW_ROW], "payload": "[]"},
+                plan_name=None,
+                min_rating=None,
+            )
+
+        assert _single_evidence_attribution(events, "search_sales_history") == expected
+        assert _single_evidence_attribution(events, "search_customer_reviews") == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["legacy_tool", "foundry_pass2_dispatch"])
+    async def test_fabric_sql_invocation_emits_single_completed_event(self, monkeypatch, path):
+        """legacy tool / Foundry Pass 2 とも 1 invocation の終端 completed は Fabric 帰属の 1 件だけ"""
+        import src.agents.data_search as ds
+        from src.api.chat import _dedupe_tool_event_payloads
+        from src.foundry_prompt_agents import _dispatch_data_search_function_call
+
+        monkeypatch.setattr(ds, "_get_sales_data_from_fabric", lambda **_kwargs: [_FABRIC_SALES_ROW])
+        monkeypatch.setattr(ds, "_is_circuit_open", lambda: False)
+        events: list[dict] = []
+
+        with tool_event_context(events.append, agent_name="data-search-agent", step=1):
+            if path == "legacy_tool":
+                await ds.search_sales_history(query="沖縄")
+            else:
+                await _dispatch_data_search_function_call("search_sales_history", json.dumps({"query": "沖縄"}))
+
+        completed = [event for event in _dedupe_tool_event_payloads(events) if event.get("status") == "completed"]
+        assert len(completed) == 1
+        assert completed[0]["tool"] == "search_sales_history"
+        assert (completed[0]["source"], completed[0]["provider"], completed[0].get("fallback")) == ("fabric", "fabric", None)
+        assert completed[0]["evidence"]
+
+
 class TestSanitizeDataSearchText:
     """B2 sanitizer: data-search-agent の架空 CTA / sandbox link 除去テスト"""
 
@@ -1895,6 +2035,298 @@ class TestKnowledgeBaseTool:
         evidence_events = [event for event in events if event.get("tool") == "foundry_iq_search" and event.get("evidence")]
         assert evidence_events
         assert evidence_events[0]["evidence"][0]["source"] == "local-check"
+
+    @staticmethod
+    def _install_search_mocks(monkeypatch, responses: list[object]) -> list[dict[str, str | None]]:
+        """Azure AI Search への urlopen 呼び出しを順に応答し、送信した認証ヘッダを記録する。"""
+        import src.agents.regulation_check as rc
+
+        class _Token:
+            token = "mi-token"
+
+        class _Credential:
+            def get_token(self, _scope: str) -> _Token:
+                return _Token()
+
+        class _Response:
+            def __init__(self, payload: dict) -> None:
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps(self._payload).encode("utf-8")
+
+        sent_headers: list[dict[str, str | None]] = []
+        pending = list(responses)
+
+        def _fake_urlopen(request, timeout=0):
+            sent_headers.append(
+                {"authorization": request.get_header("Authorization"), "api_key": request.get_header("Api-key")}
+            )
+            outcome = pending.pop(0)
+            if isinstance(outcome, int):
+                raise urllib.error.HTTPError(
+                    url=request.full_url, code=outcome, msg="auth error", hdrs={}, fp=io.BytesIO(b"{}")
+                )
+            if isinstance(outcome, Exception):
+                raise outcome
+            return _Response(outcome)
+
+        monkeypatch.setattr(rc, "_get_search_credential", lambda: _Credential())
+        monkeypatch.setattr(rc.urllib.request, "urlopen", _fake_urlopen)
+        return sent_headers
+
+    @pytest.mark.asyncio
+    async def test_search_knowledge_base_retries_with_api_key_after_mi_403(self, monkeypatch):
+        """MI が 403 (RBAC 未付与 / apiKeyOnly) の場合は api-key で再試行し Foundry IQ として扱う"""
+        import src.agents.regulation_check as rc
+
+        monkeypatch.setattr(rc, "_get_search_credentials", lambda: ("https://search.example.net", "search-key"))
+        kb_payload = {
+            "response": [{"content": [{"type": "text", "text": "旅行業法では登録番号の表示が必要です。"}]}],
+            "references": [{"title": "旅行業法ガイド", "rerankerScore": 0.9}],
+        }
+        sent_headers = self._install_search_mocks(monkeypatch, [403, kb_payload])
+        events: list[dict] = []
+
+        with tool_event_context(events.append, agent_name="regulation-check-agent", step=4):
+            result = await search_knowledge_base(query="旅行業法")
+
+        assert json.loads(result)["source"] == "Foundry IQ Agentic Retrieval"
+        assert sent_headers == [
+            {"authorization": "Bearer mi-token", "api_key": None},
+            {"authorization": None, "api_key": "search-key"},
+        ]
+        evidence_events = [event for event in events if event.get("tool") == "foundry_iq_search" and event.get("evidence")]
+        assert len(evidence_events) == 1
+        assert evidence_events[0]["source"] == "foundry"
+        assert evidence_events[0]["provider"] == "foundry"
+        assert "fallback" not in evidence_events[0]
+
+    @pytest.mark.asyncio
+    async def test_search_knowledge_base_does_not_retry_403_without_api_key(self, monkeypatch):
+        """api-key が無い場合は 403 を再試行せずローカル規制ルールに落とす"""
+        import src.agents.regulation_check as rc
+
+        monkeypatch.setattr(rc, "_get_search_credentials", lambda: ("https://search.example.net", ""))
+        sent_headers = self._install_search_mocks(monkeypatch, [403])
+        events: list[dict] = []
+
+        with tool_event_context(events.append, agent_name="regulation-check-agent", step=4):
+            result = await search_knowledge_base(query="旅行業法")
+
+        assert "ng_expressions" in json.loads(result)
+        assert len(sent_headers) == 1
+        evidence_events = [event for event in events if event.get("tool") == "foundry_iq_search" and event.get("evidence")]
+        assert evidence_events[0]["fallback"] == "local-regulation-rules"
+
+    @pytest.mark.asyncio
+    async def test_fallback_index_search_retries_with_api_key_after_mi_401(self, monkeypatch):
+        """Index 直接検索も MI 401 の場合は api-key で再試行する"""
+        import src.agents.regulation_check as rc
+
+        index_payload = {"value": [{"title": "景品表示法", "content": "有利誤認表示は禁止されています。"}]}
+        sent_headers = self._install_search_mocks(monkeypatch, [401, index_payload])
+        events: list[dict] = []
+
+        with tool_event_context(events.append, agent_name="regulation-check-agent", step=4):
+            result = await rc._fallback_index_search("景品表示法", "https://search.example.net", "search-key")
+
+        assert json.loads(result)["source"] == "Azure AI Search (直接検索)"
+        assert [headers["api_key"] for headers in sent_headers] == [None, "search-key"]
+        evidence_events = [event for event in events if event.get("tool") == "foundry_iq_search" and event.get("evidence")]
+        assert len(evidence_events) == 1
+        assert evidence_events[0]["source"] == "foundry"
+        assert evidence_events[0]["provider"] == "foundry"
+
+    @pytest.mark.asyncio
+    async def test_fallback_index_search_total_failure_emits_local_evidence(self, monkeypatch):
+        """Index 直接検索まで失敗した場合は Foundry ではなくローカル規制ルールとして記録する"""
+        import src.agents.regulation_check as rc
+
+        self._install_search_mocks(monkeypatch, [403, 403])
+        events: list[dict] = []
+
+        with tool_event_context(events.append, agent_name="regulation-check-agent", step=4):
+            result = await rc._fallback_index_search("景品表示法", "https://search.example.net", "search-key")
+
+        assert "ng_expressions" in json.loads(result)
+        evidence_events = [event for event in events if event.get("tool") == "foundry_iq_search" and event.get("evidence")]
+        assert len(evidence_events) == 1
+        assert evidence_events[0]["source"] == "local-check"
+        assert evidence_events[0]["provider"] == "local"
+        assert evidence_events[0]["fallback"] == "local-regulation-rules"
+
+    @pytest.mark.asyncio
+    async def test_search_knowledge_base_kb_404_with_truncated_error_body_still_uses_index_search(self, monkeypatch):
+        """KB 404 のエラー本文読み取りが IncompleteRead でも Index 直接検索へのリカバリを止めない"""
+        import http.client
+
+        import src.agents.regulation_check as rc
+
+        closed: list[bool] = []
+
+        class _TruncatedBodyHTTPError(urllib.error.HTTPError):
+            def read(self, *args):
+                raise http.client.IncompleteRead(b'{"error":')
+
+            def close(self):
+                closed.append(True)
+                super().close()
+
+        monkeypatch.setattr(rc, "_get_search_credentials", lambda: ("https://search.example.net", ""))
+        truncated_404 = _TruncatedBodyHTTPError(
+            url="https://search.example.net/knowledgebases", code=404, msg="not found", hdrs={}, fp=io.BytesIO(b"")
+        )
+        index_payload = {"value": [{"title": "景品表示法", "content": "有利誤認表示は禁止されています。"}]}
+        self._install_search_mocks(monkeypatch, [truncated_404, index_payload])
+        events: list[dict] = []
+
+        with tool_event_context(events.append, agent_name="regulation-check-agent", step=4):
+            result = await search_knowledge_base(query="景品表示法")
+
+        assert json.loads(result)["source"] == "Azure AI Search (直接検索)"
+        assert closed
+        terminal = [event for event in events if event.get("tool") == "foundry_iq_search" and event.get("status") != "running"]
+        assert [(event["status"], event["source"], event.get("fallback")) for event in terminal] == [
+            ("completed", "foundry", None)
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("scenario", ["no_endpoint", "kb_404_then_index_failure"])
+    async def test_search_knowledge_base_local_fallback_emits_single_terminal_event(self, monkeypatch, scenario):
+        """prefetch 外の直接呼び出しでもローカル代替の終端 event は 1 件だけで、末尾に completed/foundry を出さない"""
+        import src.agents.regulation_check as rc
+
+        if scenario == "no_endpoint":
+            monkeypatch.setattr(rc, "_get_search_credentials", lambda: ("", ""))
+        else:
+            monkeypatch.setattr(rc, "_get_search_credentials", lambda: ("https://search.example.net", ""))
+            self._install_search_mocks(monkeypatch, [404, 500])
+        events: list[dict] = []
+
+        with tool_event_context(events.append, agent_name="regulation-check-agent", step=4):
+            result = await search_knowledge_base(query="旅行業法")
+
+        assert "ng_expressions" in json.loads(result)
+        terminal = [event for event in events if event.get("tool") == "foundry_iq_search" and event.get("status") != "running"]
+        assert len(terminal) == 1
+        assert terminal[0]["status"] == "completed"
+        assert (terminal[0]["source"], terminal[0]["provider"], terminal[0]["fallback"]) == (
+            "local-check",
+            "local",
+            "local-regulation-rules",
+        )
+
+    @pytest.mark.asyncio
+    async def test_prefetch_treats_index_search_after_kb_404_and_api_key_retry_as_grounded(self, monkeypatch):
+        """KB 404 → index MI 401 → api-key 再試行成功は grounded とし、fallback を付けない"""
+        import src.agents.regulation_check as rc
+        from src.api.chat import _prefetch_regulation_foundry_iq
+
+        monkeypatch.setattr(rc, "_get_search_credentials", lambda: ("https://search.example.net", "search-key"))
+        index_payload = {"value": [{"title": "景品表示法", "content": "有利誤認表示は禁止されています。"}]}
+        sent_headers = self._install_search_mocks(monkeypatch, [404, 401, index_payload])
+        collector: list[dict] = []
+
+        state, excerpt = await _prefetch_regulation_foundry_iq("沖縄ツアー", 4, collector)
+
+        assert state == "grounded"
+        assert "Azure AI Search (直接検索)" in excerpt
+        assert [headers["api_key"] for headers in sent_headers] == [None, None, "search-key"]
+        kb_events = [event for event in collector if event.get("tool") == "foundry_iq_search"]
+        assert [event["status"] for event in kb_events] == ["running", "completed"]
+        assert all("fallback" not in event for event in kb_events)
+        assert kb_events[-1]["source"] == "foundry"
+        assert kb_events[-1]["evidence"]
+
+    @pytest.mark.asyncio
+    async def test_local_prefetch_does_not_hide_later_grounded_kb_retrieval(self, monkeypatch):
+        """ローカル代替で終わった prefetch の後の grounded な KB 検索は dedupe で消えない"""
+        import src.agents.regulation_check as rc
+        from src.api.chat import _dedupe_tool_event_payloads, _prefetch_regulation_foundry_iq
+
+        monkeypatch.setattr(rc, "_get_search_credentials", lambda: ("https://search.example.net", ""))
+        kb_payload = {
+            "response": [{"content": [{"type": "text", "text": "旅行業法では登録番号の表示が必要です。"}]}],
+            "references": [{"title": "旅行業法ガイド", "rerankerScore": 0.9}],
+        }
+        self._install_search_mocks(monkeypatch, [500, kb_payload])
+        collector: list[dict] = []
+
+        state, _excerpt = await _prefetch_regulation_foundry_iq("沖縄ツアー", 4, collector)
+        with tool_event_context(collector.append, agent_name="regulation-check-agent", step=4):
+            await search_knowledge_base(query="景品表示法 旅行広告")
+
+        assert state == "fallback"
+        completed = [
+            event
+            for event in _dedupe_tool_event_payloads(collector)
+            if event.get("tool") == "foundry_iq_search" and event.get("status") == "completed"
+        ]
+        assert [(event["source"], event.get("fallback")) for event in completed] == [
+            ("local-check", "local-regulation-rules"),
+            ("foundry", None),
+        ]
+        assert completed[-1]["evidence"]
+
+    @pytest.mark.asyncio
+    async def test_sequential_kb_searches_scope_evidence_ids_to_invocation(self, monkeypatch):
+        """別 invocation の KB / Index 検索は evidence ID が invocation_id でスコープされ衝突しない"""
+        import src.agents.regulation_check as rc
+
+        monkeypatch.setattr(rc, "_get_search_credentials", lambda: ("https://search.example.net", ""))
+        kb_payload = {
+            "response": [{"content": [{"type": "text", "text": "旅行業法では登録番号の表示が必要です。"}]}],
+            "references": [{"title": "旅行業法ガイド", "rerankerScore": 0.9}],
+        }
+        index_payload = {"value": [{"title": "景品表示法", "content": "有利誤認表示は禁止されています。"}]}
+        self._install_search_mocks(monkeypatch, [kb_payload, kb_payload, 404, index_payload])
+        events: list[dict] = []
+
+        with tool_event_context(events.append, agent_name="regulation-check-agent", step=4):
+            for query in ("旅行業法", "景品表示法 旅行広告", "広告規制"):
+                await search_knowledge_base(query=query)
+
+        completed = [event for event in events if event.get("tool") == "foundry_iq_search" and event.get("status") == "completed"]
+        assert len(completed) == 3
+        assert len({event["invocation_id"] for event in completed}) == 3
+        evidence_ids = [item["id"] for event in completed for item in event["evidence"]]
+        assert len(evidence_ids) == len(set(evidence_ids))
+        for event in completed:
+            assert all(item["id"].startswith(f"{event['invocation_id']}:") for item in event["evidence"])
+        assert completed[0]["evidence"][0]["id"] == f"{completed[0]['invocation_id']}:foundry_iq-result-1"
+        assert completed[1]["evidence"][0]["id"] == f"{completed[1]['invocation_id']}:foundry_iq-result-1"
+        assert completed[2]["evidence"][0]["id"] == f"{completed[2]['invocation_id']}:azure_ai_search-result-1"
+
+    def test_get_search_credentials_accepts_endpoint_only_managed_identity_setup(self, monkeypatch):
+        """SEARCH_ENDPOINT だけの MI 構成は project connection を引かず api key 空で返す"""
+        import src.agents.regulation_check as rc
+
+        monkeypatch.setattr(rc, "_search_initialized", False)
+        monkeypatch.setattr(rc, "_search_endpoint", None)
+        monkeypatch.setattr(rc, "_search_api_key", None)
+        monkeypatch.setattr(
+            rc,
+            "get_settings",
+            lambda: {
+                "search_endpoint": "https://search.example.net/",
+                "search_api_key": "",
+                "project_endpoint": "https://example.services.ai.azure.com/api/projects/demo",
+            },
+        )
+
+        def _unexpected_credential():
+            raise AssertionError("endpoint-only 構成で project connection を参照してはいけない")
+
+        monkeypatch.setattr(rc, "_get_search_credential", _unexpected_credential)
+
+        assert rc._get_search_credentials() == ("https://search.example.net", "")
 
     def test_default_model_name(self, monkeypatch):
         """MODEL_NAME 未設定時のデフォルト値"""
@@ -2408,7 +2840,7 @@ class TestBrochureGenTools:
             sleeps.append(seconds)
 
         monkeypatch.setattr(bg, "get_settings", lambda: {"image_project_endpoint_mai": "https://example.services.ai.azure.com"})
-        monkeypatch.setattr(bg, "DefaultAzureCredential", lambda: _Credential())
+        monkeypatch.setattr(bg, "get_shared_credential", lambda: _Credential())
         monkeypatch.setattr(bg.urllib.request, "urlopen", _fake_urlopen)
         monkeypatch.setattr(bg.asyncio, "sleep", _fake_sleep)
         monkeypatch.setattr(bg, "_MAI_RATE_LIMIT_INTERVAL_SECONDS", 0.0)
@@ -2421,6 +2853,512 @@ class TestBrochureGenTools:
         assert result == "data:image/png;base64,mai-image"
         assert attempts["count"] == 2
         assert sleeps == [1.0]
+
+    @staticmethod
+    def _gpt_image_mock(monkeypatch, settings: dict[str, str] | None = None) -> MagicMock:
+        import src.agents.brochure_gen as bg
+
+        class _ResponseItem:
+            b64_json = "gpt-bytes"
+
+        class _Response:
+            data = [_ResponseItem()]
+
+        mock_client = MagicMock()
+        mock_client.images.generate.return_value = _Response()
+        monkeypatch.setattr(bg, "_conversation_image_settings", {})
+        monkeypatch.setattr(
+            bg,
+            "get_settings",
+            lambda: {"project_endpoint": "https://example.services.ai.azure.com/api/projects/demo", **(settings or {})},
+        )
+        monkeypatch.setattr(bg, "_get_gpt_image_client", lambda _account_endpoint=None: mock_client)
+        return mock_client
+
+    @staticmethod
+    def _install_image_http_mocks(monkeypatch, outcomes: list[object]) -> tuple[list[dict[str, object]], list[float]]:
+        """MAI / BFL の urlopen を順に応答させ、送信リクエストと sleep 秒数を記録する。"""
+        import src.agents.brochure_gen as bg
+
+        class _Token:
+            token = "entra-token"
+
+        class _Credential:
+            def get_token(self, _scope: str) -> _Token:
+                return _Token()
+
+        class _Response:
+            status = 200
+
+            def __init__(self, payload: dict) -> None:
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps(self._payload).encode("utf-8")
+
+        requests: list[dict[str, object]] = []
+        sleeps: list[float] = []
+        pending = list(outcomes)
+
+        def _fake_urlopen(request, timeout=0):
+            requests.append(
+                {
+                    "url": request.full_url,
+                    "authorization": request.get_header("Authorization"),
+                    "body": json.loads(request.data.decode("utf-8")),
+                }
+            )
+            outcome = pending.pop(0)
+            if isinstance(outcome, tuple):
+                code, headers = outcome
+                raise urllib.error.HTTPError(
+                    url=request.full_url, code=code, msg="error", hdrs=headers, fp=io.BytesIO(b'{"error":"x"}')
+                )
+            if isinstance(outcome, int):
+                raise urllib.error.HTTPError(
+                    url=request.full_url, code=outcome, msg="error", hdrs={}, fp=io.BytesIO(b'{"error":"x"}')
+                )
+            if isinstance(outcome, Exception):
+                raise outcome
+            return _Response(outcome)
+
+        async def _fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+
+        monkeypatch.setattr(bg, "get_shared_credential", lambda: _Credential())
+        monkeypatch.setattr(bg.urllib.request, "urlopen", _fake_urlopen)
+        monkeypatch.setattr(bg.asyncio, "sleep", _fake_sleep)
+        monkeypatch.setattr(bg, "_conversation_image_settings", {})
+        monkeypatch.setattr(bg, "_MAI_RATE_LIMIT_INTERVAL_SECONDS", 0.0)
+        monkeypatch.setattr(bg, "_mai_request_lock", asyncio.Lock())
+        monkeypatch.setattr(bg, "_mai_last_request_started_at", 0.0)
+        return requests, sleeps
+
+    @pytest.mark.asyncio
+    async def test_generate_image_defaults_to_gpt_image_26_flare(self, monkeypatch):
+        """image_model 未指定時は既定の gpt-image-2.6-flare deployment を使う"""
+        import src.agents.brochure_gen as bg
+
+        mock_client = self._gpt_image_mock(monkeypatch)
+        bg.set_current_image_settings({"image_quality": "medium"})
+
+        result = await bg._generate_image("test prompt", "1536x1024")
+
+        assert result == "data:image/jpeg;base64,gpt-bytes"
+        assert mock_client.images.generate.call_args.kwargs["model"] == "gpt-image-2.6-flare"
+        assert mock_client.images.generate.call_args.kwargs["size"] == "1536x1024"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("image_model", "setting_key", "override"),
+        [
+            ("gpt-image-2.6-flare", "gpt_image_26_flare_deployment_name", "flare-prod"),
+            ("gpt-image-2.6-sunburst", "gpt_image_26_sunburst_deployment_name", "sunburst-prod"),
+        ],
+    )
+    async def test_generate_image_uses_gpt_image_26_deployment_override(
+        self, monkeypatch, image_model, setting_key, override
+    ):
+        """GPT Image 2.6 系は OpenAI Images API で deployment 上書き値を使う"""
+        import src.agents.brochure_gen as bg
+
+        mock_client = self._gpt_image_mock(monkeypatch, {setting_key: override})
+        bg.set_current_image_settings({"image_model": image_model, "image_quality": "high"})
+
+        result = await bg._generate_image("test prompt")
+
+        assert result == "data:image/jpeg;base64,gpt-bytes"
+        assert mock_client.images.generate.call_args.kwargs["model"] == override
+        assert mock_client.images.generate.call_args.kwargs["quality"] == "high"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw_model", ["../../providers/evil", "gpt-image-9", 123])
+    async def test_generate_image_unknown_model_falls_back_to_default(self, monkeypatch, raw_model):
+        """許可リスト外の image_model は upstream に渡さず既定モデルに置き換える"""
+        import src.agents.brochure_gen as bg
+
+        mock_client = self._gpt_image_mock(monkeypatch)
+        bg.set_current_image_settings({"image_model": raw_model, "image_quality": "medium"})
+
+        await bg._generate_image("test prompt")
+
+        assert mock_client.images.generate.call_args.kwargs["model"] == bg._DEFAULT_IMAGE_MODEL
+        assert bg._get_banner_platform_spec("x")["size"] == "1536x1024"
+
+    @pytest.mark.asyncio
+    async def test_generate_image_flux_calls_bfl_provider_route(self, monkeypatch):
+        """FLUX.2-pro は Foundry account endpoint の BFL provider route を Entra ID で呼ぶ"""
+        import src.agents.brochure_gen as bg
+
+        monkeypatch.setattr(
+            bg,
+            "get_settings",
+            lambda: {
+                "project_endpoint": "https://example.services.ai.azure.com/api/projects/demo",
+                "flux_2_pro_deployment_name": "flux-prod",
+            },
+        )
+        requests, sleeps = self._install_image_http_mocks(monkeypatch, [{"data": [{"b64_json": "flux-bytes"}]}])
+        bg.set_current_image_settings({"image_model": "FLUX.2-pro"})
+
+        result = await bg._generate_image("test prompt", "1536x1024")
+
+        assert result == "data:image/jpeg;base64,flux-bytes"
+        assert sleeps == []
+        assert requests == [
+            {
+                "url": "https://example.services.ai.azure.com/providers/blackforestlabs/v1/flux-2-pro?api-version=preview",
+                "authorization": "Bearer entra-token",
+                "body": {
+                    "model": "flux-prod",
+                    "prompt": "test prompt",
+                    "width": 1536,
+                    "height": 1024,
+                    "output_format": "jpeg",
+                    "n": 1,
+                },
+            }
+        ]
+
+    @pytest.mark.asyncio
+    async def test_generate_image_bfl_retries_on_429_and_5xx(self, monkeypatch):
+        """FLUX は 429 / 5xx を上限付きで再試行する"""
+        import src.agents.brochure_gen as bg
+
+        monkeypatch.setattr(
+            bg, "get_settings", lambda: {"project_endpoint": "https://example.services.ai.azure.com/api/projects/demo"}
+        )
+        requests, sleeps = self._install_image_http_mocks(
+            monkeypatch, [429, 503, {"data": [{"b64_json": "flux-bytes"}]}]
+        )
+
+        result = await bg._generate_image_bfl("test prompt", 1024, 1024)
+
+        assert result == "data:image/jpeg;base64,flux-bytes"
+        assert len(requests) == 3
+        assert sleeps == [2.0, 4.0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("outcomes", "expected_attempts"),
+        [
+            ([500, 500, 500], 3),
+            ([TimeoutError("read timeout")] * 3, 3),
+            ([400], 1),
+            ([{"data": []}], 1),
+        ],
+    )
+    async def test_generate_image_bfl_returns_fallback_on_failure(self, monkeypatch, outcomes, expected_attempts):
+        """FLUX の最終失敗・非再試行エラー・空応答は可視 SVG フォールバックを返す"""
+        import src.agents.brochure_gen as bg
+
+        monkeypatch.setattr(
+            bg, "get_settings", lambda: {"project_endpoint": "https://example.services.ai.azure.com/api/projects/demo"}
+        )
+        requests, _sleeps = self._install_image_http_mocks(monkeypatch, outcomes)
+
+        result = await bg._generate_image_bfl("test prompt", 1024, 1024)
+
+        assert result == bg._FALLBACK_IMAGE
+        assert len(requests) == expected_attempts
+
+    @pytest.mark.parametrize(
+        ("size", "expected"),
+        [("1536x1024", (1536, 1024)), ("1365x768", (1360, 768)), ("100x5000", (256, 2048)), ("invalid", (1024, 1024))],
+    )
+    def test_parse_size_for_bfl_keeps_dimensions_within_flux_constraints(self, size, expected):
+        """FLUX の width/height は 256-2048 かつ 16 の倍数に収める"""
+        import src.agents.brochure_gen as bg
+
+        width, height = bg._parse_size_for_bfl(size)
+
+        assert (width, height) == expected
+        assert width % 16 == 0 and height % 16 == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("image_model", "setting_key"),
+        [("MAI-Image-2.7", "mai_image_27_deployment_name"), ("MAI-Image-2.7-Flash", "mai_image_27_flash_deployment_name")],
+    )
+    async def test_generate_image_mai_27_models_send_resolved_deployment(self, monkeypatch, image_model, setting_key):
+        """MAI-Image-2.7 系は MAI endpoint に resolved deployment を model として送る"""
+        import src.agents.brochure_gen as bg
+
+        monkeypatch.setattr(
+            bg,
+            "get_settings",
+            lambda: {"image_project_endpoint_mai": "https://mai.services.ai.azure.com", setting_key: f"{image_model}-prod"},
+        )
+        requests, _sleeps = self._install_image_http_mocks(monkeypatch, [{"data": [{"b64_json": "mai-bytes"}]}])
+        bg.set_current_image_settings({"image_model": image_model})
+
+        result = await bg._generate_image("test prompt", "1536x1024")
+
+        assert result == "data:image/png;base64,mai-bytes"
+        assert requests[0]["url"] == "https://mai.services.ai.azure.com/mai/v1/images/generations"
+        body = requests[0]["body"]
+        assert body["model"] == f"{image_model}-prod"
+        assert body["width"] >= 768 and body["height"] >= 768
+        assert body["width"] * body["height"] <= 1_048_576
+
+    @pytest.mark.parametrize(
+        ("image_model", "expected_x_size"),
+        [
+            ("gpt-image-2.6-flare", "1536x1024"),
+            ("gpt-image-2.6-sunburst", "1536x1024"),
+            ("FLUX.2-pro", "1344x768"),
+            ("MAI-Image-2", "1365x768"),
+            ("MAI-Image-2.7", "1365x768"),
+            ("MAI-Image-2.7-Flash", "1365x768"),
+        ],
+    )
+    def test_banner_platform_spec_uses_model_format_size(self, monkeypatch, image_model, expected_x_size):
+        """バナーサイズは image_model の format（openai / bfl / mai）ごとに切り替える"""
+        import src.agents.brochure_gen as bg
+
+        monkeypatch.setattr(bg, "_get_current_image_settings", lambda: {"image_model": image_model})
+
+        assert bg._get_banner_platform_spec("x")["size"] == expected_x_size
+        assert bg._get_banner_platform_spec("instagram")["size"] == "1024x1024"
+
+    @pytest.mark.asyncio
+    async def test_default_gpt_image_model_404_falls_back_to_gpt_image_2_once(self, monkeypatch):
+        """既定 gpt-image-2.6-flare の deployment 404 は gpt-image-2 で 1 回だけ再試行する"""
+        import src.agents.brochure_gen as bg
+
+        mock_client = self._gpt_image_mock(monkeypatch, {"gpt_image_2_deployment_name": "gpt-image-2-prod"})
+        success_response = mock_client.images.generate.return_value
+        not_found = MagicMock(status_code=404, headers={})
+        mock_client.images.generate.side_effect = [
+            openai.NotFoundError("deployment not found", response=not_found, body=None),
+            success_response,
+        ]
+        bg.set_current_image_settings({"image_quality": "medium"})
+
+        result = await bg._generate_image("test prompt", "1536x1024")
+
+        assert result == "data:image/jpeg;base64,gpt-bytes"
+        assert [call.kwargs["model"] for call in mock_client.images.generate.call_args_list] == [
+            "gpt-image-2.6-flare",
+            "gpt-image-2-prod",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_explicit_non_default_gpt_image_model_404_does_not_fall_back(self, monkeypatch):
+        """利用者が明示選択した既定以外のモデルの 404 は勝手に別モデルへ切り替えない"""
+        import src.agents.brochure_gen as bg
+
+        mock_client = self._gpt_image_mock(monkeypatch)
+        not_found = MagicMock(status_code=404, headers={})
+        mock_client.images.generate.side_effect = openai.NotFoundError("deployment not found", response=not_found, body=None)
+        bg.set_current_image_settings({"image_model": "gpt-image-2.6-sunburst", "image_quality": "medium"})
+
+        result = await bg._generate_image("test prompt")
+
+        assert result == bg._FALLBACK_IMAGE
+        assert mock_client.images.generate.call_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw_quality", ["ultra", "", 5, None])
+    async def test_generate_image_normalizes_invalid_quality_to_medium(self, monkeypatch, raw_quality):
+        """許可リスト外 / 非文字列の image_quality は medium に正規化して upstream に渡す"""
+        import src.agents.brochure_gen as bg
+
+        mock_client = self._gpt_image_mock(monkeypatch)
+        bg.set_current_image_settings({"image_model": "gpt-image-2", "image_quality": raw_quality})
+
+        await bg._generate_image("test prompt")
+
+        assert mock_client.images.generate.call_args.kwargs["quality"] == "medium"
+
+    @pytest.mark.parametrize(
+        ("size", "img_settings"),
+        [
+            ("4096x768", {}),
+            ("768x4096", {}),
+            ("1024x1024", {"image_width": 100000, "image_height": 768}),
+            ("1024x1024", {"image_width": 10**40, "image_height": 10**40}),
+            ("1024x1024", {"image_width": -5, "image_height": 4096}),
+            ("1x1", {}),
+        ],
+    )
+    def test_parse_size_for_mai_strictly_satisfies_constraints(self, size, img_settings):
+        """極端な入力でも MAI は w, h >= 768 かつ w * h <= 1,048,576 を必ず満たす"""
+        import src.agents.brochure_gen as bg
+
+        width, height = bg._parse_size_for_mai(size, img_settings, "MAI-Image-2.7")
+
+        assert width >= 768 and height >= 768
+        assert width * height <= 1_048_576
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("img_settings", "expected"),
+        [
+            ({"image_width": 1024, "image_height": 1024}, (1365, 768)),
+            ({"image_width": 1280, "image_height": 800}, (1280, 800)),
+        ],
+    )
+    async def test_generate_banner_image_reports_actual_mai_request_size(self, monkeypatch, img_settings, expected):
+        """MAI バナーは UI 既定値なら platform サイズを使い、ツール応答は実際に要求したサイズを返す"""
+        import src.agents.brochure_gen as bg
+
+        monkeypatch.setattr(bg, "get_settings", lambda: {"image_project_endpoint_mai": "https://mai.services.ai.azure.com"})
+        monkeypatch.setattr(bg, "_pending_images", {})
+        requests, _sleeps = self._install_image_http_mocks(monkeypatch, [{"data": [{"b64_json": "mai-bytes"}]}])
+        bg.set_current_conversation_id("banner-mai-size")
+        bg.set_current_image_settings({"image_model": "MAI-Image-2.7", **img_settings})
+
+        result = json.loads(await bg.generate_banner_image(prompt="travel banner", platform="x"))
+
+        assert (requests[0]["body"]["width"], requests[0]["body"]["height"]) == expected
+        assert result["size"] == f"{expected[0]}x{expected[1]}"
+
+    @pytest.mark.asyncio
+    async def test_cached_banner_reports_actual_cached_size_after_settings_change(self, monkeypatch):
+        """prewarm 済みバナーの cache hit は、後から設定が変わってもキャッシュ画像の実寸を返す"""
+        import src.agents.brochure_gen as bg
+
+        monkeypatch.setattr(bg, "get_settings", lambda: {"image_project_endpoint_mai": "https://mai.services.ai.azure.com"})
+        monkeypatch.setattr(bg, "_pending_images", {})
+        monkeypatch.setattr(bg, "_pending_image_sizes", {})
+        requests, _sleeps = self._install_image_http_mocks(monkeypatch, [{"data": [{"b64_json": "mai-bytes"}]}])
+        bg.set_current_conversation_id("banner-cached-size")
+        bg.set_current_image_settings({"image_model": "MAI-Image-2.7", "image_width": 1280, "image_height": 800})
+        await bg.generate_banner_image(prompt="travel banner", platform="x")
+
+        bg.set_current_image_settings({"image_model": "MAI-Image-2.7", "image_width": 1024, "image_height": 1024})
+        cached = json.loads(await bg.generate_banner_image(prompt="travel banner", platform="x"))
+
+        assert len(requests) == 1
+        assert cached["cached"] is True
+        assert cached["size"] == "1280x800"
+        assert bg.pop_pending_images("banner-cached-size") == {"banner_x": "data:image/png;base64,mai-bytes"}
+        assert "banner-cached-size" not in bg._pending_image_sizes
+
+    def test_extract_retry_after_seconds_parses_http_date(self):
+        """Retry-After の RFC 7231 HTTP-date を残り秒数に変換し、過去日時は 0 秒にする"""
+        import email.utils
+        from datetime import datetime, timedelta, timezone
+
+        import src.agents.brochure_gen as bg
+
+        now = datetime.now(timezone.utc)
+        future = email.utils.format_datetime(now + timedelta(seconds=90), usegmt=True)
+        past = email.utils.format_datetime(now - timedelta(seconds=90), usegmt=True)
+
+        assert 80.0 <= bg._extract_retry_after_seconds({"Retry-After": future}) <= 90.0
+        assert bg._extract_retry_after_seconds({"Retry-After": past}) == 0.0
+        assert bg._extract_retry_after_seconds({"Retry-After": "not-a-date"}) is None
+
+    @pytest.mark.asyncio
+    async def test_generate_image_bfl_deadline_covers_token_acquisition(self, monkeypatch):
+        """FLUX の全体期限はトークン取得から始まり、取得が詰まっても HTTP 要求せずフォールバックする"""
+        import threading
+
+        import src.agents.brochure_gen as bg
+
+        monkeypatch.setattr(
+            bg, "get_settings", lambda: {"project_endpoint": "https://example.services.ai.azure.com/api/projects/demo"}
+        )
+        requests, _sleeps = self._install_image_http_mocks(monkeypatch, [{"data": [{"b64_json": "flux-bytes"}]}])
+        release = threading.Event()
+
+        class _BlockingCredential:
+            def get_token(self, _scope: str) -> SimpleNamespace:
+                release.wait(5)
+                return SimpleNamespace(token="late-token")
+
+        monkeypatch.setattr(bg, "get_shared_credential", lambda: _BlockingCredential())
+        monkeypatch.setattr(bg, "_BFL_TOTAL_TIMEOUT_SECONDS", 0.05)
+        try:
+            blocked_result = await bg._generate_image_bfl("test prompt", 1024, 1024)
+        finally:
+            release.set()
+
+        clock = {"now": 1000.0}
+
+        class _SlowCredential:
+            def get_token(self, _scope: str) -> SimpleNamespace:
+                clock["now"] += 200.0
+                return SimpleNamespace(token="slow-token")
+
+        monkeypatch.setattr(bg, "get_shared_credential", lambda: _SlowCredential())
+        monkeypatch.setattr(bg, "_BFL_TOTAL_TIMEOUT_SECONDS", 120)
+        monkeypatch.setattr(bg, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
+        slow_result = await bg._generate_image_bfl("test prompt", 1024, 1024)
+
+        assert blocked_result == bg._FALLBACK_IMAGE
+        assert slow_result == bg._FALLBACK_IMAGE
+        assert requests == []
+
+    @pytest.mark.asyncio
+    async def test_generate_image_bfl_reads_http_error_body_in_worker_thread(self, monkeypatch):
+        """FLUX の HTTP エラー本文は worker thread 内で best-effort に読み、必ず close する"""
+        import http.client
+        import threading
+
+        import src.agents.brochure_gen as bg
+
+        loop_thread = threading.current_thread()
+        read_threads: list[threading.Thread] = []
+        closed: list[bool] = []
+
+        class _TruncatedBodyHTTPError(urllib.error.HTTPError):
+            def read(self, *args):
+                read_threads.append(threading.current_thread())
+                raise http.client.IncompleteRead(b'{"error":')
+
+            def close(self):
+                closed.append(True)
+                super().close()
+
+        monkeypatch.setattr(
+            bg, "get_settings", lambda: {"project_endpoint": "https://example.services.ai.azure.com/api/projects/demo"}
+        )
+        error = _TruncatedBodyHTTPError(url="https://example.test", code=400, msg="bad request", hdrs={}, fp=io.BytesIO(b""))
+        requests, sleeps = self._install_image_http_mocks(monkeypatch, [error])
+
+        result = await bg._generate_image_bfl("test prompt", 1024, 1024)
+
+        assert result == bg._FALLBACK_IMAGE
+        assert len(requests) == 1
+        assert sleeps == []
+        assert len(read_threads) == 1 and read_threads[0] is not loop_thread
+        assert closed
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("total_timeout", "expected_requests", "expected_sleeps", "succeeds"),
+        [(120, 2, [65.0], True), (60, 1, [], False)],
+    )
+    async def test_generate_image_bfl_respects_retry_after_within_overall_deadline(
+        self, monkeypatch, total_timeout, expected_requests, expected_sleeps, succeeds
+    ):
+        """FLUX は Retry-After を黙って 30 秒に切り詰めず、全体期限を超える待機は即フォールバックする"""
+        import src.agents.brochure_gen as bg
+
+        monkeypatch.setattr(
+            bg, "get_settings", lambda: {"project_endpoint": "https://example.services.ai.azure.com/api/projects/demo"}
+        )
+        monkeypatch.setattr(bg, "_BFL_TOTAL_TIMEOUT_SECONDS", total_timeout)
+        requests, sleeps = self._install_image_http_mocks(
+            monkeypatch, [(429, {"Retry-After": "65"}), {"data": [{"b64_json": "flux-bytes"}]}]
+        )
+
+        result = await bg._generate_image_bfl("test prompt", 1024, 1024)
+
+        assert len(requests) == expected_requests
+        assert sleeps == expected_sleeps
+        assert (result == "data:image/jpeg;base64,flux-bytes") is succeeds
+        if not succeeds:
+            assert result == bg._FALLBACK_IMAGE
 
     @pytest.mark.asyncio
     async def test_analyze_existing_brochure_no_endpoint(self, monkeypatch):

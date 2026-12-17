@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import email.utils
 import json
 import logging
 import threading
@@ -11,12 +12,21 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
 from agent_framework import tool
+from azure.core.exceptions import ClientAuthenticationError
 from azure.identity import DefaultAzureCredential, get_bearer_token_provider
-from openai import APIConnectionError, APIStatusError, APITimeoutError, InternalServerError, RateLimitError
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    InternalServerError,
+    NotFoundError,
+    RateLimitError,
+)
 
 from src.agent_client import get_shared_credential
 from src.agents._shared_instructions import get_pipeline_header
@@ -50,21 +60,63 @@ def _build_fallback_image() -> str:
 _FALLBACK_IMAGE = _build_fallback_image()
 
 # 画像生成モデル名（デフォルト値）
-_DEFAULT_IMAGE_MODEL = "gpt-image-2"
+_DEFAULT_IMAGE_MODEL = "gpt-image-2.6-flare"
 
-# 利用可能な画像生成モデル
+_GPT_IMAGE_SIZES = ["1024x1024", "1024x1536", "1536x1024"]
+_GPT_IMAGE_QUALITIES = ["low", "medium", "high"]
+_DEFAULT_IMAGE_QUALITY = "medium"
+# 既定モデルの deployment が無い旧環境 (gpt-image-2 のみ配備) 向けの 404 フォールバック先
+_DEFAULT_IMAGE_MODEL_404_FALLBACK = "gpt-image-2"
+# UI の画像設定 (image_width / image_height) の既定値。バナーではこの値なら platform 仕様サイズを優先する
+_UI_DEFAULT_IMAGE_DIMENSIONS = (1024, 1024)
+_MAI_DIMENSION_MULTIPLE = 16
+_HERO_IMAGE_SIZE = "1536x1024"
+
+# 利用可能な画像生成モデル（UI から渡る image_model はこの許可リストで検証する）
 AVAILABLE_IMAGE_MODELS = {
-    "gpt-image-1.5": {
-        "label": "GPT Image 1.5",
+    "gpt-image-2.6-flare": {
+        "label": "GPT Image 2.6 Flare",
         "format": "openai",
-        "sizes": ["1024x1024", "1024x1536", "1536x1024"],
-        "qualities": ["low", "medium", "high"],
+        "sizes": _GPT_IMAGE_SIZES,
+        "qualities": _GPT_IMAGE_QUALITIES,
+    },
+    "gpt-image-2.6-sunburst": {
+        "label": "GPT Image 2.6 Sunburst",
+        "format": "openai",
+        "sizes": _GPT_IMAGE_SIZES,
+        "qualities": _GPT_IMAGE_QUALITIES,
     },
     "gpt-image-2": {
         "label": "GPT Image 2",
         "format": "openai",
-        "sizes": ["1024x1024", "1024x1536", "1536x1024"],
-        "qualities": ["low", "medium", "high"],
+        "sizes": _GPT_IMAGE_SIZES,
+        "qualities": _GPT_IMAGE_QUALITIES,
+    },
+    "gpt-image-1.5": {
+        "label": "GPT Image 1.5",
+        "format": "openai",
+        "sizes": _GPT_IMAGE_SIZES,
+        "qualities": _GPT_IMAGE_QUALITIES,
+    },
+    "FLUX.2-pro": {
+        "label": "FLUX.2 [pro]",
+        "format": "bfl",
+        "model_path": "flux-2-pro",
+        "min_dimension": 256,
+        "max_dimension": 2048,
+        "dimension_multiple": 16,
+    },
+    "MAI-Image-2.7": {
+        "label": "MAI-Image-2.7",
+        "format": "mai",
+        "min_dimension": 768,
+        "max_pixels": 1_048_576,
+    },
+    "MAI-Image-2.7-Flash": {
+        "label": "MAI-Image-2.7-Flash",
+        "format": "mai",
+        "min_dimension": 768,
+        "max_pixels": 1_048_576,
     },
     "MAI-Image-2": {
         "label": "MAI-Image-2",
@@ -72,6 +124,17 @@ AVAILABLE_IMAGE_MODELS = {
         "min_dimension": 768,
         "max_pixels": 1_048_576,
     },
+}
+
+# image_model → deployment 名を上書きできる settings キー
+_IMAGE_DEPLOYMENT_SETTING_KEYS = {
+    "gpt-image-2.6-flare": "gpt_image_26_flare_deployment_name",
+    "gpt-image-2.6-sunburst": "gpt_image_26_sunburst_deployment_name",
+    "gpt-image-2": "gpt_image_2_deployment_name",
+    "gpt-image-1.5": "gpt_image_15_deployment_name",
+    "FLUX.2-pro": "flux_2_pro_deployment_name",
+    "MAI-Image-2.7": "mai_image_27_deployment_name",
+    "MAI-Image-2.7-Flash": "mai_image_27_flash_deployment_name",
 }
 
 _BANNER_PLATFORM_ALIASES = {
@@ -83,6 +146,7 @@ _BANNER_PLATFORM_SPECS = {
         "label": "Instagram",
         "gpt_size": "1024x1024",
         "mai_size": "1024x1024",
+        "bfl_size": "1024x1024",
         "display_aspect_ratio": "1:1",
         "prompt_suffix": (
             "Square Instagram campaign creative, centered focal subject,"
@@ -93,6 +157,7 @@ _BANNER_PLATFORM_SPECS = {
         "label": "X",
         "gpt_size": "1536x1024",
         "mai_size": "1365x768",
+        "bfl_size": "1344x768",
         "display_aspect_ratio": "1.91:1",
         "prompt_suffix": (
             "Wide X social banner, cinematic horizontal composition,"
@@ -104,6 +169,7 @@ _BANNER_PLATFORM_SPECS = {
         "label": "Facebook",
         "gpt_size": "1536x1024",
         "mai_size": "1344x768",
+        "bfl_size": "1344x768",
         "display_aspect_ratio": "1.75:1",
         "prompt_suffix": (
             "Wide Facebook travel promotion creative, balanced horizontal composition,"
@@ -150,6 +216,15 @@ _MAI_RATE_LIMIT_INTERVAL_SECONDS = 65.0
 _MAI_MAX_ATTEMPTS = 3
 _mai_request_lock = asyncio.Lock()
 _mai_last_request_started_at = 0.0
+# Black Forest Labs (FLUX) は Foundry account endpoint の provider route で呼ぶ
+_BFL_API_VERSION = "preview"
+_BFL_REQUEST_TIMEOUT_SECONDS = 90
+_BFL_TOTAL_TIMEOUT_SECONDS = 120
+_BFL_MAX_ATTEMPTS = 3
+_BFL_RETRY_BACKOFF_SECONDS = 2.0
+_BFL_MAX_RETRY_DELAY_SECONDS = 30.0
+# HTTP エラー本文はログ用途のみなので上限付きで読む (巨大 / 切り詰められた本文で待たされないように)
+_HTTP_ERROR_BODY_LIMIT_BYTES = 2048
 
 # --- 並行リクエスト分離: 画像生成 + side-channel 動画ジョブ用の ContextVar / Lock ---
 # Agent Framework が子 task に ContextVar を伝播しないケースに備え、conversation_id
@@ -236,14 +311,45 @@ def _get_current_image_settings() -> dict:
     return {}
 
 
+def _resolve_image_model(raw_model: object) -> str:
+    """UI から渡された image_model を許可リストで検証し、未知の値は既定モデルに置き換える。
+
+    クライアント由来の任意文字列が upstream の model / URL パスへ流れないようにする。
+    """
+    if raw_model is None or raw_model == "":
+        return _DEFAULT_IMAGE_MODEL
+    if isinstance(raw_model, str) and raw_model in AVAILABLE_IMAGE_MODELS:
+        return raw_model
+    logger.warning(
+        "未対応の image_model が指定されたため既定モデル %s を使用します: %r",
+        _DEFAULT_IMAGE_MODEL,
+        str(raw_model)[:80],
+    )
+    return _DEFAULT_IMAGE_MODEL
+
+
+def _resolve_image_deployment(image_model: str) -> str:
+    """画像モデルの deployment 名を settings の上書き値または既定名で解決する。"""
+    setting_key = _IMAGE_DEPLOYMENT_SETTING_KEYS.get(image_model)
+    if not setting_key:
+        return image_model
+    override = str(get_settings().get(setting_key, "") or "").strip()
+    return override or image_model
+
+
 def _resolve_gpt_image_deployment(image_model: str) -> str:
     """GPT 系画像モデルの deployment 名を解決する。"""
-    settings = get_settings()
-    deployment_overrides = {
-        "gpt-image-1.5": settings.get("gpt_image_15_deployment_name", "") or "gpt-image-1.5",
-        "gpt-image-2": settings.get("gpt_image_2_deployment_name", "") or "gpt-image-2",
-    }
-    return deployment_overrides.get(image_model, image_model)
+    return _resolve_image_deployment(image_model)
+
+
+def _resolve_bfl_image_deployment(image_model: str) -> str:
+    """Black Forest Labs (FLUX) 画像モデルの deployment 名を解決する。"""
+    return _resolve_image_deployment(image_model)
+
+
+def _resolve_mai_image_deployment(image_model: str) -> str:
+    """MAI 画像モデルの deployment 名を解決する。"""
+    return _resolve_image_deployment(image_model)
 
 
 def _resolve_ai_account_endpoint(project_endpoint: str) -> str:
@@ -259,7 +365,11 @@ def _resolve_ai_account_endpoint(project_endpoint: str) -> str:
 
 
 def _extract_retry_after_seconds(headers: object) -> float | None:
-    """Retry-After ヘッダから待機秒数を取り出す。"""
+    """Retry-After ヘッダから待機秒数を取り出す。
+
+    RFC 7231 の delta-seconds (`"65"`) と HTTP-date (`"Wed, 21 Oct 2026 07:28:00 GMT"`) の両方に対応する。
+    過去日時の HTTP-date は 0 秒として扱う。
+    """
     if headers is None:
         return None
     try:
@@ -268,10 +378,17 @@ def _extract_retry_after_seconds(headers: object) -> float | None:
         raw_value = None
     if raw_value is None:
         return None
+    raw_text = str(raw_value).strip()
     try:
-        retry_after = float(str(raw_value).strip())
+        retry_after = float(raw_text)
     except ValueError:
-        return None
+        try:
+            retry_at = email.utils.parsedate_to_datetime(raw_text)
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        return max((retry_at - datetime.now(timezone.utc)).total_seconds(), 0.0)
     return retry_after if retry_after >= 0 else None
 
 
@@ -316,45 +433,136 @@ def _get_gpt_image_client(account_endpoint: str | None = None):
     return client
 
 
-async def _generate_image(prompt: str, size: str = "1024x1024") -> str:
-    """画像設定に応じて適切なモデルで画像を生成し、data URI を返す。"""
+async def _generate_image(prompt: str, size: str = "1024x1024", *, prefer_requested_size: bool = False) -> str:
+    """画像設定に応じて適切なモデルで画像を生成し、data URI を返す。
+
+    `prefer_requested_size=True` (SNS バナーの platform 仕様サイズ) のときは、UI 既定の
+    1024x1024 のままの width/height 設定より `size` を優先する (明示的にカスタマイズされた値は尊重)。
+    """
     img_settings = _get_current_image_settings()
-    image_model = img_settings.get("image_model", _DEFAULT_IMAGE_MODEL)
+    image_model = _resolve_image_model(img_settings.get("image_model"))
+    model_format = AVAILABLE_IMAGE_MODELS[image_model]["format"]
 
-    logger.info("画像生成ディスパッチ: model=%s, settings=%s", image_model, img_settings)
+    logger.info("画像生成ディスパッチ: model=%s, format=%s, settings=%s", image_model, model_format, img_settings)
 
-    model_info = AVAILABLE_IMAGE_MODELS.get(image_model)
-    if model_info and model_info["format"] == "mai":
-        width, height = _parse_size_for_mai(size, img_settings)
-        logger.info("MAI-Image-2 パス: width=%d, height=%d", width, height)
-        return await _generate_image_mai(prompt, width, height)
+    if model_format == "mai":
+        width, height = _parse_size_for_mai(size, img_settings, image_model, prefer_requested_size=prefer_requested_size)
+        logger.info("MAI パス: model=%s, width=%d, height=%d", image_model, width, height)
+        return await _generate_image_mai(prompt, width, height, image_model=image_model)
 
-    quality = img_settings.get("image_quality", "medium")
-    logger.info("GPT パス: size=%s, quality=%s", size, quality)
-    return await _generate_image_gpt(prompt, size, quality, image_model)
+    if model_format == "bfl":
+        width, height = _parse_size_for_bfl(size, image_model)
+        logger.info("BFL パス: model=%s, width=%d, height=%d", image_model, width, height)
+        return await _generate_image_bfl(prompt, width, height, image_model=image_model)
+
+    quality = _resolve_image_quality(img_settings.get("image_quality"), image_model)
+    logger.info("GPT パス: model=%s, size=%s, quality=%s", image_model, size, quality)
+    return await _generate_image_gpt(prompt, size, quality, image_model=image_model)
 
 
-def _parse_size_for_mai(size: str, img_settings: dict) -> tuple[int, int]:
-    """GPT 形式の size 文字列または MAI 設定から width/height を導出する。"""
-    # UI から明示的に指定されていればそれを使う
-    if img_settings.get("image_width") and img_settings.get("image_height"):
-        w = int(img_settings["image_width"])
-        h = int(img_settings["image_height"])
+def _resolve_effective_image_size(size: str, *, prefer_requested_size: bool = False) -> str:
+    """`_generate_image` が実際に upstream へ要求する `WxH` を現在の画像設定から算出する。
+
+    ツール応答に「要求したサイズ」と異なる値を返さないために使う。
+    """
+    img_settings = _get_current_image_settings()
+    image_model = _resolve_image_model(img_settings.get("image_model"))
+    model_format = AVAILABLE_IMAGE_MODELS[image_model]["format"]
+    if model_format == "mai":
+        width, height = _parse_size_for_mai(size, img_settings, image_model, prefer_requested_size=prefer_requested_size)
+    elif model_format == "bfl":
+        width, height = _parse_size_for_bfl(size, image_model)
     else:
-        # GPT の size 文字列をパースし、MAI の制約内に収める
-        parts = size.split("x")
-        w, h = int(parts[0]), int(parts[1])
+        return size
+    return f"{width}x{height}"
 
-    # MAI 制約: 最小 768px、w×h ≤ 1,048,576
-    w = max(768, w)
-    h = max(768, h)
-    max_pixels = AVAILABLE_IMAGE_MODELS["MAI-Image-2"]["max_pixels"]
+
+def _resolve_image_quality(raw_quality: object, image_model: str) -> str:
+    """UI 由来の image_quality をモデルの許可リストで検証し、不正値は medium に置き換える。"""
+    allowed = AVAILABLE_IMAGE_MODELS.get(image_model, {}).get("qualities") or _GPT_IMAGE_QUALITIES
+    if raw_quality is None or raw_quality == "":
+        return _DEFAULT_IMAGE_QUALITY
+    if isinstance(raw_quality, str) and raw_quality in allowed:
+        return raw_quality
+    logger.warning(
+        "未対応の image_quality が指定されたため %s を使用します: model=%s, value=%r",
+        _DEFAULT_IMAGE_QUALITY,
+        image_model,
+        str(raw_quality)[:40],
+    )
+    return _DEFAULT_IMAGE_QUALITY
+
+
+def _parse_dimensions(size: str) -> tuple[int, int] | None:
+    """`1536x1024` 形式の size 文字列を (width, height) に変換する。"""
+    try:
+        width_text, height_text = str(size).lower().split("x")
+        return int(width_text), int(height_text)
+    except ValueError:
+        return None
+
+
+def _parse_size_for_mai(
+    size: str,
+    img_settings: dict,
+    image_model: str = "MAI-Image-2",
+    *,
+    prefer_requested_size: bool = False,
+) -> tuple[int, int]:
+    """GPT 形式の size 文字列または MAI 設定から width/height を導出する。
+
+    戻り値は常に `width >= min_dimension`, `height >= min_dimension`,
+    `width * height <= max_pixels` を満たす。
+    """
+    model_info = AVAILABLE_IMAGE_MODELS.get(image_model) or AVAILABLE_IMAGE_MODELS["MAI-Image-2"]
+    min_dimension = int(model_info.get("min_dimension", 768))
+    max_pixels = int(model_info.get("max_pixels", 1_048_576))
+
+    dimensions: tuple[int, int] | None = None
+    # UI から明示的に指定されていればそれを使う (バナーでは UI 既定値のままなら platform サイズを優先)
+    if img_settings.get("image_width") and img_settings.get("image_height"):
+        try:
+            requested = int(img_settings["image_width"]), int(img_settings["image_height"])
+        except (TypeError, ValueError):
+            logger.warning("MAI の image_width / image_height が不正なため size から導出します")
+        else:
+            if not (prefer_requested_size and requested == _UI_DEFAULT_IMAGE_DIMENSIONS):
+                dimensions = requested
+    if dimensions is None:
+        # GPT の size 文字列をパースし、MAI の制約内に収める
+        dimensions = _parse_dimensions(size) or (1024, 1024)
+    w, h = dimensions
+
+    # MAI 制約: 最小 min_dimension、w×h ≤ max_pixels (異常に大きい入力は float 演算前に上限で丸める)
+    w = min(max(min_dimension, w), max_pixels)
+    h = min(max(min_dimension, h), max_pixels)
     if w * h > max_pixels:
         # アスペクト比を維持しつつ制約内に収める
         ratio = (max_pixels / (w * h)) ** 0.5
-        w = max(768, int(w * ratio))
-        h = max(768, int(h * ratio))
+        w = max(min_dimension, int(w * ratio))
+        h = max(min_dimension, int(h * ratio))
+    if w * h > max_pixels:
+        # 短辺が min_dimension に張り付く極端なアスペクト比 (例: 4096x768) は長辺を切り詰める
+        if w >= h:
+            w = max(min_dimension, (max_pixels // h) // _MAI_DIMENSION_MULTIPLE * _MAI_DIMENSION_MULTIPLE)
+        else:
+            h = max(min_dimension, (max_pixels // w) // _MAI_DIMENSION_MULTIPLE * _MAI_DIMENSION_MULTIPLE)
     return w, h
+
+
+def _parse_size_for_bfl(size: str, image_model: str = "FLUX.2-pro") -> tuple[int, int]:
+    """size 文字列を FLUX の制約 (min/max と 16 の倍数) に合わせた width/height に変換する。"""
+    model_info = AVAILABLE_IMAGE_MODELS.get(image_model) or AVAILABLE_IMAGE_MODELS["FLUX.2-pro"]
+    min_dimension = int(model_info.get("min_dimension", 256))
+    max_dimension = int(model_info.get("max_dimension", 2048))
+    multiple = int(model_info.get("dimension_multiple", 16))
+
+    def _normalize(value: int) -> int:
+        clamped = min(max(value, min_dimension), max_dimension)
+        return (clamped // multiple) * multiple
+
+    width, height = _parse_dimensions(size) or (1024, 1024)
+    return _normalize(width), _normalize(height)
 
 
 def _normalize_banner_platform(platform: str) -> str:
@@ -368,9 +576,11 @@ def _get_banner_platform_spec(platform: str) -> dict[str, str]:
     """platform ごとのバナー仕様を返す。"""
     normalized = _normalize_banner_platform(platform)
     img_settings = _get_current_image_settings()
-    image_model = img_settings.get("image_model", _DEFAULT_IMAGE_MODEL)
+    image_model = _resolve_image_model(img_settings.get("image_model"))
+    model_format = AVAILABLE_IMAGE_MODELS[image_model]["format"]
     base_spec = _BANNER_PLATFORM_SPECS[normalized]
-    size = base_spec["mai_size"] if image_model == "MAI-Image-2" else base_spec["gpt_size"]
+    size_key = {"mai": "mai_size", "bfl": "bfl_size"}.get(model_format, "gpt_size")
+    size = base_spec[size_key]
     return {
         "platform": normalized,
         "label": base_spec["label"],
@@ -386,7 +596,12 @@ async def _generate_image_gpt(
     quality: str = "medium",
     image_model: str = _DEFAULT_IMAGE_MODEL,
 ) -> str:
-    """Azure OpenAI Images API で画像を生成し、data URI を返す。"""
+    """Azure OpenAI Images API で画像を生成し、data URI を返す。
+
+    既定モデル (`gpt-image-2.6-flare`) の deployment が存在しない旧環境で HTTP 404 が返った場合は、
+    SVG プレースホルダーに落とさず `gpt-image-2` deployment で 1 回だけ再試行する。
+    """
+    quality = _resolve_image_quality(quality, image_model)
     try:
         deployment = _resolve_gpt_image_deployment(image_model)
         account_endpoint = _resolve_ai_account_endpoint(get_settings()["project_endpoint"])
@@ -466,6 +681,19 @@ async def _generate_image_gpt(
                 return _FALLBACK_IMAGE
             except APIStatusError as exc:
                 status_code = getattr(exc, "status_code", None)
+                if (isinstance(exc, NotFoundError) or status_code == 404) and image_model == _DEFAULT_IMAGE_MODEL:
+                    logger.warning(
+                        "既定画像モデル %s の deployment (%s) が見つかりません (HTTP 404)。%s にフォールバックします",
+                        image_model,
+                        deployment,
+                        _DEFAULT_IMAGE_MODEL_404_FALLBACK,
+                    )
+                    return await _generate_image_gpt(
+                        prompt,
+                        size,
+                        quality,
+                        image_model=_DEFAULT_IMAGE_MODEL_404_FALLBACK,
+                    )
                 if status_code is not None and status_code >= 500 and attempt < _GPT_IMAGE_MAX_ATTEMPTS:
                     wait_seconds = _compute_gpt_retry_delay(exc, attempt)
                     logger.warning(
@@ -503,15 +731,21 @@ async def _generate_image_gpt(
         return _FALLBACK_IMAGE
 
 
-async def _generate_image_mai(prompt: str, width: int = 1024, height: int = 1024) -> str:
+async def _generate_image_mai(
+    prompt: str,
+    width: int = 1024,
+    height: int = 1024,
+    *,
+    image_model: str = "MAI-Image-2",
+) -> str:
     """MAI Image API で画像を生成し、data URI を返す。
 
-    API: POST /mai/v1/images/generations
+    API: POST /mai/v1/images/generations（MAI-Image-2 / MAI-Image-2.7 / MAI-Image-2.7-Flash 共通）
     認証: Azure AD トークン（https://cognitiveservices.azure.com/.default）
 
     TODO (rubber-duck `image-jpeg-fix-impl-review` non-blocking #2):
         MAI path は今のところ PNG を返す。GPT path は JPEG @ 85 化済み (~50-100x 縮小)
-        だが、UI から MAI-Image-2 を選択された場合は再び 30+ MB PNG が
+        だが、UI から MAI 系モデルを選択された場合は再び 30+ MB PNG が
         Cosmos 永続化 placeholder に置換されるリスクが残る。MAI API の
         body に `format` / `compression` が公式追加されたら同等の JPEG 化を
         適用すること。それまでは UI 側で MAI 選択時に注意喚起するのが望ましい。
@@ -524,14 +758,15 @@ async def _generate_image_mai(prompt: str, width: int = 1024, height: int = 1024
             return _FALLBACK_IMAGE
 
         api_url = f"{endpoint.rstrip('/')}/mai/v1/images/generations"
+        deployment = _resolve_mai_image_deployment(image_model)
 
-        # MAI-Image-2 はリソース直接アクセスのため cognitiveservices スコープを使用
-        credential = DefaultAzureCredential()
-        token = await asyncio.to_thread(credential.get_token, "https://cognitiveservices.azure.com/.default")
+        # MAI 画像モデルはリソース直接アクセスのため cognitiveservices スコープを使用
+        credential = get_shared_credential()
+        token = await asyncio.to_thread(credential.get_token, _COGNITIVE_SERVICES_SCOPE)
 
         body = json.dumps(
             {
-                "model": "MAI-Image-2",
+                "model": deployment,
                 "prompt": prompt,
                 "width": width,
                 "height": height,
@@ -551,7 +786,7 @@ async def _generate_image_mai(prompt: str, width: int = 1024, height: int = 1024
         def _sync_request():
             with urllib.request.urlopen(request, timeout=_MAI_REQUEST_TIMEOUT_SECONDS) as resp:
                 resp_body = resp.read().decode("utf-8")
-                logger.info("MAI-Image-2 API レスポンス: status=%d, body_len=%d", resp.status, len(resp_body))
+                logger.info("MAI 画像 API レスポンス: model=%s, status=%d, body_len=%d", image_model, resp.status, len(resp_body))
                 return json.loads(resp_body)
 
         global _mai_last_request_started_at
@@ -560,7 +795,7 @@ async def _generate_image_mai(prompt: str, width: int = 1024, height: int = 1024
             for attempt in range(1, _MAI_MAX_ATTEMPTS + 1):
                 delay_seconds = _MAI_RATE_LIMIT_INTERVAL_SECONDS - (time.monotonic() - _mai_last_request_started_at)
                 if delay_seconds > 0:
-                    logger.info("MAI-Image-2 rate limit 回避のため %.1f 秒待機します", delay_seconds)
+                    logger.info("MAI 画像 rate limit 回避のため %.1f 秒待機します", delay_seconds)
                     await asyncio.sleep(delay_seconds)
 
                 _mai_last_request_started_at = time.monotonic()
@@ -576,7 +811,8 @@ async def _generate_image_mai(prompt: str, width: int = 1024, height: int = 1024
                         retry_after = _extract_retry_after_seconds(exc.headers)
                         wait_seconds = max(retry_after or _MAI_RATE_LIMIT_INTERVAL_SECONDS, 1.0)
                         logger.warning(
-                            "MAI-Image-2 が 429 を返したため %.1f 秒待って再試行します (attempt=%d/%d, body=%s)",
+                            "%s が 429 を返したため %.1f 秒待って再試行します (attempt=%d/%d, body=%s)",
+                            image_model,
                             wait_seconds,
                             attempt,
                             _MAI_MAX_ATTEMPTS,
@@ -586,32 +822,260 @@ async def _generate_image_mai(prompt: str, width: int = 1024, height: int = 1024
                         continue
 
                     logger.warning(
-                        "MAI-Image-2 画像生成 HTTP エラー。status=%d, body=%s",
+                        "%s 画像生成 HTTP エラー。status=%d, body=%s",
+                        image_model,
                         exc.code,
                         response_body[:1000],
                     )
                     return _FALLBACK_IMAGE
 
         if result is None:
-            logger.warning("MAI-Image-2 画像生成結果を取得できませんでした。フォールバック画像を返します")
+            logger.warning("%s 画像生成結果を取得できませんでした。フォールバック画像を返します", image_model)
             return _FALLBACK_IMAGE
 
         data_list = result.get("data", [])
         if not data_list or not data_list[0].get("b64_json"):
-            logger.warning("MAI-Image-2: 画像データなし。レスポンスキー: %s", list(result.keys()))
+            logger.warning("%s: 画像データなし。レスポンスキー: %s", image_model, list(result.keys()))
             return _FALLBACK_IMAGE
 
         b64_data = data_list[0]["b64_json"]
-        logger.info("MAI-Image-2 画像生成成功: b64_len=%d", len(b64_data))
+        logger.info("MAI 画像生成成功: model=%s, deployment=%s, b64_len=%d", image_model, deployment, len(b64_data))
         return f"data:image/png;base64,{b64_data}"
     except TimeoutError:
-        logger.warning("MAI-Image-2 画像生成タイムアウト（%d秒）。フォールバック画像を返します", _MAI_TOTAL_TIMEOUT_SECONDS)
+        logger.warning("%s 画像生成タイムアウト（%d秒）。フォールバック画像を返します", image_model, _MAI_TOTAL_TIMEOUT_SECONDS)
         return _FALLBACK_IMAGE
-    except (ValueError, OSError, urllib.error.URLError) as exc:
-        logger.warning("MAI-Image-2 画像生成に失敗。フォールバック画像を返します: %s", exc)
+    except (ClientAuthenticationError, ValueError, OSError, urllib.error.URLError) as exc:
+        logger.warning("%s 画像生成に失敗。フォールバック画像を返します: %s", image_model, exc)
         return _FALLBACK_IMAGE
     except Exception as exc:
-        logger.exception("MAI-Image-2 画像生成で予期しないエラー。フォールバック画像を返します: %s", exc)
+        logger.exception("%s 画像生成で予期しないエラー。フォールバック画像を返します: %s", image_model, exc)
+        return _FALLBACK_IMAGE
+
+
+def _compute_bfl_retry_delay(headers: object, attempt: int) -> float:
+    """FLUX 画像生成の再試行待機秒数を決める。
+
+    Retry-After があればそれを尊重する (上限で黙って切り詰めず、全体期限との比較は呼び出し側で行う)。
+    無い場合は上限付きの線形バックオフを使う。
+    """
+    retry_after = _extract_retry_after_seconds(headers)
+    if retry_after is not None:
+        return max(retry_after, 1.0)
+    return min(_BFL_RETRY_BACKOFF_SECONDS * attempt, _BFL_MAX_RETRY_DELAY_SECONDS)
+
+
+class _BflHttpError(Exception):
+    """worker thread 内で本文の読み取りと close を済ませた FLUX の HTTP エラー。
+
+    `HTTPError.read()` はソケット I/O でブロックし得るため、event loop 側では呼ばない。
+    """
+
+    def __init__(self, code: int, headers: object, body: str) -> None:
+        super().__init__(f"HTTP {code}")
+        self.code = code
+        self.headers = headers
+        self.body = body
+
+
+def _read_http_error_body(exc: urllib.error.HTTPError, *, limit: int = _HTTP_ERROR_BODY_LIMIT_BYTES) -> str:
+    """HTTPError の本文を上限付きで best-effort に読み、応答を必ず close する。"""
+    try:
+        return exc.read(limit).decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001 - IncompleteRead / OSError 等でも呼び出し元のエラー処理を優先する
+        return ""
+    finally:
+        try:
+            exc.close()
+        except Exception:  # noqa: BLE001 - close 失敗はログ用本文の取得と無関係
+            logger.debug("HTTPError の close に失敗しました", exc_info=True)
+
+
+async def _generate_image_bfl(
+    prompt: str,
+    width: int = 1024,
+    height: int = 1024,
+    *,
+    image_model: str = "FLUX.2-pro",
+) -> str:
+    """Black Forest Labs (FLUX) 画像モデルで画像を生成し、data URI を返す。
+
+    API: POST {account_endpoint}/providers/blackforestlabs/v1/{model_path}?api-version=preview
+    endpoint は GPT 系と同じく `AZURE_AI_PROJECT_ENDPOINT` から導出した Foundry account endpoint。
+    認証: Entra ID トークン（https://cognitiveservices.azure.com/.default）
+    トークン取得・各 HTTP 要求・再試行待機を含めて `_BFL_TOTAL_TIMEOUT_SECONDS` の 1 本の期限で打ち切る。
+    """
+    # トークン取得も含めた invocation 全体の期限 (attempt ごとではない)
+    deadline = time.monotonic() + _BFL_TOTAL_TIMEOUT_SECONDS
+
+    def _remaining_seconds() -> float:
+        return deadline - time.monotonic()
+
+    model_info = AVAILABLE_IMAGE_MODELS.get(image_model)
+    if not model_info or model_info.get("format") != "bfl":
+        logger.warning("BFL 形式ではない image_model のためフォールバック画像を返します: %r", str(image_model)[:80])
+        return _FALLBACK_IMAGE
+
+    try:
+        account_endpoint = _resolve_ai_account_endpoint(get_settings()["project_endpoint"])
+        if not account_endpoint:
+            logger.info("project_endpoint 未設定のため %s は無効。フォールバック画像を返します", image_model)
+            return _FALLBACK_IMAGE
+
+        deployment = _resolve_bfl_image_deployment(image_model)
+        api_url = (
+            f"{account_endpoint}/providers/blackforestlabs/v1/{model_info['model_path']}"
+            f"?api-version={_BFL_API_VERSION}"
+        )
+        body = json.dumps(
+            {
+                "model": deployment,
+                "prompt": prompt,
+                "width": width,
+                "height": height,
+                "output_format": "jpeg",
+                "n": 1,
+            }
+        ).encode("utf-8")
+
+        credential = get_shared_credential()
+        try:
+            token = await asyncio.wait_for(
+                asyncio.to_thread(credential.get_token, _COGNITIVE_SERVICES_SCOPE),
+                timeout=max(_remaining_seconds(), 0.0),
+            )
+        except TimeoutError:
+            logger.warning(
+                "%s のトークン取得が全体期限 (%d 秒) を超過しました。フォールバック画像を返します",
+                image_model,
+                _BFL_TOTAL_TIMEOUT_SECONDS,
+            )
+            return _FALLBACK_IMAGE
+        request = urllib.request.Request(
+            api_url,
+            data=body,
+            headers={
+                "Authorization": f"Bearer {token.token}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+
+        def _sync_request(request_timeout: float) -> dict:
+            try:
+                with urllib.request.urlopen(request, timeout=request_timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as http_error:
+                # 本文読み取りと close は worker thread 内で済ませ、event loop を期限外でブロックしない
+                raise _BflHttpError(
+                    http_error.code,
+                    http_error.headers,
+                    _read_http_error_body(http_error),
+                ) from None
+
+        result: dict | None = None
+        for attempt in range(1, _BFL_MAX_ATTEMPTS + 1):
+            remaining = _remaining_seconds()
+            if remaining <= 0:
+                logger.warning(
+                    "%s 画像生成が全体期限 (%d 秒) を超過しました。フォールバック画像を返します",
+                    image_model,
+                    _BFL_TOTAL_TIMEOUT_SECONDS,
+                )
+                return _FALLBACK_IMAGE
+            try:
+                result = await asyncio.wait_for(
+                    asyncio.to_thread(_sync_request, min(float(_BFL_REQUEST_TIMEOUT_SECONDS), remaining)),
+                    timeout=remaining,
+                )
+                break
+            except _BflHttpError as exc:
+                response_body = exc.body
+                retryable = exc.code == 429 or exc.code >= 500
+                if retryable and attempt < _BFL_MAX_ATTEMPTS:
+                    wait_seconds = _compute_bfl_retry_delay(exc.headers, attempt)
+                    if wait_seconds >= _remaining_seconds():
+                        logger.warning(
+                            "%s が HTTP %d を返しましたが、待機 %.1f 秒が全体期限 (%d 秒) を超えるためフォールバック画像を返します",
+                            image_model,
+                            exc.code,
+                            wait_seconds,
+                            _BFL_TOTAL_TIMEOUT_SECONDS,
+                        )
+                        return _FALLBACK_IMAGE
+                    logger.warning(
+                        "%s が HTTP %d を返したため %.1f 秒待って再試行します (attempt=%d/%d, body=%s)",
+                        image_model,
+                        exc.code,
+                        wait_seconds,
+                        attempt,
+                        _BFL_MAX_ATTEMPTS,
+                        response_body[:1000],
+                    )
+                    await asyncio.sleep(wait_seconds)
+                    continue
+                logger.warning(
+                    "%s 画像生成 HTTP エラー。フォールバック画像を返します: status=%d, body=%s",
+                    image_model,
+                    exc.code,
+                    response_body[:1000],
+                )
+                return _FALLBACK_IMAGE
+            except (TimeoutError, urllib.error.URLError) as exc:
+                if attempt < _BFL_MAX_ATTEMPTS:
+                    wait_seconds = _compute_bfl_retry_delay(None, attempt)
+                    if wait_seconds >= _remaining_seconds():
+                        logger.warning(
+                            "%s 画像生成の一時エラー後、全体期限 (%d 秒) 内に再試行できないためフォールバック画像を返します",
+                            image_model,
+                            _BFL_TOTAL_TIMEOUT_SECONDS,
+                        )
+                        return _FALLBACK_IMAGE
+                    logger.warning(
+                        "%s 画像生成の一時エラー。%.1f 秒待って再試行します (attempt=%d/%d, type=%s)",
+                        image_model,
+                        wait_seconds,
+                        attempt,
+                        _BFL_MAX_ATTEMPTS,
+                        type(exc).__name__,
+                    )
+                    await asyncio.sleep(wait_seconds)
+                    continue
+                logger.warning("%s 画像生成に失敗。フォールバック画像を返します: %s", image_model, exc)
+                return _FALLBACK_IMAGE
+
+        data_list = (result or {}).get("data") or []
+        first_item = data_list[0] if data_list and isinstance(data_list[0], dict) else {}
+        b64_data = first_item.get("b64_json")
+        if not b64_data:
+            logger.warning("%s: 画像データなし。レスポンスキー: %s", image_model, list((result or {}).keys()))
+            return _FALLBACK_IMAGE
+
+        b64_bytes = len(b64_data)
+        logger.info(
+            "BFL 画像生成成功: model=%s, deployment=%s, width=%d, height=%d, b64_bytes=%d, approx_binary_kb=%d",
+            image_model,
+            deployment,
+            width,
+            height,
+            b64_bytes,
+            (b64_bytes * 3 // 4) // 1024,
+        )
+        if b64_bytes > _IMAGE_SIZE_WARN_BYTES:
+            logger.warning(
+                "BFL 画像サイズが想定上限を超過: b64_bytes=%d (%.1f MB), threshold=%d, model=%s, width=%d, height=%d",
+                b64_bytes,
+                b64_bytes / (1024 * 1024),
+                _IMAGE_SIZE_WARN_BYTES,
+                image_model,
+                width,
+                height,
+            )
+        return f"data:image/jpeg;base64,{b64_data}"
+    except (ClientAuthenticationError, ValueError, OSError) as exc:
+        logger.warning("%s 画像生成に失敗。フォールバック画像を返します: %s", image_model, exc)
+        return _FALLBACK_IMAGE
+    except Exception as exc:
+        logger.exception("%s 画像生成で予期しないエラー。フォールバック画像を返します: %s", image_model, exc)
         return _FALLBACK_IMAGE
 
 
@@ -621,6 +1085,8 @@ async def _generate_image_mai(prompt: str, width: int = 1024, height: int = 1024
 # conversation_id でスコープし、並行リクエスト間の競合を防止する
 _images_lock = threading.Lock()
 _pending_images: dict[str, dict[str, str]] = {}
+# 保存済み画像を実際に生成した `WxH`。cache hit 時のツール応答で画像の実寸を返すために使う (同じ lock で保護)
+_pending_image_sizes: dict[str, dict[str, str]] = {}
 # `_conversation_id_var` / `set_current_conversation_id()` / `_get_current_image_settings()` /
 # `_get_current_conversation_id()` 等は cross-user データリークを防ぐため、ファイル冒頭の
 # 「並行リクエスト分離」セクションで定義済み。ここで再定義しない。
@@ -630,7 +1096,38 @@ def pop_pending_images(conversation_id: str) -> dict[str, str]:
     """保存済み画像を取得しクリアする（スレッドセーフ）。"""
     with _images_lock:
         images = _pending_images.pop(conversation_id, {})
+        _pending_image_sizes.pop(conversation_id, None)
         return images
+
+
+def _store_pending_image(conversation_id: str, image_key: str, data_uri: str, size: str) -> None:
+    """生成画像と実際に要求したサイズを同じ lock 内で保存する。"""
+    with _images_lock:
+        _pending_images.setdefault(conversation_id, {})[image_key] = data_uri
+        _pending_image_sizes.setdefault(conversation_id, {})[image_key] = size
+
+
+def _get_cached_pending_image(conversation_id: str, image_key: str) -> tuple[str | None, str | None]:
+    """保存済み画像とその生成時サイズを返す。"""
+    with _images_lock:
+        return (
+            _pending_images.get(conversation_id, {}).get(image_key),
+            _pending_image_sizes.get(conversation_id, {}).get(image_key),
+        )
+
+
+def _resolve_cached_image_size(image_key: str, cached_size: str | None, requested_size: str) -> str:
+    """cache hit 時に返すサイズ。設定変更後でもキャッシュ画像の実寸を優先する。"""
+    if not cached_size:
+        return requested_size
+    if cached_size != requested_size:
+        logger.info(
+            "キャッシュ画像 (%s) は現在の要求サイズ %s ではなく %s で生成済みのため実寸を返します",
+            image_key,
+            requested_size,
+            cached_size,
+        )
+    return cached_size
 
 
 # --- ツール定義 ---
@@ -654,24 +1151,23 @@ async def generate_hero_image(
         # Cache hit: 事前生成 (Agent3 と並列で実行された prewarm) でヒーロー画像が既に
         # キャッシュ済の場合、再生成せずに即返す。Agent4 の sequential tool 呼出を
         # 30-40 秒短縮する (E2E latency 156s → 100s 程度を狙う next-parallel-image-gen)。
-        with _images_lock:
-            cached = _pending_images.get(conversation_id, {}).get("hero")
+        cached, cached_size = _get_cached_pending_image(conversation_id, "hero")
+        effective_size = _resolve_effective_image_size(_HERO_IMAGE_SIZE)
         if cached:
             return json.dumps(
                 {
                     "status": "generated",
                     "type": "hero",
-                    "size": "1536x1024",
+                    "size": _resolve_cached_image_size("hero", cached_size, effective_size),
                     "message": "ヒーロー画像を生成しました (prewarm キャッシュ)。",
                     "cached": True,
                 }
             )
         full_prompt = f"{style} travel photo of {destination}. {prompt}"
-        data_uri = await _generate_image(full_prompt, "1536x1024")
-        with _images_lock:
-            _pending_images.setdefault(conversation_id, {})["hero"] = data_uri
+        data_uri = await _generate_image(full_prompt, _HERO_IMAGE_SIZE)
+        _store_pending_image(conversation_id, "hero", data_uri, effective_size)
         return json.dumps(
-            {"status": "generated", "type": "hero", "size": "1536x1024", "message": "ヒーロー画像を生成しました。"}
+            {"status": "generated", "type": "hero", "size": effective_size, "message": "ヒーロー画像を生成しました。"}
         )
 
 
@@ -692,30 +1188,30 @@ async def generate_banner_image(
         # Cache hit: prewarm で同じ platform のバナーが既に生成済なら即返す
         # (next-parallel-image-gen — sequential bottleneck の解消)
         cache_key = f"banner_{spec['platform']}"
-        with _images_lock:
-            cached = _pending_images.get(conversation_id, {}).get(cache_key)
+        # ツール応答には upstream へ実際に要求するサイズを返す (platform 仕様と UI 上書きの不一致を隠さない)
+        effective_size = _resolve_effective_image_size(spec["size"], prefer_requested_size=True)
+        cached, cached_size = _get_cached_pending_image(conversation_id, cache_key)
         if cached:
             return json.dumps(
                 {
                     "status": "generated",
                     "type": "banner",
                     "platform": spec["platform"],
-                    "size": spec["size"],
+                    "size": _resolve_cached_image_size(cache_key, cached_size, effective_size),
                     "display_aspect_ratio": spec["display_aspect_ratio"],
                     "message": f"{spec['label']} 用バナーを生成しました (prewarm キャッシュ)。",
                     "cached": True,
                 }
             )
         full_prompt = f"{prompt}. {spec['prompt_suffix']}"
-        data_uri = await _generate_image(full_prompt, spec["size"])
-        with _images_lock:
-            _pending_images.setdefault(conversation_id, {})[cache_key] = data_uri
+        data_uri = await _generate_image(full_prompt, spec["size"], prefer_requested_size=True)
+        _store_pending_image(conversation_id, cache_key, data_uri, effective_size)
         return json.dumps(
             {
                 "status": "generated",
                 "type": "banner",
                 "platform": spec["platform"],
-                "size": spec["size"],
+                "size": effective_size,
                 "display_aspect_ratio": spec["display_aspect_ratio"],
                 "message": f"{spec['label']} 用バナーを生成しました。",
             }

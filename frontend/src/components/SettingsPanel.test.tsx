@@ -1,6 +1,12 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
-import { DEFAULT_CONVERSATION_SETTINGS, DEFAULT_SETTINGS, SettingsPanel } from './SettingsPanel'
+import {
+  DEFAULT_CONVERSATION_SETTINGS,
+  DEFAULT_SETTINGS,
+  SettingsPanel,
+  normalizeModelSettings,
+  type ImageModel,
+} from './SettingsPanel'
 
 const translations: Record<string, string> = {
   'settings.title': 'モデル設定',
@@ -19,10 +25,11 @@ const translations: Record<string, string> = {
   'settings.image.quality': '画質',
   'settings.image.quality.desc': '高画質ほど生成に時間がかかります',
   'settings.image.width': '幅 (px)',
-  'settings.image.width.desc': 'MAI-Image-2: 最小 768px',
+  'settings.image.width.desc': 'MAI-Image-2.7 / 2.7-Flash / 2: 最小 768px',
   'settings.image.height': '高さ (px)',
-  'settings.image.height.desc': 'MAI-Image-2: 最小 768px',
+  'settings.image.height.desc': 'MAI-Image-2.7 / 2.7-Flash / 2: 最小 768px',
   'settings.image.mai.constraint': 'constraint',
+  'settings.image.flux.note': 'flux note',
   'settings.manager.enabled': '上司承認を有効化',
   'settings.manager.enabled.desc': 'desc',
   'settings.manager.email': '上司メールアドレス',
@@ -250,6 +257,132 @@ describe('SettingsPanel', () => {
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ imageModel: 'gpt-image-2' }))
     expect(screen.getByLabelText('画質')).toBeInTheDocument()
     expect(screen.queryByLabelText('幅 (px)')).toBeNull()
+  })
+
+  it('defaults to GPT Image 2.6 Flare and lists all 8 image models newest first', () => {
+    render(
+      <SettingsPanel
+        settings={DEFAULT_SETTINGS}
+        conversationSettings={DEFAULT_CONVERSATION_SETTINGS}
+        workIqStatus="off"
+        onChange={() => {}}
+        onConversationSettingsChange={() => {}}
+        t={t}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: /画像生成設定/ }))
+
+    expect(DEFAULT_SETTINGS.imageModel).toBe('gpt-image-2.6-flare')
+    expect(screen.getByLabelText('画像モデル')).toHaveValue('gpt-image-2.6-flare')
+    const options = Array.from(
+      (screen.getByLabelText('画像モデル') as HTMLSelectElement).options,
+      option => option.value,
+    )
+    expect(options).toEqual([
+      'gpt-image-2.6-flare',
+      'gpt-image-2.6-sunburst',
+      'FLUX.2-pro',
+      'MAI-Image-2.7-Flash',
+      'MAI-Image-2.7',
+      'gpt-image-2',
+      'gpt-image-1.5',
+      'MAI-Image-2',
+    ])
+  })
+
+  it.each<[ImageModel, 'gpt' | 'mai' | 'flux']>([
+    ['gpt-image-2.6-flare', 'gpt'],
+    ['gpt-image-2.6-sunburst', 'gpt'],
+    ['FLUX.2-pro', 'flux'],
+    ['MAI-Image-2.7-Flash', 'mai'],
+    ['MAI-Image-2.7', 'mai'],
+  ])('selects %s and shows only its model-specific image controls', (imageModel, family) => {
+    const onChange = vi.fn()
+    const { rerender } = render(
+      <SettingsPanel
+        settings={{ ...DEFAULT_SETTINGS, imageModel: 'gpt-image-1.5' }}
+        conversationSettings={DEFAULT_CONVERSATION_SETTINGS}
+        workIqStatus="off"
+        onChange={onChange}
+        onConversationSettingsChange={() => {}}
+        t={t}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: /画像生成設定/ }))
+    fireEvent.change(screen.getByLabelText('画像モデル'), { target: { value: imageModel } })
+    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ imageModel }))
+
+    rerender(
+      <SettingsPanel
+        settings={onChange.mock.calls[0][0]}
+        conversationSettings={DEFAULT_CONVERSATION_SETTINGS}
+        workIqStatus="off"
+        onChange={onChange}
+        onConversationSettingsChange={() => {}}
+        t={t}
+      />,
+    )
+
+    const hasQuality = screen.queryByLabelText('画質') !== null
+    const hasWidth = screen.queryByLabelText(/幅 \(px\)/) !== null
+    const hasHeight = screen.queryByLabelText(/高さ \(px\)/) !== null
+    expect(hasQuality).toBe(family === 'gpt')
+    expect(hasWidth).toBe(family === 'mai')
+    expect(hasHeight).toBe(family === 'mai')
+    expect(screen.queryByText('constraint') !== null).toBe(family === 'mai')
+    expect(screen.queryByText('flux note') !== null).toBe(family === 'flux')
+    if (family === 'mai') {
+      const widthSlider = screen.getByLabelText(/幅 \(px\)/)
+      expect(widthSlider).toHaveAttribute('min', '768')
+      expect(widthSlider).toHaveAttribute('max', '1024')
+      expect(widthSlider).toHaveAttribute('step', '16')
+    }
+  })
+
+  it('keeps every supported image model and falls back to the default for unknown stored values', () => {
+    for (const imageModel of [
+      'gpt-image-2.6-flare',
+      'gpt-image-2.6-sunburst',
+      'FLUX.2-pro',
+      'MAI-Image-2.7-Flash',
+      'MAI-Image-2.7',
+      'gpt-image-2',
+      'gpt-image-1.5',
+      'MAI-Image-2',
+    ] as const) {
+      expect(normalizeModelSettings({ ...DEFAULT_SETTINGS, imageModel }).imageModel).toBe(imageModel)
+    }
+    expect(
+      normalizeModelSettings({ ...DEFAULT_SETTINGS, imageModel: 'dall-e-3' as ImageModel }).imageModel,
+    ).toBe(DEFAULT_SETTINGS.imageModel)
+  })
+
+  it('sanitizes persisted image quality and clamps image dimensions to the 768-1024 / 16px range (N3)', () => {
+    const tooLarge = normalizeModelSettings({ ...DEFAULT_SETTINGS, imageQuality: 'bogus', imageWidth: 9999, imageHeight: 100 })
+    expect(tooLarge.imageQuality).toBe('medium')
+    expect(tooLarge.imageWidth).toBe(1024)
+    expect(tooLarge.imageHeight).toBe(768)
+
+    const tooSmall = normalizeModelSettings({ ...DEFAULT_SETTINGS, imageWidth: 100, imageHeight: 9999 })
+    expect(tooSmall.imageWidth).toBe(768)
+    expect(tooSmall.imageHeight).toBe(1024)
+
+    const offStep = normalizeModelSettings({ ...DEFAULT_SETTINGS, imageQuality: 'high', imageWidth: 801, imageHeight: 900 })
+    expect(offStep.imageQuality).toBe('high')
+    expect(offStep.imageWidth).toBe(800)
+    expect(offStep.imageHeight).toBe(896)
+
+    const invalid = normalizeModelSettings({
+      ...DEFAULT_SETTINGS,
+      imageQuality: undefined as unknown as string,
+      imageWidth: Number.NaN,
+      imageHeight: '900' as unknown as number,
+    })
+    expect(invalid.imageQuality).toBe('medium')
+    expect(invalid.imageWidth).toBe(1024)
+    expect(invalid.imageHeight).toBe(1024)
   })
 
   it('disables the Work IQ toggle when the conversation is locked', () => {

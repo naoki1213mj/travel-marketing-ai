@@ -43,4 +43,31 @@ describe('i18n translations', () => {
     expect(enCount).toBe(jaCount)
     expect(zhCount).toBe(jaCount)
   })
+
+  it('translates every backend tool fallback code in all languages', () => {
+    const fallbackCodes = [
+      'blocked_by_guard',
+      'pass2_function_tools',
+      'pass2_function_tools_low_confidence',
+      'local-csv',
+      'fabric-data-agent-unavailable',
+      'local-regulation-rules',
+      'legacy_marketing_plan',
+    ]
+    for (const locale of locales) {
+      const missing = fallbackCodes
+        .map(code => `tool.fallback.${code}`)
+        .filter(key => !translations[locale][key]?.trim())
+      expect(missing, `Missing fallback translations in locale "${locale}"`).toEqual([])
+    }
+  })
+
+  it('translates settled non-success tool statuses rendered by ToolEventBadges in all languages', () => {
+    for (const locale of locales) {
+      const missing = ['skipped', 'partial']
+        .map(status => `tool.status.${status}`)
+        .filter(key => !translations[locale][key]?.trim())
+      expect(missing, `Missing tool status translations in locale "${locale}"`).toEqual([])
+    }
+  })
 })
