@@ -3361,6 +3361,131 @@ class TestBrochureGenTools:
             assert result == bg._FALLBACK_IMAGE
 
     @pytest.mark.asyncio
+    async def test_generate_image_bfl_limits_concurrency_to_two(self, monkeypatch):
+        """FLUX.2-pro は 4 枚同時要求でも同時 HTTP 実行を最大 2 並列に制御する"""
+        import asyncio
+        import json
+        import threading
+        import time as real_time
+
+        import src.agents.brochure_gen as bg
+
+        monkeypatch.setattr(
+            bg, "get_settings", lambda: {"project_endpoint": "https://example.services.ai.azure.com/api/projects/demo"}
+        )
+        monkeypatch.setattr(
+            bg,
+            "get_shared_credential",
+            lambda: SimpleNamespace(get_token=lambda _scope: SimpleNamespace(token="fake-token")),
+        )
+
+        lock = threading.Lock()
+        state = {"active": 0, "peak": 0}
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps({"data": [{"b64_json": "flux-ok"}]}).encode("utf-8")
+
+        def _fake_urlopen(_req, timeout=None):
+            with lock:
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+            real_time.sleep(0.05)
+            with lock:
+                state["active"] -= 1
+            return _FakeResp()
+
+        monkeypatch.setattr(bg.urllib.request, "urlopen", _fake_urlopen)
+
+        results = await asyncio.gather(
+            *(bg._generate_image_bfl(f"prompt-{i}", 1024, 1024) for i in range(4))
+        )
+
+        assert results == ["data:image/jpeg;base64,flux-ok"] * 4
+        assert state["peak"] <= bg._BFL_MAX_CONCURRENCY
+        assert state["active"] == 0
+
+    @pytest.mark.asyncio
+    async def test_generate_image_bfl_keeps_concurrency_cap_under_cancel_and_timeout(self, monkeypatch):
+        """キャンセル・全体期限超過でワーカーが継続中でも同時 HTTP 実行は上限 2 を超えない"""
+        import asyncio
+        import json
+        import threading
+
+        import src.agents.brochure_gen as bg
+
+        monkeypatch.setattr(
+            bg, "get_settings", lambda: {"project_endpoint": "https://example.services.ai.azure.com/api/projects/demo"}
+        )
+        monkeypatch.setattr(
+            bg,
+            "get_shared_credential",
+            lambda: SimpleNamespace(get_token=lambda _scope: SimpleNamespace(token="fake-token")),
+        )
+        monkeypatch.setattr(bg, "_bfl_worker_semaphore", threading.BoundedSemaphore(2))
+
+        entered_two = threading.Event()
+        release_workers = threading.Event()
+        lock = threading.Lock()
+        state = {"active": 0, "peak": 0, "calls": 0}
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps({"data": [{"b64_json": "flux-ok"}]}).encode("utf-8")
+
+        def _blocking_urlopen(_req, timeout=None):
+            with lock:
+                state["active"] += 1
+                state["calls"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+                if state["active"] == 2:
+                    entered_two.set()
+            release_workers.wait(5)
+            with lock:
+                state["active"] -= 1
+            return _FakeResp()
+
+        monkeypatch.setattr(bg.urllib.request, "urlopen", _blocking_urlopen)
+        monkeypatch.setattr(bg, "_BFL_TOTAL_TIMEOUT_SECONDS", 0.08)
+
+        t1 = asyncio.create_task(bg._generate_image_bfl("p1", 1024, 1024))
+        t2 = asyncio.create_task(bg._generate_image_bfl("p2", 1024, 1024))
+        await asyncio.to_thread(entered_two.wait, 2)
+
+        # t1 はキャンセル、t2 は全体期限超過させる（ワーカーはまだブロック中）
+        t1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t1
+        r2 = await t2
+        assert r2 == bg._FALLBACK_IMAGE
+
+        # この状態で 3 つ目を起動してもスロットが空くまで HTTP に入らず期限切れになる
+        r3 = await bg._generate_image_bfl("p3", 1024, 1024)
+        assert r3 == bg._FALLBACK_IMAGE
+        assert state["peak"] <= 2
+
+        # ワーカー解放後は次のリクエストが正常に取得・完了できる
+        release_workers.set()
+        await asyncio.sleep(0.05)
+        monkeypatch.setattr(bg, "_BFL_TOTAL_TIMEOUT_SECONDS", 5)
+        r4 = await bg._generate_image_bfl("p4", 1024, 1024)
+        assert r4 == "data:image/jpeg;base64,flux-ok"
+        assert state["peak"] <= 2
+        assert state["active"] == 0
+
+    @pytest.mark.asyncio
     async def test_analyze_existing_brochure_no_endpoint(self, monkeypatch):
         """CONTENT_UNDERSTANDING_ENDPOINT 未設定時に警告を返す"""
         # data/ ディレクトリ内のパスを使う（パストラバーサル防止ガードを通過させる）

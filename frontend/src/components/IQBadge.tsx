@@ -107,10 +107,12 @@ export function IQStatusStrip({ toolEvents, t }: IQStatusStripProps) {
               data-iq-status={status}
               className={`rounded-xl border p-2.5 transition ${status === 'active' ? meta.tileClass : INACTIVE_TILE_CLASS[status]}`}
             >
-              <div className="flex items-center gap-1.5">
-                <Icon className="h-3.5 w-3.5" aria-hidden />
-                <span className="text-xs font-semibold">{label}</span>
-                <span className="ml-auto inline-flex items-center gap-1">
+              <div className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-0.5">
+                <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                  <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                  <span className="text-xs font-semibold">{label}</span>
+                </span>
+                <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap">
                   {status !== 'idle' ? <span className="h-1.5 w-1.5 rounded-full bg-current" /> : null}
                   <span className="text-[10px] uppercase tracking-wide">
                     {translateOr(STATUS_LABEL_KEYS[status], STATUS_LABEL_FALLBACKS[status])}
