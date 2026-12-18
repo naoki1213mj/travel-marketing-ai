@@ -13,19 +13,27 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from src.domain_packs._schema import DomainPack
+from src.domain_packs._schema import PRIMARY_DOMAIN_PACK_IDS, DomainPack
 
 logger = logging.getLogger(__name__)
 
+__all__ = [
+    "PRIMARY_DOMAIN_PACK_IDS",
+    "get_domain_pack",
+    "list_domain_packs",
+    "reset_domain_pack_cache",
+]
+
 _BUILTIN_PACKS_DIR = Path(__file__).resolve().parent / "packs"
+# 重点パック（不動産広告・法令/規程/約款）を先頭に置き、その他は業種テンプレートとして続ける
 _PREFERRED_ORDER = (
-    "proposal_review",
-    "retail_cpg",
-    "manufacturing",
-    "travel",
-    "insurance_fin",
     "real_estate",
     "legal_regulatory",
+    "retail_cpg",
+    "manufacturing",
+    "insurance_fin",
+    "travel",
+    "proposal_review",
 )
 
 
@@ -67,15 +75,19 @@ def _current_registry() -> dict[str, DomainPack]:
 
 
 def list_domain_packs() -> list[DomainPack]:
-    """利用可能な Domain Pack 一覧を推奨順で返す。"""
+    """利用可能な Domain Pack 一覧を推奨順で返す（社内提案テンプレートは overlay を含めて常に末尾）。"""
     registry = _current_registry()
     ordered: list[DomainPack] = []
+    tail_ids = ("proposal_review",)
     for preferred_id in _PREFERRED_ORDER:
-        if preferred_id in registry:
+        if preferred_id in registry and preferred_id not in tail_ids:
             ordered.append(registry[preferred_id])
     for pack_id in sorted(registry):
         if pack_id not in _PREFERRED_ORDER:
             ordered.append(registry[pack_id])
+    for tail_id in tail_ids:
+        if tail_id in registry:
+            ordered.append(registry[tail_id])
     return ordered
 
 

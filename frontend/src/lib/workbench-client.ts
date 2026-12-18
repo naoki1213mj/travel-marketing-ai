@@ -174,6 +174,8 @@ export interface DomainPackSummary {
   sample_custom_regulation: string
   sample_change_scenario: string
   is_custom?: boolean
+  /** primary = 実務対応の重点パック / template = 業種テンプレート（参考） / custom = 組織のカスタム基準 */
+  pack_tier?: 'primary' | 'template' | 'custom'
 }
 
 export interface DraftRuleCandidate {

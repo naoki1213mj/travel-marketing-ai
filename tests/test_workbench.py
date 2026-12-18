@@ -44,10 +44,23 @@ class TestDomainPackRegistry:
     def test_builtin_packs_load_in_preferred_order(self) -> None:
         packs = list_domain_packs()
         ids = [p.id for p in packs]
-        assert ids[:4] == ["proposal_review", "retail_cpg", "manufacturing", "travel"]
+        assert ids[:2] == ["real_estate", "legal_regulatory"]
+        assert ids[-1] == "proposal_review"
         for pack in packs:
             assert pack.rules
             assert pack.sample_document
+
+    def test_public_summary_pack_tier_separates_primary_and_template_packs(self) -> None:
+        tiers = {pack.id: pack.public_summary()["pack_tier"] for pack in list_domain_packs()}
+        assert tiers == {
+            "real_estate": "primary",
+            "legal_regulatory": "primary",
+            "retail_cpg": "template",
+            "manufacturing": "template",
+            "insurance_fin": "template",
+            "travel": "template",
+            "proposal_review": "template",
+        }
 
     def test_unknown_domain_is_rejected(self) -> None:
         assert get_domain_pack("../etc/passwd") is None
@@ -97,9 +110,263 @@ class TestWorkbenchApiEndToEnd:
         resp = client.get("/api/domains")
         assert resp.status_code == 200
         body = resp.json()
-        assert body["default_domain_id"] == "proposal_review"
+        assert body["default_domain_id"] == "real_estate"
         domain_ids = [d["id"] for d in body["domains"]]
+        assert domain_ids[:2] == ["real_estate", "legal_regulatory"]
         assert {"proposal_review", "retail_cpg", "travel"}.issubset(set(domain_ids))
+        tiers = {d["id"]: d["pack_tier"] for d in body["domains"]}
+        assert tiers["real_estate"] == tiers["legal_regulatory"] == "primary"
+        assert {tiers[i] for i in ("retail_cpg", "manufacturing", "insurance_fin", "travel", "proposal_review")} == {
+            "template"
+        }
+        assert all(d["is_custom"] is False for d in body["domains"])
+
+    def test_domains_endpoint_marks_owner_custom_packs_as_custom_tier(self) -> None:
+        client = TestClient(app)
+        draft_resp = client.post(
+            "/api/workbench/pack-studio/draft",
+            json={
+                "policy_text": "「絶対安心」表現は禁止。\n「品質保証書」を明記すること。",
+                "pack_name": "顧客専用 審査パック",
+                "audience": "法務担当",
+            },
+        )
+        assert draft_resp.status_code == 200
+        save_resp = client.post("/api/workbench/pack-studio/packs", json={"draft": draft_resp.json()["draft"]})
+        assert save_resp.status_code == 201
+        saved = save_resp.json()["pack"]
+        assert saved["is_custom"] is True
+        assert saved["pack_tier"] == "custom"
+
+        body = client.get("/api/domains").json()
+        assert body["default_domain_id"] == "real_estate"
+        custom = [d for d in body["domains"] if d["id"] == saved["id"]]
+        assert len(custom) == 1
+        assert custom[0]["is_custom"] is True
+        assert custom[0]["pack_tier"] == "custom"
+        listed = client.get("/api/workbench/pack-studio/packs").json()["packs"]
+        assert [p["summary"]["pack_tier"] for p in listed] == ["custom"]
+
+    @pytest.mark.parametrize("search_configured", [False, True], ids=["ai-search-unset", "ai-search-set"])
+    def test_review_never_queries_foundry_iq_or_records_decorative_source(
+        self, monkeypatch, search_configured: bool
+    ) -> None:
+        """飾りの Foundry IQ 事前照会を撤去し、判定に関与した根拠ソースだけを記録する。"""
+        import src.workbench as wb
+
+        if search_configured:
+            monkeypatch.setattr(
+                "src.agents.regulation_check._get_search_credentials",
+                lambda: ("https://search.example.invalid", "dummy-key-for-test"),
+            )
+
+        kb_calls: list[str] = []
+
+        async def _spy_kb(query: str, *, knowledge_base_name: str | None = None) -> str:
+            kb_calls.append(query)
+            return "{}"
+
+        monkeypatch.setattr("src.agents.regulation_check.search_knowledge_base_for_kb", _spy_kb)
+        assert not hasattr(wb, "_prefetch_foundry_iq_for_pack")
+
+        client = TestClient(app)
+        plain = client.post(
+            "/api/workbench/cases",
+            json={
+                "domain_id": "real_estate",
+                "title": "販売図面",
+                "document": "駅近の完全な住環境！\n交通: 武蔵小杉駅 徒歩5分（道路距離640m）",
+                "auto_review": True,
+            },
+        )
+        assert plain.status_code == 201
+        plain_sources = plain.json()["case"]["evidence_sources"]
+        plain_ids = [s["source"] for s in plain_sources]
+        assert plain_ids[0] == "pack_rule"
+        assert set(plain_ids) <= {"pack_rule", "egov_law"}
+        assert plain_sources[0]["state"] == "deterministic"
+        assert plain_sources[0]["used_in_verdict"] is True
+
+        with_custom = client.post(
+            "/api/workbench/cases",
+            json={
+                "domain_id": "legal_regulatory",
+                "title": "約款",
+                "document": "当社は一切の責任を負いません。",
+                "custom_regulations": "価格は税込で表示すること。",
+                "auto_review": True,
+            },
+        )
+        assert with_custom.status_code == 201
+        custom_sources = with_custom.json()["case"]["evidence_sources"]
+        custom_ids = [s["source"] for s in custom_sources]
+        assert custom_ids[:2] == ["pack_rule", "custom_regulation"]
+        assert set(custom_ids) <= {"pack_rule", "custom_regulation", "egov_law"}
+        assert all(s["used_in_verdict"] is True for s in custom_sources[:2])
+
+        assert kb_calls == []
+        assert all(s["source"] != "foundry_iq" for s in plain_sources + custom_sources)
+
+    def test_legacy_persisted_foundry_iq_source_is_filtered_on_revised_recheck_without_breaking_approval(self) -> None:
+        """旧案件に保存済みの飾り foundry_iq レコードは修正版再検査・取得・帳票出力から除外し、既存承認連鎖も維持する。"""
+        import io
+        import sqlite3
+        from contextlib import closing
+
+        from docx import Document
+        from pptx import Presentation
+
+        from src.workbench import EvidenceSourceRecord, ReviewCase
+        from src.workbench_store import _connect_sqlite, load_case_sync, save_case_sync
+
+        client = TestClient(app)
+        created = client.post(
+            "/api/workbench/cases",
+            json={
+                "domain_id": "proposal_review",
+                "title": "旧案件（飾り Foundry IQ 保存済）",
+                "document": "Azure AI Foundry を導入します。",
+                "auto_review": True,
+            },
+        )
+        assert created.status_code == 201
+        case_id = created.json()["case"]["case_id"]
+        findings = created.json()["case"]["findings"]
+        prop_001 = next(f for f in findings if f["rule_id"] == "PROP-001")
+        rev = created.json()["case"]["revision"]
+
+        dec = client.patch(
+            f"/api/workbench/cases/{case_id}/findings/{prop_001['finding_id']}",
+            json={"decision": "accepted", "expected_revision": rev},
+        )
+        assert dec.status_code == 200
+        applied = client.post(
+            f"/api/workbench/cases/{case_id}/apply",
+            json={"expected_revision": dec.json()["case"]["revision"]},
+        )
+        assert applied.status_code == 200
+        approved = client.post(
+            f"/api/workbench/cases/{case_id}/approve",
+            json={
+                "approver_name": "審査部長",
+                "approval_comment": "承認済み",
+                "acknowledge_open_high": True,
+                "expected_revision": applied.json()["case"]["revision"],
+            },
+        )
+        assert approved.status_code == 200
+        assert len(approved.json()["case"]["approval_history"]) == 1
+
+        # 実際の永続ストアから保存済み owner_id を取得し、旧飾り foundry_iq レコードを再現
+        with closing(_connect_sqlite()) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT owner_id FROM workbench_cases WHERE case_id = ?", (case_id,)).fetchone()
+        assert row is not None
+        owner_id = str(row["owner_id"])
+        stored = load_case_sync(case_id, owner_id, ReviewCase)
+        assert stored is not None
+        stored.evidence_sources.append(
+            EvidenceSourceRecord(
+                source="foundry_iq",
+                state="grounded",
+                title="Foundry IQ KB (regulations-kb・事前参照コンテキスト)",
+                excerpt="legacy excerpt",
+                used_in_verdict=False,
+            )
+        )
+        save_case_sync(stored, expected_revision=stored.revision)
+
+        rechecked = client.post(
+            f"/api/workbench/cases/{case_id}/review",
+            json={"target_source": "revised", "expected_revision": stored.revision},
+        )
+        assert rechecked.status_code == 200
+        rechecked_case = rechecked.json()["case"]
+        assert all(s["source"] != "foundry_iq" for s in rechecked_case["evidence_sources"])
+        assert len(rechecked_case["approval_history"]) == 1
+        assert rechecked_case["approval_history"][0]["valid"] is True
+        assert rechecked_case["approval_chain_valid"] is True
+
+        verified = client.get(f"/api/workbench/cases/{case_id}/verify")
+        assert verified.status_code == 200
+        assert verified.json()["valid"] is True
+        assert verified.json()["approval_count"] == 1
+
+        # 永続レコード自体は非破壊で保持される一方、DOCX / PPTX 出力にも飾り foundry_iq は出ない
+        after = load_case_sync(case_id, owner_id, ReviewCase)
+        assert after is not None
+        assert any(s.source == "foundry_iq" and not s.used_in_verdict for s in after.evidence_sources)
+
+        docx_res = client.get(f"/api/workbench/cases/{case_id}/export?format=docx")
+        assert docx_res.status_code == 200
+        docx_text = "\n".join(p.text for p in Document(io.BytesIO(docx_res.content)).paragraphs)
+        assert "Foundry IQ KB (regulations-kb・事前参照コンテキスト)" not in docx_text
+
+        pptx_res = client.get(f"/api/workbench/cases/{case_id}/export?format=pptx")
+        assert pptx_res.status_code == 200
+        pptx_text = "\n".join(
+            shape.text for slide in Presentation(io.BytesIO(pptx_res.content)).slides for shape in slide.shapes if shape.has_text_frame
+        )
+        assert "Foundry IQ KB (regulations-kb・事前参照コンテキスト)" not in pptx_text
+
+    def test_legacy_proposal_review_case_full_lifecycle_remains_supported(self) -> None:
+        """既定パック変更後も domain_id="proposal_review" の案件が作成・審査・反映・承認・出力まで完走する。"""
+        client = TestClient(app)
+        created = client.post(
+            "/api/workbench/cases",
+            json={"domain_id": "proposal_review", "title": "旧既定パック案件", "document": "Azure AI Foundry を導入します。"},
+        )
+        assert created.status_code == 201
+        case = created.json()["case"]
+        assert case["domain_id"] == "proposal_review"
+
+        reviewed = client.post(
+            f"/api/workbench/cases/{case['case_id']}/review",
+            json={"expected_revision": case["revision"]},
+        )
+        assert reviewed.status_code == 200
+        case = reviewed.json()["case"]
+        assert case["status"] == "reviewed"
+        assert [s["source"] for s in case["evidence_sources"]] == ["pack_rule"]
+        prop1 = next(f for f in case["findings"] if f["rule_id"] == "PROP-001")
+
+        decided = client.patch(
+            f"/api/workbench/cases/{case['case_id']}/findings/{prop1['finding_id']}",
+            json={"decision": "accepted", "expected_revision": case["revision"]},
+        )
+        assert decided.status_code == 200
+        revision = decided.json()["case"]["revision"]
+        others = [f for f in decided.json()["case"]["findings"] if f["decision"] == "pending"]
+        for item in others:
+            resp = client.patch(
+                f"/api/workbench/cases/{case['case_id']}/findings/{item['finding_id']}",
+                json={"decision": "rejected", "expected_revision": revision},
+            )
+            assert resp.status_code == 200
+            revision = resp.json()["case"]["revision"]
+
+        applied = client.post(f"/api/workbench/cases/{case['case_id']}/apply")
+        assert applied.status_code == 200
+        applied_case = applied.json()["case"]
+        assert applied_case["revised_document"] == "Microsoft Foundry を導入します。"
+
+        approved = client.post(
+            f"/api/workbench/cases/{case['case_id']}/approve",
+            json={
+                "approver_name": "審査責任者",
+                "approval_comment": "確認済み",
+                "expected_revision": applied_case["revision"],
+            },
+        )
+        assert approved.status_code == 200, approved.text
+        assert approved.json()["case"]["status"] == "approved"
+
+        reloaded = client.get(f"/api/workbench/cases/{case['case_id']}")
+        assert reloaded.status_code == 200
+        assert reloaded.json()["case"]["domain_id"] == "proposal_review"
+        for fmt in ("xlsx", "docx", "docx_redline", "md", "pptx"):
+            exported = client.get(f"/api/workbench/cases/{case['case_id']}/export?format={fmt}")
+            assert exported.status_code == 200, (fmt, exported.text[:200])
 
     def test_proposal_review_local_patch_preserves_non_target_lines(self) -> None:
         client = TestClient(app)
@@ -1339,13 +1606,13 @@ class TestWorkbenchApiEndToEnd:
         payload = dom_resp.json()
         ids = [d["id"] for d in payload["domains"]]
         assert ids == [
-            "proposal_review",
-            "retail_cpg",
-            "manufacturing",
-            "travel",
-            "insurance_fin",
             "real_estate",
             "legal_regulatory",
+            "retail_cpg",
+            "manufacturing",
+            "insurance_fin",
+            "travel",
+            "proposal_review",
         ]
         model_ids = [m["id"] for m in payload["review_models"]]
         assert "gpt-5-4-mini" in model_ids

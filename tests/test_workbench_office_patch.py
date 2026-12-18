@@ -1334,15 +1334,6 @@ def _formula_and_text_workbook() -> bytes:
 class TestOfficeApprovalGate:
     OWNER = "owner-b1"
 
-    @pytest.fixture(autouse=True)
-    def _offline_foundry_iq(self, monkeypatch) -> None:
-        import src.workbench as wb
-
-        async def _fallback(_pack, _document):
-            return wb.EvidenceSourceRecord(source="foundry_iq", state="fallback", title="offline", used_in_verdict=False)
-
-        monkeypatch.setattr(wb, "_prefetch_foundry_iq_for_pack", _fallback)
-
     async def _applied_case(self, raw: bytes, filename: str):
         from src.workbench import apply_case_findings, create_review_case, run_review_for_case, update_finding_decision
 

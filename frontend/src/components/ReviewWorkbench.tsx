@@ -15,7 +15,6 @@ import {
   FileSpreadsheet,
   FileText,
   FileUp,
-  Globe,
   Info,
   Landmark,
   ListChecks,
@@ -78,7 +77,7 @@ import {
   WorkbenchApiError,
 } from '../lib/workbench-client'
 import { storedReplacement, submittedReplacement } from '../lib/workbench-decision'
-import type { PendingHandoffDocument } from '../lib/workbench-handoff'
+import { DEFAULT_DOMAIN_ID, groupPacksByTier } from '../lib/workbench-packs'
 import { PackStudioModal } from './PackStudioModal'
 import { SalesDemoGuideModal } from './SalesDemoGuideModal'
 import { WorkbenchApprovalDialog, type OfficeExceptionGroups } from './WorkbenchApprovalDialog'
@@ -90,14 +89,8 @@ import { WorkbenchVisualDocument } from './WorkbenchVisualDocument'
 
 interface ReviewWorkbenchProps {
   initialDomainId?: string
-  /** 画面に表示中か。非表示中 (パイプラインモード) は j/k ショートカットを無効化する */
-  active?: boolean
-  /** 商談・管理者向けツール（業界切替タブ・Pack Studio・PoC 評価・ROI・AI 詳細設定・デモ台本・構成図）を表示するか */
+  /** 管理・提案モード（?admin=1）。業界切替タブ・Pack Studio・PoC 評価・ROI・AI 詳細設定・デモ台本・構成図を表示する */
   presenterMode?: boolean
-  /** 制作パイプラインから「正式審査へ送る」で引き継がれた原稿 */
-  handoffDocument?: PendingHandoffDocument | null
-  /** 引き継ぎ消費完了時のコールバック */
-  onHandoffConsumed?: (handoffId: number) => void
   t: (key: string) => string
   /** 表示中の案件が変わるたびに通知する（構成図モーダルで今回の案件の実経路を示すため） */
   onActiveCaseChange?: (activeCase: ReviewCase | null) => void
@@ -229,9 +222,6 @@ const SEVERITY_LABEL: Record<SeverityLevel, { key: string; fallback: string }> =
 
 const HEX_COLOR = /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i
 const PRESENTER_ONLY_DRAWERS: ReadonlySet<DrawerKey> = new Set<DrawerKey>(['foundry', 'benchmark', 'roi'])
-const DEFAULT_HANDOFF_DOMAIN_ID = 'travel'
-
-type HandoffStatus = 'running' | 'done' | 'error'
 
 /** 保存済みの置換案・コメントが既定（修正案そのまま）から変わっているか */
 function hasSavedCustomization(finding: ReviewFinding): boolean {
@@ -289,27 +279,24 @@ function useDisclosureMenu(scopeKey: string | null) {
 
 export function ReviewWorkbench({
   initialDomainId,
-  active = true,
   presenterMode = false,
-  handoffDocument = null,
-  onHandoffConsumed,
   t,
   onActiveCaseChange,
   onOpenArchitecture,
 }: ReviewWorkbenchProps) {
   const [domains, setDomains] = useState<DomainPackSummary[]>([])
-  const [selectedDomainId, setSelectedDomainId] = useState<string>(initialDomainId || 'proposal_review')
+  const [selectedDomainId, setSelectedDomainId] = useState<string>(initialDomainId || DEFAULT_DOMAIN_ID)
   const [title, setTitle] = useState('')
   const [documentText, setDocumentText] = useState('')
   const [customRegulations, setCustomRegulations] = useState('')
   const [regulationFile, setRegulationFile] = useState<File | null>(null)
   const [activeDrawer, setActiveDrawer] = useState<DrawerKey>('none')
   const [enableLlmReview, setEnableLlmReview] = useState(false)
-  const [enableWebIq, setEnableWebIq] = useState(false)
   const [reviewModels, setReviewModels] = useState<ReviewModelOption[]>([])
   const [selectedReviewModel, setSelectedReviewModel] = useState('')
   const [activeCase, setActiveCase] = useState<ReviewCase | null>(null)
-  const [docTab, setDocTab] = useState<'visual' | 'original' | 'revised' | 'diff'>('original')
+  // 審査直後は赤入れビューを開く。原文・修正後・差分は副次的な切替として残す
+  const [docTab, setDocTab] = useState<'visual' | 'original' | 'revised' | 'diff'>('visual')
   const [packStudioOpen, setPackStudioOpen] = useState(false)
   const [findingFilter, setFindingFilter] = useState<'all' | 'pending' | 'high' | 'accepted'>('all')
   const [draftReplacements, setDraftReplacements] = useState<Record<string, string>>({})
@@ -339,31 +326,26 @@ export function ReviewWorkbench({
   // 401 (要サインイン) で失敗した操作のエラーメッセージ。この表示中だけインラインのサインイン導線を出す
   const [authFailureMessage, setAuthFailureMessage] = useState<string | null>(null)
   const [presenterToolsOpen, setPresenterToolsOpen] = useState(true)
+  const [packStudioSession, setPackStudioSession] = useState<{ id: number; openNav: number } | null>(null)
   const [demoGuideOpen, setDemoGuideOpen] = useState(false)
   const [editorOpenIds, setEditorOpenIds] = useState<Record<string, boolean>>({})
   const [statusDetailsCaseId, setStatusDetailsCaseId] = useState<string | null>(null)
-  const [handoffBanner, setHandoffBanner] = useState<
-    { id: number; label: string; status: HandoffStatus; caseId: string | null } | null
-  >(null)
-  // 引き継ぎ審査の API 呼び出し中。入力欄・Pack 切替・デモ開始・審査操作をロックし、結果の確定前に原稿を書き換えさせない
-  const [handoffBusy, setHandoffBusy] = useState(false)
   // 削除の受領など、晴眼の利用者にも見せる完了のお知らせ（スクリーンリーダー向けの announce と併用する）
   const [infoBanner, setInfoBanner] = useState<string | null>(null)
-  // 商談モードを抜けたら、商談・管理者向けのドロワーとモーダルを閉じ、AI 詳細設定も既定 (OFF) に戻す（描画中に前回値と比べて同期する）
+  // 管理・提案モードを抜けたら、管理者向けのドロワーとモーダルを閉じ、AI 詳細設定も既定 (OFF) に戻す（描画中に前回値と比べて同期する）
   const [prevPresenterMode, setPrevPresenterMode] = useState(presenterMode)
   if (prevPresenterMode !== presenterMode) {
     setPrevPresenterMode(presenterMode)
     if (!presenterMode) {
       if (PRESENTER_ONLY_DRAWERS.has(activeDrawer)) setActiveDrawer('none')
       setPackStudioOpen(false)
+      setPackStudioSession(null)
       setDemoGuideOpen(false)
       setEnableLlmReview(false)
-      setEnableWebIq(false)
     }
   }
-  // 日常ビューでは AI 文脈補助・Web IQ を送らない（商談モードの設定が持ち越された場合の二重ガード）
+  // 日常ビューでは AI 言い換え・文脈チェックを送らない（管理・提案モードの設定が持ち越された場合の二重ガード）
   const llmReviewRequested = presenterMode && enableLlmReview
-  const webIqRequested = presenterMode && enableWebIq
   const requestedReviewModel = llmReviewRequested ? selectedReviewModel || undefined : undefined
   const [selectedFindingId, setSelectedFindingId] = useState<string | null>(null)
   const [isDragOver, setIsDragOver] = useState(false)
@@ -390,19 +372,19 @@ export function ReviewWorkbench({
   const domainReloadSeqRef = useRef(0)
   // 利用者が明示的に Pack を選ぶ・案件を開くたびに進める。再取得の自動選択で利用者の操作を巻き戻さない
   const userNavigatedRef = useRef(0)
+  const presenterModeRef = useRef(presenterMode)
+  presenterModeRef.current = presenterMode
+  const packStudioOpenRef = useRef(packStudioOpen)
+  packStudioOpenRef.current = packStudioOpen
+  const packStudioSessionIdRef = useRef(0)
+  // サンプル由来の入力欄かどうか（どの Pack のサンプルか）を追跡し、別 Pack へ切替時に漏らさない
+  const sampleDraftDomainIdRef = useRef<string | null>(null)
   const prevAuthRequiredRef = useRef(authRequired)
-  const reloadDomainsRef = useRef<(selectId?: string) => Promise<void>>(async () => undefined)
+  const reloadDomainsRef = useRef<(selectId?: string, expectedNav?: number) => Promise<void>>(async () => undefined)
   const tRef = useRef(t)
   tRef.current = t
   const onActiveCaseChangeRef = useRef(onActiveCaseChange)
   onActiveCaseChangeRef.current = onActiveCaseChange
-  const onHandoffConsumedRef = useRef(onHandoffConsumed)
-  onHandoffConsumedRef.current = onHandoffConsumed
-  // 同じ引き継ぎ ID は 1 回だけ審査する（再描画・StrictMode の再実行・同一 ID の再送で二重作成しない）
-  const lastConsumedHandoffIdRef = useRef<number | null>(null)
-  // 引き継ぎ審査の多重実行を同期的に防ぐロック（state の反映を待たずに判定する）
-  const handoffInFlightRef = useRef(false)
-  const handoffRunnerRef = useRef<(handoff: PendingHandoffDocument) => Promise<void>>(async () => undefined)
   const demoGuideButtonRef = useRef<HTMLButtonElement>(null)
   const demoGuideWasOpenRef = useRef(false)
   const focusRunReviewAfterDemoRef = useRef(false)
@@ -424,8 +406,6 @@ export function ReviewWorkbench({
   const drawerModelId = `${uid}-model-drawer`
   const llmSwitchId = `${uid}-llm-switch`
   const llmDescId = `${uid}-llm-desc`
-  const webIqSwitchId = `${uid}-webiq-switch`
-  const webIqDescId = `${uid}-webiq-desc`
   const binaryNoteId = `${uid}-binary-note`
   const coverageDetailId = `${uid}-coverage-detail`
   const manualChecklistTitleId = `${uid}-manual-checklist`
@@ -459,8 +439,7 @@ export function ReviewWorkbench({
     setRechecking(false)
     setDeleting(false)
     setExportingFormat(null)
-    // 実行中・失敗した引き継ぎ審査の案内と完了のお知らせは、次の操作を始めた時点で役目を終える
-    setHandoffBanner((banner) => (banner && banner.status !== 'done' ? null : banner))
+    // 完了のお知らせは、次の操作を始めた時点で役目を終える
     setInfoBanner(null)
   }
 
@@ -511,15 +490,18 @@ export function ReviewWorkbench({
   useEffect(() => {
     let alive = true
     const seq = ++domainReloadSeqRef.current
+    const navBefore = userNavigatedRef.current
     fetchDomainPacks()
       .then((res) => {
         if (!alive || seq !== domainReloadSeqRef.current) return
         applyDomainPacks(res)
+        const has = (domainId: string) => res.domains.some((d) => d.id === domainId)
         const preferred =
-          initialDomainId && res.domains.some((d) => d.id === initialDomainId)
-            ? initialDomainId
-            : res.default_domain_id
-        setSelectedDomainId((prev) => (prev && res.domains.some((d) => d.id === prev) ? prev : preferred))
+          initialDomainId && has(initialDomainId) ? initialDomainId : res.default_domain_id || DEFAULT_DOMAIN_ID
+        // 読込中に利用者が選んだ Pack（案件の再開など）は維持し、未操作なら URL 指定または API の既定に合わせる
+        setSelectedDomainId((prev) =>
+          userNavigatedRef.current !== navBefore && prev && has(prev) ? prev : preferred,
+        )
       })
       .catch((err: unknown) => {
         if (alive && seq === domainReloadSeqRef.current) {
@@ -543,6 +525,14 @@ export function ReviewWorkbench({
   useEffect(() => {
     onActiveCaseChangeRef.current?.(activeCase)
   }, [activeCase])
+
+  // 管理・提案モードを抜けたら利用者操作の世代番号を進め、抜ける前に始まった Pack Studio 由来の Pack 再取得が
+  // 日常ビューの Pack 選択と表示中の案件を自動選択で上書きしないようにする
+  const prevPresenterModeRef = useRef(presenterMode)
+  useEffect(() => {
+    if (prevPresenterModeRef.current && !presenterMode) userNavigatedRef.current += 1
+    prevPresenterModeRef.current = presenterMode
+  }, [presenterMode])
 
   // Pack Studio は閉じるとアンマウントされ、ネイティブ dialog のフォーカス復帰が働かないため起動ボタンへ戻す
   useEffect(() => {
@@ -568,14 +558,6 @@ export function ReviewWorkbench({
     const target = focusRun && runReviewButtonRef.current ? runReviewButtonRef.current : demoGuideButtonRef.current
     target?.focus()
   }, [demoGuideOpen])
-
-  // 制作パイプラインからの引き継ぎは ID ごとに 1 回だけ自動審査する。実行中に届いた次の引き継ぎは完了後に処理する
-  useEffect(() => {
-    if (!handoffDocument || handoffBusy || handoffInFlightRef.current) return
-    if (lastConsumedHandoffIdRef.current === handoffDocument.id) return
-    lastConsumedHandoffIdRef.current = handoffDocument.id
-    void handoffRunnerRef.current(handoffDocument)
-  }, [handoffDocument, handoffBusy])
 
   // 表示中の案件が参照する Pack が一覧に無い（削除済みカスタム Pack 等）場合は、別の Pack を代わりに表示しない
   const activeCasePackMissing = Boolean(
@@ -646,49 +628,113 @@ export function ReviewWorkbench({
     if (activeCaseIdRef.current && activeCaseDomainIdRef.current !== domainId) {
       setActiveCase(null)
       setSelectedFindingId(null)
-      setDocTab('original')
+      setDocTab('visual')
       resetApprovalDraft()
+    }
+    if (sampleDraftDomainIdRef.current && sampleDraftDomainIdRef.current !== domainId) {
+      setTitle('')
+      setDocumentText('')
+      setCustomRegulations('')
+      setRegulationFile(null)
+      if (regFileInputRef.current) regFileInputRef.current.value = ''
+      sampleDraftDomainIdRef.current = null
     }
     setSelectedDomainId(domainId)
     setErrorMessage(null)
   }
 
   const handleSelectDomain = (domainId: string) => {
-    if (handoffInFlightRef.current) return
     userNavigatedRef.current += 1
     selectDomain(domainId)
   }
 
-  const loadSampleFromPack = (pack: DomainPackSummary) => {
+  // サンプル取り込みの前に、表示中の審査結果と承認下書きを片付ける。
+  // 利用者の明示操作として世代番号 (userNavigatedRef) も進め、Pack Studio 公開後などの遅れて届く Pack 再取得が選択中の Pack と案件を巻き戻さないようにする
+  const prepareSampleIntake = () => {
+    userNavigatedRef.current += 1
     cancelPendingOperations()
-    setTitle(pack.sample_title)
-    setDocumentText(pack.sample_document)
-    setCustomRegulations(pack.sample_custom_regulation)
-    setRegulationFile(null)
-    if (regFileInputRef.current) regFileInputRef.current.value = ''
-    if (pack.sample_custom_regulation) {
-      setActiveDrawer('custom_reg')
-    }
     setActiveCase(null)
     setSelectedFindingId(null)
-    setDocTab('original')
+    setDocTab('visual')
     setFindingFilter('all')
     resetApprovalDraft()
     setErrorMessage(null)
   }
 
-  const handleLoadSample = () => {
-    if (selectedPack && !handoffInFlightRef.current) loadSampleFromPack(selectedPack)
+  const applySampleDraft = (sample: { domainId: string; title: string; document: string; customRegulations: string }) => {
+    sampleDraftDomainIdRef.current = sample.domainId
+    setTitle(sample.title)
+    setDocumentText(sample.document)
+    setCustomRegulations(sample.customRegulations)
+    setRegulationFile(null)
+    if (regFileInputRef.current) regFileInputRef.current.value = ''
+  }
+
+  // 3 分デモ台本: 審査は自動実行しないため、サンプル原稿をその場で入力欄へ反映してよい（非同期の競合がない）
+  // revealCustomRegulation: デモ台本の段階実演では、サンプルの独自規程を開いて見せる
+  const loadSampleFromPack = (pack: DomainPackSummary, revealCustomRegulation: boolean) => {
+    prepareSampleIntake()
+    applySampleDraft({
+      domainId: pack.id,
+      title: pack.sample_title,
+      document: pack.sample_document,
+      customRegulations: pack.sample_custom_regulation || '',
+    })
+    if (revealCustomRegulation && pack.sample_custom_regulation) {
+      setActiveDrawer('custom_reg')
+    }
+  }
+
+  // 「サンプルで体験」: ファイルドロップと同じく 1 クリックで取り込みから審査まで進め、赤入れビューを開く。
+  // 入力欄は審査 API の応答が今の世代のものだと確定してから書き換える。応答待ちの間は入力欄をロックし、
+  // 連打や直後の Pack 切替では世代番号 (requestGenRef) が進んで古い応答を捨てるため、別 Pack へ原稿や独自規程が漏れない
+  const handleLoadSample = async () => {
+    const pack = selectedPack
+    if (!pack || !pack.sample_document.trim()) return
+    prepareSampleIntake()
+    const gen = requestGenRef.current
+    const sampleTitle = pack.sample_title
+    const sampleDoc = pack.sample_document
+    const sampleReg = pack.sample_custom_regulation || ''
+    setLoading(true)
+    try {
+      const created = await createWorkbenchCase({
+        domain_id: pack.id,
+        title: sampleTitle.trim() || 'Review Case',
+        document: sampleDoc,
+        custom_regulations: sampleReg,
+        auto_review: true,
+        enable_llm_review: llmReviewRequested,
+        enable_web_iq: false,
+        review_model: requestedReviewModel,
+      })
+      if (gen !== requestGenRef.current) return
+      applySampleDraft({
+        domainId: pack.id,
+        title: sampleTitle,
+        document: sampleDoc,
+        customRegulations: created.custom_regulations,
+      })
+      commitLoadedCase(created)
+      setDocTab('visual')
+      setActiveDrawer('none')
+      announce(t('workbench.announce.review_complete').replace('{n}', String(created.findings.length)))
+    } catch (err: unknown) {
+      if (gen !== requestGenRef.current) return
+      handleApiError(err, 'workbench.error.review_failed')
+    } finally {
+      if (gen === requestGenRef.current) setLoading(false)
+    }
   }
 
   // 3 分デモ台本の「今すぐ開始」: 業種の Pack を選び、サンプル原稿を読み込んで「審査を実行」の 1 クリック手前まで進める
   const handleStartDemo = (domainId: string) => {
     const pack = domains.find((d) => d.id === domainId)
-    // Pack の読込前・未公開や引き継ぎ審査の実行中は、デモを始めないままモーダルを閉じない
-    if (!pack || handoffInFlightRef.current) return
+    // Pack の読込前・未公開の業種では、デモを始めないままモーダルを閉じない
+    if (!pack) return
     userNavigatedRef.current += 1
     selectDomain(domainId)
-    loadSampleFromPack(pack)
+    loadSampleFromPack(pack, true)
     focusRunReviewAfterDemoRef.current = true
     announce(`「${pack.short_name}」のデモ原稿を読み込みました。「${t('workbench.action.run_review')}」で審査を開始できます。`, 300)
     setDemoGuideOpen(false)
@@ -706,7 +752,6 @@ export function ReviewWorkbench({
   }
 
   const handleRunReview = async () => {
-    if (handoffInFlightRef.current) return
     if (!documentText.trim()) {
       setErrorMessage(t('workbench.error.empty_document'))
       return
@@ -726,7 +771,7 @@ export function ReviewWorkbench({
             file: new File([documentText], 'draft.md', { type: 'text/markdown' }),
             regulationFile: regFile,
             enable_llm_review: llmReviewRequested,
-            enable_web_iq: webIqRequested,
+            enable_web_iq: false,
             review_model: requestedReviewModel,
           })
         : await createWorkbenchCase({
@@ -736,7 +781,7 @@ export function ReviewWorkbench({
             custom_regulations: customRegulations,
             auto_review: true,
             enable_llm_review: llmReviewRequested,
-            enable_web_iq: webIqRequested,
+            enable_web_iq: false,
             review_model: requestedReviewModel,
           })
       if (gen !== requestGenRef.current) return
@@ -745,7 +790,7 @@ export function ReviewWorkbench({
       setRegulationFile(null)
       if (regFileInputRef.current) regFileInputRef.current.value = ''
       commitLoadedCase(created)
-      setDocTab('original')
+      setDocTab('visual')
       setActiveDrawer('none')
       announce(t('workbench.announce.review_complete').replace('{n}', String(created.findings.length)))
     } catch (err: unknown) {
@@ -756,85 +801,9 @@ export function ReviewWorkbench({
     }
   }
 
-  // 制作パイプラインからの引き継ぎ: 新規案件として即時に正式審査する。
-  // 審査 API が成功するまでは入力中の原稿・独自規程・添付・表示中の案件に一切触れず、失敗時はそのまま残す
-  const runHandoffReview = async (handoff: PendingHandoffDocument) => {
-    const domainId = handoff.domainId || DEFAULT_HANDOFF_DOMAIN_ID
-    const caseTitle = handoff.title.trim() || 'Review Case'
-    const label = handoff.sourceLabel?.trim() || tx('workbench.handoff.source_default', '企画書制作テンプレートより引き継ぎ')
-    const hasActiveCaseUnsavedEdits = Boolean(
-      activeCase &&
-        (activeCase.findings.some((f) => isFindingDraftDirty(f)) ||
-          customRegulations !== (activeCase.custom_regulations ?? '') ||
-          regulationFile !== null),
-    )
-    const hasUnsavedDraft =
-      (!activeCase && (documentText.trim().length > 0 || customRegulations.trim().length > 0 || regulationFile !== null)) ||
-      hasActiveCaseUnsavedEdits
-    if (
-      hasUnsavedDraft &&
-      !window.confirm(
-        tx(
-          'workbench.handoff.confirm_replace',
-          '未保存の編集・入力内容があります。制作画面からの引き継ぎ原稿で新しい審査案件を作成しますか？',
-        ),
-      )
-    ) {
-      setInfoBanner(
-        `${label} — ${tx('workbench.handoff.declined', '引き継ぎを取りやめました。入力中の原稿はそのまま残っています。')}`,
-      )
-      onHandoffConsumedRef.current?.(handoff.id)
-      return
-    }
-    cancelPendingOperations()
-    const gen = requestGenRef.current
-    handoffInFlightRef.current = true
-    setHandoffBusy(true)
-    setPackStudioOpen(false)
-    setDemoGuideOpen(false)
-    setErrorMessage(null)
-    setHandoffBanner({ id: handoff.id, label, status: 'running', caseId: null })
-    try {
-      const created = await createWorkbenchCase({
-        domain_id: domainId,
-        title: caseTitle,
-        document: handoff.document,
-        // 直前の案件の独自規程や添付を引き継ぎ原稿の審査へ混ぜない
-        custom_regulations: '',
-        auto_review: true,
-        enable_llm_review: llmReviewRequested,
-        enable_web_iq: webIqRequested,
-        review_model: requestedReviewModel,
-      })
-      if (gen !== requestGenRef.current) return
-      userNavigatedRef.current += 1
-      setSelectedDomainId(domainId)
-      setTitle(created.title || caseTitle)
-      setDocumentText(created.original_document || handoff.document)
-      setCustomRegulations(created.custom_regulations ?? '')
-      setRegulationFile(null)
-      if (regFileInputRef.current) regFileInputRef.current.value = ''
-      setActiveDrawer((current) => (current === 'custom_reg' ? 'none' : current))
-      commitLoadedCase(created)
-      // 赤入れをすぐ見せるため、引き継ぎ審査の直後はビジュアル赤入れを開く
-      setDocTab('visual')
-      setHandoffBanner({ id: handoff.id, label, status: 'done', caseId: created.case_id })
-      announce(t('workbench.announce.review_complete').replace('{n}', String(created.findings.length)))
-    } catch (err: unknown) {
-      if (gen !== requestGenRef.current) return
-      handleApiError(err, 'workbench.error.review_failed')
-      setHandoffBanner({ id: handoff.id, label, status: 'error', caseId: null })
-    } finally {
-      handoffInFlightRef.current = false
-      setHandoffBusy(false)
-      onHandoffConsumedRef.current?.(handoff.id)
-    }
-  }
-  handoffRunnerRef.current = runHandoffReview
-
   // B4: 既存案件は同じ case_id のまま再審査し、取込済み Office 原本 (書式維持出力の元データ) を失わない
   const handleReRunReview = async () => {
-    if (!activeCase || loading || mutating || applying || approving || handoffInFlightRef.current) return
+    if (!activeCase || loading || mutating || applying || approving) return
     const targetCaseId = activeCase.case_id
     const expectedRevision = activeCase.revision
     cancelPendingOperations()
@@ -845,12 +814,12 @@ export function ReviewWorkbench({
       const updated = await reRunWorkbenchReview(targetCaseId, {
         expected_revision: expectedRevision,
         enable_llm_review: llmReviewRequested,
-        enable_web_iq: webIqRequested,
+        enable_web_iq: false,
         review_model: requestedReviewModel,
       })
       if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
       commitLoadedCase(updated)
-      setDocTab('original')
+      setDocTab('visual')
       announce(t('workbench.announce.review_complete').replace('{n}', String(updated.findings.length)))
     } catch (err: unknown) {
       if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
@@ -924,7 +893,7 @@ export function ReviewWorkbench({
   }
 
   const handleFileUpload = async (file: File | undefined) => {
-    if (!file || handoffInFlightRef.current) return
+    if (!file) return
     cancelPendingOperations()
     const gen = requestGenRef.current
     setLoading(true)
@@ -938,17 +907,18 @@ export function ReviewWorkbench({
         file,
         regulationFile: regFile,
         enable_llm_review: llmReviewRequested,
-        enable_web_iq: webIqRequested,
+        enable_web_iq: false,
         review_model: requestedReviewModel,
       })
       if (gen !== requestGenRef.current) return
+      sampleDraftDomainIdRef.current = null
       setTitle(created.title)
       setDocumentText(created.original_document)
       setCustomRegulations(created.custom_regulations)
       setRegulationFile(null)
       if (regFileInputRef.current) regFileInputRef.current.value = ''
       commitLoadedCase(created)
-      setDocTab('original')
+      setDocTab('visual')
       setActiveDrawer('none')
       announce(t('workbench.announce.review_complete').replace('{n}', String(created.findings.length)))
     } catch (err: unknown) {
@@ -961,7 +931,7 @@ export function ReviewWorkbench({
   }
 
   const handleResumeCase = async (caseId: string) => {
-    if (!caseId || handoffInFlightRef.current) return
+    if (!caseId) return
     userNavigatedRef.current += 1
     cancelPendingOperations()
     const gen = requestGenRef.current
@@ -971,6 +941,7 @@ export function ReviewWorkbench({
     try {
       const loaded = await getWorkbenchCase(caseId)
       if (gen !== requestGenRef.current) return
+      sampleDraftDomainIdRef.current = null
       setSelectedDomainId(loaded.domain_id)
       setTitle(loaded.title)
       setDocumentText(loaded.original_document)
@@ -981,7 +952,7 @@ export function ReviewWorkbench({
       syncCaseDrafts(loaded)
       setSelectedFindingId(null)
       setExportSummary(null)
-      setDocTab(loaded.last_diff ? 'diff' : 'original')
+      setDocTab(loaded.last_diff ? 'diff' : 'visual')
       setActiveDrawer((current) => (current === 'custom_reg' ? 'none' : current))
       setAuthRequired(getLastWorkbenchAuthNeedsSignIn())
     } catch (err: unknown) {
@@ -1042,7 +1013,7 @@ export function ReviewWorkbench({
       }
       setExportSummary(null)
       if (docTab === 'diff' && !updated.last_diff) {
-        setDocTab('original')
+        setDocTab('visual')
       }
       announce(
         t('workbench.announce.finding_updated')
@@ -1091,7 +1062,7 @@ export function ReviewWorkbench({
       setActiveCase(updated)
       setExportSummary(null)
       if (docTab === 'diff' && !updated.last_diff) {
-        setDocTab('original')
+        setDocTab('visual')
       }
       announce(t('workbench.announce.bulk_accepted').replace('{n}', String(candidates.length)))
     } catch (err: unknown) {
@@ -1227,11 +1198,10 @@ export function ReviewWorkbench({
 
   // 原稿を再編集（取込済みテキストは保持したまま案件を閉じる）
   const handleResetCase = () => {
-    if (handoffInFlightRef.current) return
     cancelPendingOperations()
     setActiveCase(null)
     setSelectedFindingId(null)
-    setDocTab('original')
+    setDocTab('visual')
     resetApprovalDraft()
     setExportSummary(null)
     setErrorMessage(null)
@@ -1239,7 +1209,7 @@ export function ReviewWorkbench({
 
   // 新規案件（原稿・タイトル・独自規程・添付規程ファイルもすべてクリア）
   const handleNewCase = () => {
-    if (handoffInFlightRef.current) return
+    sampleDraftDomainIdRef.current = null
     handleResetCase()
     setTitle('')
     setDocumentText('')
@@ -1328,7 +1298,7 @@ export function ReviewWorkbench({
   const selectFinding = (finding: ReviewFinding, origin: SelectionOrigin) => {
     setSelectedFindingId(finding.finding_id)
     if (origin !== 'line' && finding.line_number != null && docTab === 'diff') {
-      setDocTab('original')
+      setDocTab('visual')
     }
     if (origin === 'line' && !filteredFindings.some((f) => f.finding_id === finding.finding_id)) {
       setFindingFilter('all')
@@ -1340,21 +1310,20 @@ export function ReviewWorkbench({
     }))
   }
 
-  const reloadDomains = async (selectId?: string) => {
+  const reloadDomains = async (selectId?: string, expectedNav?: number) => {
     const seq = ++domainReloadSeqRef.current
-    const navBefore = userNavigatedRef.current
+    const navBefore = expectedNav ?? userNavigatedRef.current
     try {
       const res = await fetchDomainPacks()
       if (seq !== domainReloadSeqRef.current) return
       applyDomainPacks(res)
       const has = (domainId: string | null) => Boolean(domainId) && res.domains.some((d) => d.id === domainId)
       const currentId = selectedDomainIdRef.current
-      if (handoffInFlightRef.current) return
       if (selectId && has(selectId) && userNavigatedRef.current === navBefore) {
         selectDomain(selectId)
       } else if (!has(currentId) && activeCaseDomainIdRef.current !== currentId) {
         // 選択中の Pack が消えた（削除・サインアウト）場合は既定 Pack へ戻す。表示中案件の Pack なら案件を参照用に残す
-        selectDomain(res.default_domain_id)
+        selectDomain(res.default_domain_id || DEFAULT_DOMAIN_ID)
       }
     } catch (err: unknown) {
       if (seq !== domainReloadSeqRef.current) return
@@ -1409,7 +1378,6 @@ export function ReviewWorkbench({
 
   // WCAG 2.1.4 準拠: 修飾キー付き Alt+ArrowDown/Up はペイン横断、単一文字 j/k は指摘ペイン内にフォーカス時のみ有効
   useEffect(() => {
-    if (!active) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return
       const isModifierNav = event.altKey && !event.ctrlKey && !event.metaKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')
@@ -1436,9 +1404,9 @@ export function ReviewWorkbench({
     }
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
-  }, [active])
+  }, [])
 
-  const canDropFile = !activeCase && !loading && !handoffBusy
+  const canDropFile = !activeCase && !loading
 
   const handleDragEnter = (event: ReactDragEvent<HTMLElement>) => {
     if (!canDropFile || !dragHasFiles(event)) return
@@ -1474,7 +1442,7 @@ export function ReviewWorkbench({
     void handleFileUpload(file)
   }
 
-  const busy = loading || mutating || applying || approving || rechecking || deleting || handoffBusy
+  const busy = loading || mutating || applying || approving || rechecking || deleting
   const exportDisabled = exportingFormat !== null || busy
   const caseMenu = useDisclosureMenu(activeCase?.case_id ?? null)
   const exportMenu = useDisclosureMenu(activeCase?.case_id ?? null)
@@ -1513,7 +1481,7 @@ export function ReviewWorkbench({
         visibleExportSummary.result.unmappedCount > 0 ||
         visibleExportSummary.result.conflictedCount > 0),
   )
-  const foundryActiveCount = (enableLlmReview ? 1 : 0) + (enableWebIq ? 1 : 0)
+  const foundryActiveCount = enableLlmReview ? 1 : 0
   const customRegPending = Boolean(
     activeCase && (regulationFile || customRegulations.trim() !== (activeCase.custom_regulations ?? '').trim()),
   )
@@ -1531,16 +1499,6 @@ export function ReviewWorkbench({
       </option>
     ))
 
-  const webIqNotice = (
-    <div
-      role="note"
-      className="flex items-start gap-2 rounded-xl border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-900 dark:text-amber-200"
-    >
-      <Globe className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-      <span className="min-w-0 break-words">{t('workbench.webiq.notice')}</span>
-    </div>
-  )
-
   const exportButtonClass =
     'inline-flex items-center gap-1 rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--accent)]/50 disabled:cursor-not-allowed disabled:opacity-50'
   const primaryExportButtonClass =
@@ -1557,23 +1515,12 @@ export function ReviewWorkbench({
     }))
 
   const packAccent = selectedPack && HEX_COLOR.test(selectedPack.accent_color) ? selectedPack.accent_color : 'var(--accent)'
+  const packGroups = groupPacksByTier(domains)
   const presenterTabsVisible = presenterMode && presenterToolsOpen
   const tabPanelActive = presenterTabsVisible && Boolean(selectedPack)
   const authPromptVisible = Boolean(authRequired && errorMessage && errorMessage === authFailureMessage)
   const showSignInPill = authRequired && !authPromptVisible
   const moreActionsLabel = tx('workbench.action.more_actions', 'その他の操作')
-  // 完了の案内はその案件の表示中だけ出す。実行中・失敗の案内は表示中の案件に関係なく必ず見せる
-  const handoffBannerVisible = Boolean(
-    handoffBanner &&
-      (handoffBanner.status !== 'done' ||
-        (handoffBanner.caseId !== null && handoffBanner.caseId === activeCase?.case_id)),
-  )
-  const handoffStatusText =
-    handoffBanner?.status === 'done'
-      ? tx('workbench.handoff.done', '正式審査を完了しました')
-      : handoffBanner?.status === 'error'
-        ? tx('workbench.handoff.error', '正式審査を開始できませんでした。入力中の原稿と表示中の案件はそのまま残っています。')
-        : tx('workbench.handoff.running', '正式審査を実行中…')
 
   const statusDetailsAvailable = Boolean(activeCase?.apply_audit || latestValidApproval)
   const statusDetailsExpanded = statusDetailsAvailable && statusDetailsCaseId === activeCase?.case_id
@@ -1617,13 +1564,24 @@ export function ReviewWorkbench({
   return (
     <div className="wb-root flex min-w-0 flex-1 flex-col gap-4">
       {/* 閉じている間はマウントしない（未使用時の保存済み Pack 取得や隠れた <dialog> / file input を残さない） */}
-      {presenterMode && packStudioOpen && (
+      {presenterMode && packStudioOpen && packStudioSession && (
         <PackStudioModal
+          key={packStudioSession.id}
           open={packStudioOpen}
-          onClose={() => setPackStudioOpen(false)}
+          onClose={() => {
+            packStudioSessionIdRef.current += 1
+            setPackStudioOpen(false)
+            setPackStudioSession(null)
+          }}
           reviewModels={reviewModels}
           onPackPublished={(pack) => {
-            void reloadDomains(pack.id)
+            const origin = packStudioSession
+            const canAutoSelect =
+              presenterModeRef.current &&
+              packStudioOpenRef.current &&
+              packStudioSessionIdRef.current === origin.id &&
+              userNavigatedRef.current === origin.openNav
+            void reloadDomains(canAutoSelect ? pack.id : undefined, origin.openNav)
             announce(`専用ルールパック「${pack.name}」を公開しました。`)
           }}
           onPackDeleted={() => {
@@ -1639,7 +1597,6 @@ export function ReviewWorkbench({
           onStartDemo={handleStartDemo}
           domains={domains}
           initialDomainId={selectedPack?.id}
-          startBlocked={handoffBusy}
         />
       )}
       {activeCase && (
@@ -1696,7 +1653,7 @@ export function ReviewWorkbench({
               >
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span className="shrink-0">
-                  {tx('workbench.domain.unavailable_pack', 'カスタム Pack（削除済み・参照のみ）')}
+                  {tx('workbench.domain.unavailable_pack', 'カスタム基準（削除済み・参照のみ）')}
                 </span>
                 <span className="min-w-0 truncate font-mono font-normal">{activeCase.domain_id}</span>
               </span>
@@ -1716,15 +1673,19 @@ export function ReviewWorkbench({
                   id={packSelectId}
                   value={selectedPack?.id ?? ''}
                   onChange={(e) => handleSelectDomain(e.target.value)}
-                  disabled={domains.length === 0 || handoffBusy}
+                  disabled={domains.length === 0}
                   title={selectedPack ? `${selectedPack.name} · ${selectedPack.audience}` : undefined}
                   className="wb-field-auto-select min-w-0 truncate rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] py-1 pl-7 pr-3 text-xs font-semibold text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
                 >
                   {domains.length === 0 && <option value="">{t('workbench.domains.label')}</option>}
-                  {domains.map((pack) => (
-                    <option key={pack.id} value={pack.id}>
-                      {pack.is_custom ? `${pack.short_name}（Custom）` : pack.short_name}
-                    </option>
+                  {packGroups.map((group) => (
+                    <optgroup key={group.tier} label={t(`workbench.domains.group.${group.tier}`)}>
+                      {group.packs.map((pack) => (
+                        <option key={pack.id} value={pack.id}>
+                          {pack.short_name}
+                        </option>
+                      ))}
+                    </optgroup>
                   ))}
                 </select>
               </div>
@@ -1738,7 +1699,7 @@ export function ReviewWorkbench({
                   id={recentSelectId}
                   value={activeCase?.case_id ?? ''}
                   onChange={(e) => void handleResumeCase(e.target.value)}
-                  disabled={loading || handoffBusy}
+                  disabled={loading}
                   className="wb-field-auto-select min-w-0 truncate rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] px-3 py-1 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
                 >
                   <option value="">
@@ -1756,7 +1717,6 @@ export function ReviewWorkbench({
               <button
                 type="button"
                 onClick={handleNewCase}
-                disabled={handoffBusy}
                 className={`${PILL_BASE} ${PILL_IDLE} py-1`}
               >
                 <FilePlus2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1793,7 +1753,7 @@ export function ReviewWorkbench({
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    disabled={loading || handoffBusy}
+                    disabled={loading}
                     className={`${PILL_BASE} ${PILL_IDLE}`}
                   >
                     <Upload className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1804,7 +1764,7 @@ export function ReviewWorkbench({
                   ref={runReviewButtonRef}
                   type="button"
                   onClick={() => void handleRunReview()}
-                  disabled={loading || handoffBusy || !documentText.trim()}
+                  disabled={loading || !documentText.trim()}
                   className={PILL_PRIMARY}
                 >
                   <Play className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1863,7 +1823,6 @@ export function ReviewWorkbench({
                   <div id={caseMenuId} role="group" aria-label={moreActionsLabel} className={`${MENU_PANEL} right-0 top-full mt-1.5`}>
                     <button
                       type="button"
-                      disabled={handoffBusy}
                       onClick={() => {
                         caseMenu.close()
                         handleResetCase()
@@ -1907,37 +1866,6 @@ export function ReviewWorkbench({
           </div>
         </div>
 
-        {handoffBannerVisible && handoffBanner && (
-          <div
-            className={`mt-2.5 flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs ${
-              handoffBanner.status === 'error'
-                ? 'border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-200'
-                : 'border-[var(--accent)]/35 bg-[var(--accent-soft)] text-[var(--accent-strong)]'
-            }`}
-          >
-            <p className="flex min-w-0 items-center gap-2">
-              {handoffBanner.status === 'running' ? (
-                <RefreshCw className="h-3.5 w-3.5 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
-              ) : handoffBanner.status === 'error' ? (
-                <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              ) : (
-                <BadgeCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              )}
-              <span className="min-w-0 break-words font-medium">{`${handoffBanner.label} — ${handoffStatusText}`}</span>
-            </p>
-            {handoffBanner.status !== 'running' && (
-              <button
-                type="button"
-                aria-label={tx('workbench.handoff.dismiss', '引き継ぎのお知らせを閉じる')}
-                onClick={() => setHandoffBanner(null)}
-                className="inline-flex shrink-0 items-center justify-center rounded-full p-0.5 hover:opacity-75"
-              >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            )}
-          </div>
-        )}
-
         {/* 削除の受領などの完了のお知らせ。読み上げ（announce）に加えて、閉じるまで画面に残す */}
         {infoBanner && (
           <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-3 py-1.5 text-xs text-[var(--accent-strong)]">
@@ -1956,7 +1884,7 @@ export function ReviewWorkbench({
           </div>
         )}
 
-        {/* 商談・管理ツール: 営業・SE・管理者向けの操作は presenterMode のときだけ表示する */}
+        {/* 管理・提案ツール: 営業・SE・管理者向けの操作は管理・提案モード（?admin=1）のときだけ表示する */}
         {presenterMode && (
           <div className="mt-2.5 rounded-2xl border border-dashed border-[var(--accent)]/35 bg-[var(--panel-strong)]/50">
             <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 py-1.5">
@@ -1968,14 +1896,14 @@ export function ReviewWorkbench({
                 className="inline-flex min-h-0 items-center gap-1.5 text-xs font-semibold text-[var(--accent-strong)] hover:opacity-85"
               >
                 <Briefcase className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{tx('workbench.presenter.title', '商談・管理ツール')}</span>
+                <span>{tx('workbench.presenter.title', '管理・提案ツール')}</span>
                 <ChevronDown
                   className={`h-3.5 w-3.5 transition-transform ${presenterToolsOpen ? 'rotate-180' : ''}`}
                   aria-hidden="true"
                 />
               </button>
               <span className="text-[11px] text-[var(--text-muted)]">
-                {tx('workbench.presenter.hint', '営業・SE・管理者向け。日常の審査画面には表示されません。')}
+                {tx('workbench.presenter.hint', '営業・SE・管理者向け（?admin=1）。日常の審査画面には表示されません。')}
               </span>
             </div>
             {presenterToolsOpen && (
@@ -1988,6 +1916,11 @@ export function ReviewWorkbench({
                     ariaLabel={t('workbench.domains.label')}
                     tabId={tabIdFor}
                     panelId={tabPanelActive ? workbenchPanelId : undefined}
+                    groupLabels={{
+                      primary: t('workbench.domains.group.primary'),
+                      template: t('workbench.domains.group.template'),
+                      custom: t('workbench.domains.group.custom'),
+                    }}
                   />
                   {selectedPack && !activeCasePackMissing && (
                     <span className="hidden max-w-[220px] shrink-0 truncate pb-2 text-[11px] text-[var(--text-muted)] 2xl:inline">
@@ -2000,7 +1933,6 @@ export function ReviewWorkbench({
                     ref={demoGuideButtonRef}
                     type="button"
                     aria-haspopup="dialog"
-                    disabled={handoffBusy}
                     onClick={() => setDemoGuideOpen(true)}
                     className={`${PILL_BASE} ${PILL_ACTIVE}`}
                   >
@@ -2011,9 +1943,12 @@ export function ReviewWorkbench({
                     ref={packStudioButtonRef}
                     type="button"
                     aria-haspopup="dialog"
-                    disabled={handoffBusy}
                     title={t('workbench.action.pack_studio')}
-                    onClick={() => setPackStudioOpen(true)}
+                    onClick={() => {
+                      const nextId = ++packStudioSessionIdRef.current
+                      setPackStudioSession({ id: nextId, openNav: userNavigatedRef.current })
+                      setPackStudioOpen(true)
+                    }}
                     className={`${PILL_BASE} ${PILL_IDLE}`}
                   >
                     <Wand2 className="h-3.5 w-3.5 text-[var(--accent-strong)]" aria-hidden="true" />
@@ -2051,7 +1986,7 @@ export function ReviewWorkbench({
 
                   <span aria-hidden="true" className="mx-1 hidden h-6 w-px bg-[var(--panel-border)] sm:block" />
 
-                  {/* AI 詳細設定: AI 文脈補助 / Web IQ はワンクリックで切替、詳細は Foundry 拡張設定ドロワーで行う */}
+                  {/* AI 詳細設定: AI 言い換え・文脈チェックはワンクリックで切替、検証モデルは Foundry 拡張設定ドロワーでも選べる */}
                   <span className="text-[11px] font-semibold text-[var(--text-muted)]">
                     {tx('workbench.presenter.ai_settings', 'AI 詳細設定')}
                   </span>
@@ -2091,19 +2026,6 @@ export function ReviewWorkbench({
                     )}
                     <button
                       type="button"
-                      aria-pressed={enableWebIq}
-                      onClick={() => setEnableWebIq((v) => !v)}
-                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition ${
-                        enableWebIq
-                          ? 'bg-amber-500/15 text-amber-900 dark:text-amber-200'
-                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                      }`}
-                    >
-                      <Globe className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>{t('workbench.action.web_iq_toggle')}</span>
-                    </button>
-                    <button
-                      type="button"
                       aria-expanded={activeDrawer === 'foundry'}
                       title={t('workbench.action.foundry_settings')}
                       onClick={() => toggleDrawer('foundry')}
@@ -2135,23 +2057,6 @@ export function ReviewWorkbench({
           </div>
         )}
 
-        {/* Web IQ は外部検索のため、商談ツールを閉じていても ON の間は必ずデータ境界の注意を表示する */}
-        {enableWebIq && !(presenterMode && activeDrawer === 'foundry') && (
-          <div className="mt-3 flex flex-wrap items-start gap-2">
-            <div className="min-w-0 flex-1">{webIqNotice}</div>
-            {!presenterMode && (
-              <button
-                type="button"
-                onClick={() => setEnableWebIq(false)}
-                className={`${PILL_BASE} ${PILL_IDLE} shrink-0 py-1`}
-              >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{tx('workbench.webiq.turn_off', 'Web IQ を OFF にする')}</span>
-              </button>
-            )}
-          </div>
-        )}
-
         {activeDrawer === 'custom_reg' && (
           <div className="wb-drawer mt-3 border-t border-[var(--panel-border)] pt-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2167,11 +2072,12 @@ export function ReviewWorkbench({
                     <button
                       type="button"
                       aria-label={t('workbench.custom_reg.clear_file')}
+                      disabled={loading}
                       onClick={() => {
                         setRegulationFile(null)
                         if (regFileInputRef.current) regFileInputRef.current.value = ''
                       }}
-                      className="ml-0.5 inline-flex min-h-0 items-center hover:opacity-75"
+                      className="ml-0.5 inline-flex min-h-0 items-center hover:opacity-75 disabled:opacity-50"
                     >
                       <X className="h-3 w-3" aria-hidden="true" />
                     </button>
@@ -2185,8 +2091,11 @@ export function ReviewWorkbench({
                   ref={regFileInputRef}
                   type="file"
                   accept=".txt,.md,.docx,.pptx,.xlsx,.pdf"
-                  disabled={handoffBusy}
-                  onChange={(e) => setRegulationFile(e.target.files?.[0] ?? null)}
+                  onChange={(e) => {
+                    sampleDraftDomainIdRef.current = null
+                    setRegulationFile(e.target.files?.[0] ?? null)
+                  }}
+                  disabled={loading}
                   className="max-w-full text-xs text-[var(--text-secondary)] disabled:opacity-50"
                 />
               </div>
@@ -2195,8 +2104,11 @@ export function ReviewWorkbench({
               id={customRegId}
               rows={3}
               value={customRegulations}
-              onChange={(e) => setCustomRegulations(e.target.value)}
-              disabled={handoffBusy}
+              onChange={(e) => {
+                sampleDraftDomainIdRef.current = null
+                setCustomRegulations(e.target.value)
+              }}
+              disabled={loading}
               placeholder={t('workbench.custom_reg.placeholder')}
               className="wb-field-auto-textarea mt-2 resize-none rounded-xl border border-[var(--panel-border)] bg-[var(--panel-strong)] px-3 py-2 text-xs leading-relaxed text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-60"
             />
@@ -2222,7 +2134,7 @@ export function ReviewWorkbench({
         {presenterMode && activeDrawer === 'foundry' && (
           <div className="wb-drawer mt-3 border-t border-[var(--panel-border)] pt-3">
             <p className="text-xs font-semibold text-[var(--text-primary)]">{t('workbench.foundry.title')}</p>
-            <div className="mt-2 grid gap-3 lg:grid-cols-2">
+            <div className="mt-2 max-w-xl">
               <div className="rounded-2xl border border-[var(--panel-border)] bg-[var(--panel-strong)] p-3">
                 <div className="flex items-start gap-3">
                   <input
@@ -2264,29 +2176,6 @@ export function ReviewWorkbench({
                 ) : (
                   <p className="mt-3 text-[11px] text-[var(--text-muted)]">{t('workbench.foundry.model_hint')}</p>
                 )}
-              </div>
-              <div className="rounded-2xl border border-[var(--panel-border)] bg-[var(--panel-strong)] p-3">
-                <div className="flex items-start gap-3">
-                  <input
-                    id={webIqSwitchId}
-                    type="checkbox"
-                    role="switch"
-                    {...({ switch: '' } as Record<string, string>)}
-                    checked={enableWebIq}
-                    onChange={(e) => setEnableWebIq(e.target.checked)}
-                    aria-describedby={webIqDescId}
-                    className="mt-0.5"
-                  />
-                  <div className="min-w-0">
-                    <label htmlFor={webIqSwitchId} className="text-xs font-semibold text-[var(--text-primary)]">
-                      {t('workbench.foundry.webiq_label')}
-                    </label>
-                    <p id={webIqDescId} className="mt-0.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                      {t('workbench.foundry.webiq_desc')}
-                    </p>
-                  </div>
-                </div>
-                {enableWebIq && <div className="mt-3">{webIqNotice}</div>}
               </div>
             </div>
           </div>
@@ -2335,7 +2224,7 @@ export function ReviewWorkbench({
         aria-labelledby={tabPanelActive && selectedPack ? tabIdFor(selectedPack.id) : undefined}
         className="grid min-w-0 flex-1 grid-cols-1 gap-4 xl:h-[calc(100vh-244px)] xl:min-h-[560px] xl:flex-none xl:grid-cols-[minmax(0,1.02fr)_minmax(0,0.98fr)] xl:grid-rows-[minmax(0,1fr)]"
       >
-        {/* 左ペイン: 案件原稿・局所差分（未審査時はファイルのドラッグ＆ドロップ取込に対応） */}
+        {/* 左ペイン: 案件原稿・差分（未審査時はファイルのドラッグ＆ドロップ取込に対応） */}
         <section
           onDragEnter={handleDragEnter}
           onDragOver={handleDragOver}
@@ -2350,8 +2239,11 @@ export function ReviewWorkbench({
             <input
               type="text"
               value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              disabled={handoffBusy}
+              onChange={(e) => {
+                sampleDraftDomainIdRef.current = null
+                setTitle(e.target.value)
+              }}
+              disabled={loading}
               placeholder={selectedPack?.sample_title || t('workbench.title.placeholder')}
               aria-label={t('workbench.title.label')}
               className="min-w-0 flex-1 bg-transparent text-sm font-semibold text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-60"
@@ -2403,8 +2295,8 @@ export function ReviewWorkbench({
                   <span className="inline-flex min-w-0 items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
                     <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                     <span className="min-w-0 break-words">
-                      {t('workbench.approval.valid_badge')} · {latestValidApproval.approver_name} (rev.
-                      {latestValidApproval.approved_revision})
+                      {t('workbench.approval.valid_badge')} · {latestValidApproval.approver_name} (
+                      {t('workbench.revision_label').replace('{n}', String(latestValidApproval.approved_revision))})
                     </span>
                   </span>
                 )}
@@ -2419,7 +2311,7 @@ export function ReviewWorkbench({
                 {activeCase.apply_audit && (
                   <span className="inline-flex items-center gap-1.5 font-medium tabular-nums text-[var(--text-primary)]">
                     <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-strong)]" aria-hidden="true" />
-                    {tx('workbench.status.applied_short', '局所反映済 · 変更 {n} 行').replace(
+                    {tx('workbench.status.applied_short', '修正を反映済 · 変更 {n} 行').replace(
                       '{n}',
                       String(activeCase.apply_audit.changed_lines),
                     )}
@@ -2653,7 +2545,7 @@ export function ReviewWorkbench({
                   {activeCase.apply_audit && (
                     <>
                       <dt className="font-semibold text-[var(--text-primary)]">
-                        {tx('workbench.status.apply_breakdown', '局所反映の内訳')}
+                        {tx('workbench.status.apply_breakdown', '反映の内訳')}
                       </dt>
                       <dd className="min-w-0 break-words tabular-nums">
                         {t('workbench.audit.summary')
@@ -2670,7 +2562,8 @@ export function ReviewWorkbench({
                         {tx('workbench.status.approval_record', '承認記録')}
                       </dt>
                       <dd className="min-w-0 break-words tabular-nums">
-                        {latestValidApproval.approver_name} · rev.{latestValidApproval.approved_revision} ·{' '}
+                        {latestValidApproval.approver_name} ·{' '}
+                        {t('workbench.revision_label').replace('{n}', String(latestValidApproval.approved_revision))} ·{' '}
                         {latestValidApproval.approved_at.replace('T', ' ').slice(0, 16)}
                       </dd>
                       <dt className="font-semibold text-[var(--text-primary)]">
@@ -2715,8 +2608,8 @@ export function ReviewWorkbench({
                   <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={handleLoadSample}
-                      disabled={!selectedPack || loading || handoffBusy}
+                      onClick={() => void handleLoadSample()}
+                      disabled={!selectedPack?.sample_document.trim() || loading}
                       className={`${PILL_BASE} ${PILL_ACTIVE}`}
                     >
                       <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
@@ -2725,7 +2618,7 @@ export function ReviewWorkbench({
                     <button
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
-                      disabled={loading || handoffBusy}
+                      disabled={loading}
                       className={`${PILL_BASE} ${PILL_IDLE}`}
                     >
                       <Upload className="h-3.5 w-3.5" aria-hidden="true" />
@@ -2735,8 +2628,11 @@ export function ReviewWorkbench({
                 </div>
                 <textarea
                   value={documentText}
-                  onChange={(e) => setDocumentText(e.target.value)}
-                  disabled={handoffBusy}
+                  onChange={(e) => {
+                    sampleDraftDomainIdRef.current = null
+                    setDocumentText(e.target.value)
+                  }}
+                  disabled={loading}
                   placeholder={t('workbench.document.placeholder')}
                   aria-label={t('workbench.document.label')}
                   className="min-h-[300px] w-full flex-1 resize-none rounded-2xl border border-[var(--panel-border)] bg-[var(--panel-strong)] p-4 font-mono text-xs leading-relaxed text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-60"
@@ -3371,7 +3267,7 @@ export function ReviewWorkbench({
             </p>
           )}
 
-          {/* 下部固定アクションバー: 局所反映 + 承認 + Office 出力（原本書式維持 + 監査 4 形式） */}
+          {/* 下部固定アクションバー: 修正を反映 + 承認 + 出力（Word 変更履歴・Excel 指摘対応表 + その他の形式） */}
           {activeCase && (
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--panel-border)] px-4 py-3 sm:px-5">
               <div className="flex flex-wrap items-center gap-2">
@@ -3393,7 +3289,7 @@ export function ReviewWorkbench({
                   aria-haspopup="dialog"
                   aria-describedby={manualCustomRules.length > 0 ? approvalReminderId : undefined}
                   onClick={openApprovalDialog}
-                  disabled={applying || approving || loading || rechecking || deleting || handoffBusy}
+                  disabled={applying || approving || loading || rechecking || deleting}
                   className="inline-flex items-center gap-1.5 rounded-full border border-emerald-600/45 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-500/20 disabled:opacity-45 dark:text-emerald-300"
                 >
                   <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
@@ -3416,46 +3312,31 @@ export function ReviewWorkbench({
                 )}
               </div>
 
-              {/* 出力は主要 2 形式（原本書式 / Word 赤入れ）だけを常時表示し、監査用の他形式は「その他の形式」にまとめる */}
+              {/* 主出力は Word（変更履歴付き）と Excel 指摘対応表の 2 本。書式維持のクリーン原本・審査記録・PPTX・Markdown は「その他の形式」にまとめる */}
               <div
                 role="group"
                 aria-label={t('workbench.export.group_label')}
                 aria-busy={exportingFormat !== null}
                 className="flex flex-wrap items-center gap-1.5"
               >
-                {canExportOriginal && (
-                  <button
-                    type="button"
-                    disabled={exportDisabled}
-                    onClick={() => void handleExport('original')}
-                    className={primaryExportButtonClass}
-                  >
-                    <BadgeCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>{t('workbench.export.original_button').replace('{ext}', originalExtLabel)}</span>
-                  </button>
-                )}
-                {binaryUnavailableNote && (
-                  <button
-                    type="button"
-                    aria-expanded={showBinaryNote}
-                    aria-controls={binaryNoteId}
-                    title={binaryUnavailableNote}
-                    onClick={() => setBinaryNoteCaseId(showBinaryNote ? null : (activeCase?.case_id ?? null))}
-                    className="inline-flex items-center gap-1 rounded-full border border-dashed border-[var(--panel-border)] px-2.5 py-1.5 text-[11px] text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
-                  >
-                    <Info className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span>{t('workbench.export.original_unavailable')}</span>
-                  </button>
-                )}
                 <button
                   type="button"
                   disabled={exportDisabled}
                   onClick={() => void handleExport('docx_redline')}
                   title={t('workbench.export.redline_hint')}
-                  className={canExportOriginal ? exportButtonClass : primaryExportButtonClass}
+                  className={primaryExportButtonClass}
                 >
                   <FileDiff className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" aria-hidden="true" />
                   <span>{t('workbench.export.redline_button')}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={exportDisabled}
+                  onClick={() => void handleExport('xlsx')}
+                  className={exportButtonClass}
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                  <span>{t('workbench.export.xlsx_button')}</span>
                 </button>
                 <div ref={exportMenu.containerRef} onBlur={exportMenu.handleBlur} className="relative">
                   <button
@@ -3480,15 +3361,34 @@ export function ReviewWorkbench({
                       aria-label={tx('workbench.export.more_label', 'その他の出力形式')}
                       className={`${MENU_PANEL} bottom-full right-0 mb-1.5`}
                     >
-                      <button
-                        type="button"
-                        disabled={exportDisabled}
-                        onClick={() => runExportFromMenu('xlsx')}
-                        className={MENU_ITEM}
-                      >
-                        <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                        <span>{tx('workbench.export.more_xlsx', 'Excel 指摘対応表')}</span>
-                      </button>
+                      {canExportOriginal && (
+                        <button
+                          type="button"
+                          disabled={exportDisabled}
+                          onClick={() => runExportFromMenu('original')}
+                          className={MENU_ITEM}
+                        >
+                          <BadgeCheck className="h-3.5 w-3.5 shrink-0 text-[var(--accent-strong)]" aria-hidden="true" />
+                          <span>{t('workbench.export.original_button').replace('{ext}', originalExtLabel)}</span>
+                        </button>
+                      )}
+                      {/* 原本を保管できなかった理由は、書式維持出力の代わりにここで開閉して示す */}
+                      {binaryUnavailableNote && (
+                        <button
+                          type="button"
+                          aria-expanded={showBinaryNote}
+                          aria-controls={binaryNoteId}
+                          title={binaryUnavailableNote}
+                          onClick={() => setBinaryNoteCaseId(showBinaryNote ? null : (activeCase?.case_id ?? null))}
+                          className={`${MENU_ITEM} text-[var(--text-muted)]`}
+                        >
+                          <Info className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>{t('workbench.export.original_unavailable')}</span>
+                        </button>
+                      )}
+                      {(canExportOriginal || binaryUnavailableNote) && (
+                        <hr className="my-1 border-[var(--panel-border)]" />
+                      )}
                       <button
                         type="button"
                         disabled={exportDisabled}

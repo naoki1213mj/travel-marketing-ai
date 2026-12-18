@@ -179,7 +179,10 @@ export function WorkbenchApprovalDialog({
           )}
           <dl className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-5">
             {[
-              { label: t('workbench.approval.audit_revision'), value: `rev.${activeCase.revision}` },
+              {
+                label: t('workbench.approval.audit_revision'),
+                value: t('workbench.revision_label').replace('{n}', String(activeCase.revision)),
+              },
               { label: t('workbench.approval.audit_pack'), value: `v${activeCase.pack_version}` },
               { label: t('workbench.count.accepted'), value: String(counts.accepted) },
               { label: t('workbench.count.rejected'), value: String(counts.rejected) },
