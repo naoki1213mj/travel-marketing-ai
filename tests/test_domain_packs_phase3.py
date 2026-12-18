@@ -20,13 +20,13 @@ from src.workbench import evaluate_document_deterministic
 _PACKS_DIR = Path(__file__).resolve().parents[1] / "src" / "domain_packs" / "packs"
 _GOLDEN_PATH = Path(__file__).resolve().parents[1] / "src" / "domain_packs" / "benchmarks" / "golden_cases.json"
 _EXPECTED_ORDER = [
-    "proposal_review",
-    "retail_cpg",
-    "manufacturing",
-    "travel",
-    "insurance_fin",
     "real_estate",
     "legal_regulatory",
+    "retail_cpg",
+    "manufacturing",
+    "insurance_fin",
+    "travel",
+    "proposal_review",
 ]
 
 

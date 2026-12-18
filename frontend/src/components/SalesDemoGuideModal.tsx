@@ -17,7 +17,7 @@ import {
 } from '../lib/top-layer-dialog'
 import type { DomainPackSummary } from '../lib/workbench-client'
 
-type ShareView = 'focus' | 'presenter'
+type ShareView = 'customer' | 'admin'
 type StepKey = 'pain' | 'redline' | 'office' | 'closing'
 type CopyState = 'idle' | 'copied' | 'failed'
 
@@ -44,10 +44,8 @@ interface SalesDemoGuideModalProps {
   onStartDemo: (domainId: string) => void
   /** 利用可能な Domain Pack。読込中・取得失敗（空）や未公開の業種では「今すぐ開始」を無効化する */
   domains?: DomainPackSummary[]
-  /** 最初に表示する業種（既定: 先頭の業種） */
+  /** 最初に表示する業種（既定: 先頭の重点業種） */
   initialDomainId?: string
-  /** 呼び出し側の処理中（正式審査の引き継ぎなど）で、今はデモを開始できない */
-  startBlocked?: boolean
 }
 
 const CLOSED_BY_ANY = { closedby: 'any' } as Record<string, string>
@@ -60,21 +58,21 @@ const DEMO_STEPS: readonly DemoStep[] = [
     time: '0:00',
     duration: 'PT0S',
     title: 'Before の痛み',
-    action: '「サンプルで体験」で原稿を表示（匿名化済みの顧客原稿をドロップしても可）',
+    action: '「この業種のデモを今すぐ開始」で原稿を表示（匿名化済みの顧客原稿をドロップしても可）',
   },
   {
     key: 'redline',
     time: '0:45',
     duration: 'PT45S',
     title: '根拠付き赤入れ',
-    action: '「審査を実行」→「ビジュアル赤入れ」で指摘をクリックし、根拠条文を見せる',
+    action: '「審査を実行」→ 赤入れビューで指摘をクリックし、根拠条文を見せる（通常画面の「サンプルで体験」なら 1 クリックで審査まで完了）',
   },
   {
     key: 'office',
     time: '1:45',
     duration: 'PT1M45S',
     title: 'Word 変更履歴＆原本維持',
-    action: '「採用」→「採用分のみ局所反映」→「Word赤入れ」または「原本書式で出力」',
+    action: '「採用」→「採用した修正を反映」→「Word で出力（変更履歴付き）」と「Excel 指摘対応表」',
   },
   {
     key: 'closing',
@@ -86,81 +84,6 @@ const DEMO_STEPS: readonly DemoStep[] = [
 ]
 
 const INDUSTRY_SCRIPTS: readonly IndustryScript[] = [
-  {
-    id: 'proposal_review',
-    label: '営業提案・見積り',
-    accent: '#0f6cbd',
-    persona: 'SE・ソリューションアーキテクト・営業マネージャー',
-    talk: {
-      pain: '提案書・見積りの最終チェックはベテラン SE の目視頼みです。旧製品名や「完全閉域」「GA 済み」といった過大表現、Fabric 常時稼働コストの記載漏れが提出直前に見つかり、差し戻しのたびに 1 案件 2〜3 時間が消えています。',
-      redline:
-        'サンプル提案書で審査を実行します。旧名称「Azure AI Foundry」、外部 Ingress なのに「完全閉域」、根拠のない ROI 断言、Preview 機能の GA 表現が根拠条文付きで赤入れされます。断定できない箇所は「要根拠確認」で保留し、AI が勝手に OK を出さない点を見せてください。',
-      office:
-        '採用した指摘だけを局所反映し、Word 変更履歴（赤入れ）で出力します。PowerPoint / Word の原本はレイアウトを崩さず該当箇所だけが書き換わります。「4 週間 PoC は Fabric なしで」という顧客の変更依頼も、該当セクションだけ差分更新できます。',
-      closing:
-        '「御社の過去提案書 20〜50 件を PoC 評価センターに入れ、見逃し率と誤検知率を実測しましょう。4 週間で審査時間と差し戻し件数の変化を数字で確認できます。」',
-    },
-  },
-  {
-    id: 'retail_cpg',
-    label: '小売・EC',
-    accent: '#0d9488',
-    persona: '商品企画・販促・EC 運用・広告審査担当',
-    talk: {
-      pain: '店頭 POP や EC 商品ページの表現チェックは法務の手作業です。「業界No.1」「シミが消える」といった景表法・薬機法リスクがセール直前に見つかり、差し替え印刷とページ修正が発生しています。',
-      redline:
-        'UV 美容液の POP 原稿で審査を実行します。根拠のない最上級表現、化粧品の医薬品的効能、裏付け確認前の「効能評価試験済」、根拠期間のない二重価格や「今だけ」表記が条文付きで赤入れされます。',
-      office:
-        '粗利方針に合わせた「全店30%OFF」→「対象12店舗・15%OFF」の変更だけを局所反映し、他の商品説明には一切触れません。Excel 指摘対応表で法務と販促の確認記録も残せます。',
-      closing:
-        '「過去に差し戻しになった POP・LP を 20〜50 件ご用意ください。PoC 評価センターで検出率を測り、4 週間で繁忙期前の審査リードタイム短縮を検証します。」',
-    },
-  },
-  {
-    id: 'manufacturing',
-    label: '製造業 B2B',
-    accent: '#b45309',
-    persona: 'B2B 技術営業・製品企画・品質保証・輸出管理担当',
-    talk: {
-      pain: '技術営業の提案書・仕様書は、品質保証と輸出管理の二重チェック待ちでなかなか出せません。「故障ゼロ」「メンテナンス完全不要」「各国規格に適合済み」といった断言が、契約後のクレームや該非判定漏れの火種になります。',
-      redline:
-        'エッジ制御装置の提案書で審査を実行します。算定根拠のない環境負荷ゼロ断言、絶対保証表現、該非判定・安全規格の未確認断言、未承認スペックの「旧型比◯倍」が根拠付きで赤入れされます。',
-      office:
-        '価格改定と環境表現だけを反映し、顧客固有の工場導入スケジュール欄は一切変更しません。Word / Excel の原本書式を保ったまま出力し、誰がどの版を承認したかを承認ハッシュで追跡できます。',
-      closing:
-        '「過去の提案書・仕様書 20〜50 件で、品質保証部門の指摘と AI の指摘を突き合わせましょう。4 週間で一次チェックをどこまで任せられるかを実測します。」',
-    },
-  },
-  {
-    id: 'travel',
-    label: '旅行・観光',
-    accent: '#2563eb',
-    persona: '旅行商品企画・マーケティング・法務審査担当',
-    talk: {
-      pain: 'ツアー企画書や広告の旅行業法・景表法チェックは属人的です。「最安値」「絶対安全」「子ども無料」のような条件抜けの表現が、昨年版の流用で毎シーズン紛れ込みます。',
-      redline:
-        '沖縄ファミリーツアー企画書で審査を実行します。根拠のない最上級・価格断定、安全性の絶対保証、条件や期日のない「今だけ」「子ども無料」、調査条件のない満足度訴求が条文付きで赤入れされます。',
-      office:
-        '広告予算 500万円→350万円の変更も、旅行条件や確認済みの価格箇所には触れず該当部分だけ差分更新します。制作パイプラインで作った企画書も「正式審査へ送る」でそのまま審査できます。',
-      closing:
-        '「昨シーズンの企画書・広告 20〜50 件で PoC 評価センターを回し、法務確認の工数を 4 週間で実測しましょう。」',
-    },
-  },
-  {
-    id: 'insurance_fin',
-    label: '保険・金融',
-    accent: '#7c3aed',
-    persona: '保険商品企画・募集文書審査・コンプライアンス・代理店指導担当',
-    talk: {
-      pain: '募集文書・パンフレットの審査はコンプライアンス部門の目視で数日待ちです。「元本保証」「実質タダ」のような断定的表現や為替リスク注記の漏れは、検査や代理店指導で最も重い指摘になります。',
-      redline:
-        '米ドル建て終身保険のパンフレットで審査を実行します。運用成果を確実視させる断定、免責条件を隠す表現、根拠のない他社比較、解約返戻金の誤認表現、管理番号の仮表記が根拠付きで赤入れされます。判断材料が足りない箇所は「要根拠確認」で人の判断へ回します。',
-      office:
-        '断定表現と為替リスク注記だけを修正し、引受保険会社名や保険料例の数値欄は一切変更しません。承認履歴は改ざん検知ハッシュ付きで監査証跡に残ります。',
-      closing:
-        '「過去の募集文書 20〜50 件と審査部の指摘記録で PoC 評価センターを回し、4 週間で一次審査の網羅率と所要日数を比較しましょう。」',
-    },
-  },
   {
     id: 'real_estate',
     label: '不動産',
@@ -186,9 +109,84 @@ const INDUSTRY_SCRIPTS: readonly IndustryScript[] = [
       redline:
         '会員サービス利用規約・プライバシーポリシーの改定ドラフトで審査を実行します。消費者契約法で無効となる全部免責条項、個人情報保護法の包括的な利用目的・同意のない第三者提供、特定商取引法に触れる解約方法の制限、旧法令名称が根拠付きで赤入れされます。指摘カードには e-Gov 法令 API v2 で照合した公式条文（本則条文・施行日）が参照情報として付き、確認できなかった条文は「指定条文未確認」と明示されます。送るのは法令 ID だけで原稿本文は送信しません。',
       office:
-        '採用した条項だけを局所反映し、Word 変更履歴（赤入れ＋根拠コメント）で出力します。会費・最低利用期間などの数値と条番号は一切変えません。承認は SHA-256 ハッシュ連鎖で記録し、承認後に 1 件でも変えると自動で失効するので、改定履歴の監査にそのまま使えます。',
+        '採用した条項だけを反映し、Word 変更履歴（赤入れ＋根拠コメント）で出力します。会費・最低利用期間などの数値と条番号は一切変えません。承認は SHA-256 ハッシュ連鎖で記録し、承認後に 1 件でも変えると自動で失効するので、改定履歴の監査にそのまま使えます。',
       closing:
         '「過去の規約・約款・例規の改定案 20〜50 件と法務の指摘記録で PoC 評価センターを回し、4 週間で一次チェックの見逃し率と条文確認の工数を実測しましょう。」',
+    },
+  },
+  {
+    id: 'retail_cpg',
+    label: '小売・EC',
+    accent: '#0d9488',
+    persona: '商品企画・販促・EC 運用・広告審査担当',
+    talk: {
+      pain: '店頭 POP や EC 商品ページの表現チェックは法務の手作業です。「業界No.1」「シミが消える」といった景表法・薬機法リスクがセール直前に見つかり、差し替え印刷とページ修正が発生しています。',
+      redline:
+        'UV 美容液の POP 原稿で審査を実行します。根拠のない最上級表現、化粧品の医薬品的効能、裏付け確認前の「効能評価試験済」、根拠期間のない二重価格や「今だけ」表記が条文付きで赤入れされます。',
+      office:
+        '粗利方針に合わせた「全店30%OFF」→「対象12店舗・15%OFF」の変更だけを反映し、他の商品説明には一切触れません。Excel 指摘対応表で法務と販促の確認記録も残せます。',
+      closing:
+        '「過去に差し戻しになった POP・LP を 20〜50 件ご用意ください。PoC 評価センターで検出率を測り、4 週間で繁忙期前の審査リードタイム短縮を検証します。」',
+    },
+  },
+  {
+    id: 'manufacturing',
+    label: '製造業 B2B',
+    accent: '#b45309',
+    persona: 'B2B 技術営業・製品企画・品質保証・輸出管理担当',
+    talk: {
+      pain: '技術営業の提案書・仕様書は、品質保証と輸出管理の二重チェック待ちでなかなか出せません。「故障ゼロ」「メンテナンス完全不要」「各国規格に適合済み」といった断言が、契約後のクレームや該非判定漏れの火種になります。',
+      redline:
+        'エッジ制御装置の提案書で審査を実行します。算定根拠のない環境負荷ゼロ断言、絶対保証表現、該非判定・安全規格の未確認断言、未承認スペックの「旧型比◯倍」が根拠付きで赤入れされます。',
+      office:
+        '価格改定と環境表現だけを反映し、顧客固有の工場導入スケジュール欄は一切変更しません。Word / Excel の原本書式を保ったまま出力し、誰がどの版を承認したかを承認ハッシュで追跡できます。',
+      closing:
+        '「過去の提案書・仕様書 20〜50 件で、品質保証部門の指摘と AI の指摘を突き合わせましょう。4 週間で一次チェックをどこまで任せられるかを実測します。」',
+    },
+  },
+  {
+    id: 'insurance_fin',
+    label: '保険・金融',
+    accent: '#7c3aed',
+    persona: '保険商品企画・募集文書審査・コンプライアンス・代理店指導担当',
+    talk: {
+      pain: '募集文書・パンフレットの審査はコンプライアンス部門の目視で数日待ちです。「元本保証」「実質タダ」のような断定的表現や為替リスク注記の漏れは、検査や代理店指導で最も重い指摘になります。',
+      redline:
+        '米ドル建て終身保険のパンフレットで審査を実行します。運用成果を確実視させる断定、免責条件を隠す表現、根拠のない他社比較、解約返戻金の誤認表現、管理番号の仮表記が根拠付きで赤入れされます。判断材料が足りない箇所は「要根拠確認」で人の判断へ回します。',
+      office:
+        '断定表現と為替リスク注記だけを修正し、引受保険会社名や保険料例の数値欄は一切変更しません。承認履歴は改ざん検知ハッシュ付きで監査証跡に残ります。',
+      closing:
+        '「過去の募集文書 20〜50 件と審査部の指摘記録で PoC 評価センターを回し、4 週間で一次審査の網羅率と所要日数を比較しましょう。」',
+    },
+  },
+  {
+    id: 'travel',
+    label: '旅行・観光',
+    accent: '#2563eb',
+    persona: '旅行商品企画・マーケティング・法務審査担当',
+    talk: {
+      pain: 'ツアー企画書や広告の旅行業法・景表法チェックは属人的です。「最安値」「絶対安全」「子ども無料」のような条件抜けの表現が、昨年版の流用で毎シーズン紛れ込みます。',
+      redline:
+        '沖縄ファミリーツアー企画書で審査を実行します。根拠のない最上級・価格断定、安全性の絶対保証、条件や期日のない「今だけ」「子ども無料」、調査条件のない満足度訴求が条文付きで赤入れされます。',
+      office:
+        '広告予算 500万円→350万円の変更も、旅行条件や確認済みの価格箇所には触れず該当部分だけ差分更新します。Word 変更履歴と Excel 指摘対応表で、法務確認の記録もそのまま残せます。',
+      closing:
+        '「昨シーズンの企画書・広告 20〜50 件で PoC 評価センターを回し、法務確認の工数を 4 週間で実測しましょう。」',
+    },
+  },
+  {
+    id: 'proposal_review',
+    label: '社内提案書テンプレート',
+    accent: '#0f6cbd',
+    persona: 'SE・ソリューションアーキテクト・営業マネージャー',
+    talk: {
+      pain: '提案書・見積りの最終チェックはベテラン SE の目視頼みです。旧製品名や「完全閉域」「GA 済み」といった過大表現、Fabric 常時稼働コストの記載漏れが提出直前に見つかり、差し戻しのたびに 1 案件 2〜3 時間が消えています。',
+      redline:
+        'サンプル提案書で審査を実行します。旧名称「Azure AI Foundry」、外部 Ingress なのに「完全閉域」、根拠のない ROI 断言、Preview 機能の GA 表現が根拠条文付きで赤入れされます。断定できない箇所は「要根拠確認」で保留し、AI が勝手に OK を出さない点を見せてください。',
+      office:
+        '採用した指摘だけを反映し、Word 変更履歴（赤入れ）で出力します。PowerPoint / Word の原本はレイアウトを崩さず該当箇所だけが書き換わります。「4 週間 PoC は Fabric なしで」という顧客の変更依頼も、該当セクションだけ差分更新できます。',
+      closing:
+        '「御社の過去提案書 20〜50 件を PoC 評価センターに入れ、見逃し率と誤検知率を実測しましょう。4 週間で審査時間と差し戻し件数の変化を数字で確認できます。」',
     },
   },
 ]
@@ -197,7 +195,7 @@ const FAQ_ITEMS: readonly { question: string; answer: string }[] = [
   {
     question: '「Microsoft 365 Copilot（Word / Copilot Studio）でも同じことができないの？」',
     answer:
-      '日常の下書きや要約は Microsoft 365 Copilot が最適で、本ワークベンチは競合ではなく「対外公開前の公式審査・赤入れ・監査承認」を担う補完関係です。Copilot Studio でも定型フローは組めますが、本ワークベンチは ①決定的ルール・計算検証・e-Gov 公式法令（本則条文・施行日参照）と画像ページ等の審査対象外表示を最初から統合し、②全文再生成せず OOXML レベルで原本書式を保った局所パッチと Word 変更履歴（赤入れ＋コメント）を出力、③1 件ずつの採否と SHA-256 承認ハッシュ（変更時自動失効）、過去 20〜50 件の PoC 定量評価まで一貫統制できる点が違いです。なお任意の AI 文脈補助は確率的な補助指摘として人の確認前提で扱います。',
+      '日常の下書きや要約は Microsoft 365 Copilot が最適で、本ワークベンチは競合ではなく「対外公開前の公式審査・赤入れ・監査承認」を担う補完関係です。Copilot Studio でも定型フローは組めますが、本ワークベンチは ①決定的ルール・計算検証・e-Gov 公式法令（本則条文・施行日参照）と画像ページ等の審査対象外表示を最初から統合し、②全文再生成せず OOXML レベルで原本書式を保った局所パッチと Word 変更履歴（赤入れ＋コメント）を出力、③1 件ずつの採否と SHA-256 承認ハッシュ（変更時自動失効）、過去 20〜50 件の PoC 定量評価まで一貫統制できる点が違いです。なお任意の AI 言い換え・文脈チェックは確率的な補助指摘として人の確認前提で扱います。',
   },
   {
     question: '「AI が勝手に『適法』と判断しない？」',
@@ -207,7 +205,7 @@ const FAQ_ITEMS: readonly { question: string; answer: string }[] = [
   {
     question: '「機密文書をクラウドに上げても大丈夫？」',
     answer:
-      '本番推奨構成は Japan East リージョンの閉域構成（Private Endpoint・VNet 統合）です。「案件を削除」でアプリと API から即座に削除され、保管した原本ファイルも現行参照から消去されます。なお、本番で Blob の論理削除・バージョン管理や Cosmos DB のバックアップを有効化する場合は、保持ポリシー（旧バージョンはライフサイクル管理ルールを設定しない限り残存）に従って管理されます。外部検索の Web IQ 法改正照会は既定で OFF で、ON にしても原稿本文は送信しません。なお、このデモ環境は検証用のため、機密原稿ではなくサンプルか匿名化済みの原稿をお使いください。',
+      '本番推奨構成は Japan East リージョンの閉域構成（Private Endpoint・VNet 統合）です。「案件を削除」でアプリと API から即座に削除され、保管した原本ファイルも現行参照から消去されます。なお、本番で Blob の論理削除・バージョン管理や Cosmos DB のバックアップを有効化する場合は、保持ポリシー（旧バージョンはライフサイクル管理ルールを設定しない限り残存）に従って管理されます。審査ワークベンチは外部 Web 検索を使わず、原稿本文を外部検索へ送信しません（e-Gov 法令照合で送るのは法令 ID だけです）。なお、このデモ環境は検証用のため、機密原稿ではなくサンプルか匿名化済みの原稿をお使いください。',
   },
   {
     question: '「精度は本当に出るの？」',
@@ -218,14 +216,14 @@ const FAQ_ITEMS: readonly { question: string; answer: string }[] = [
 
 const SHARE_VIEWS: readonly { id: ShareView; label: string; hint: string; copyLabel: string }[] = [
   {
-    id: 'focus',
+    id: 'customer',
     label: '顧客・現場向け（日常ビュー）',
-    hint: '審査ワークベンチだけを開き、商談用ツールは表示しません。',
+    hint: '審査ワークベンチだけを開き、管理・提案ツールは表示しません。',
     copyLabel: '顧客共有用 URL をコピー',
   },
   {
-    id: 'presenter',
-    label: 'SE・商談向け（全ツール）',
+    id: 'admin',
+    label: 'SE・管理者向け（全ツール）',
     hint: '業種切替タブ・Pack Studio・PoC 評価・ROI・AI 詳細設定まで表示します。',
     copyLabel: 'SE 用 URL をコピー',
   },
@@ -235,12 +233,25 @@ function scriptFor(domainId: string | undefined): IndustryScript {
   return INDUSTRY_SCRIPTS.find((script) => script.id === domainId) ?? INDUSTRY_SCRIPTS[0]
 }
 
-function buildShareUrl(domainId: string, view: ShareView): string {
+function baseAppUrl(): URL {
   const url = new URL(window.location.href)
   url.search = ''
   url.hash = ''
+  return url
+}
+
+/** 顧客向けは業種だけを指定したクリーンな日常ビュー、SE・管理者向けは ?admin=1 を付ける */
+function buildShareUrl(domainId: string, view: ShareView): string {
+  const url = baseAppUrl()
   url.searchParams.set('domain', domainId)
-  url.searchParams.set(view, '1')
+  if (view === 'admin') url.searchParams.set('admin', '1')
+  return url.toString()
+}
+
+/** 旅行企画の Microsoft 4IQ マルチエージェント ショーケース（審査ワークベンチとは独立した URL） */
+function buildShowcaseUrl(): string {
+  const url = baseAppUrl()
+  url.searchParams.set('mode', 'showcase')
   return url.toString()
 }
 
@@ -255,7 +266,6 @@ export function SalesDemoGuideModal({
   onStartDemo,
   domains,
   initialDomainId,
-  startBlocked = false,
 }: SalesDemoGuideModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const headingRef = useRef<HTMLHeadingElement>(null)
@@ -275,7 +285,7 @@ export function SalesDemoGuideModal({
   const startHintId = `${baseId}-start-hint`
 
   const [selectedId, setSelectedId] = useState(() => scriptFor(initialDomainId).id)
-  const [shareView, setShareView] = useState<ShareView>('focus')
+  const [shareView, setShareView] = useState<ShareView>('customer')
   const [copyState, setCopyState] = useState<CopyState>('idle')
 
   // 開き直すたびに、表示中の Pack の業種と既定の共有ビューへ戻す
@@ -284,7 +294,7 @@ export function SalesDemoGuideModal({
     setWasOpen(open)
     if (open) {
       setSelectedId(scriptFor(initialDomainId).id)
-      setShareView('focus')
+      setShareView('customer')
       setCopyState('idle')
     }
   }
@@ -318,16 +328,16 @@ export function SalesDemoGuideModal({
   // 業務パックの一覧が読込中・取得失敗（空）の間や、選んだ業種が未公開のときはデモを開始させない
   const availableDomainIds = (domains ?? []).map((d) => d.id)
   const packAvailable = availableDomainIds.includes(script.id)
-  const startDisabled = !packAvailable || startBlocked
-  const startHint = startBlocked
-    ? '正式審査の引き継ぎを処理中です。完了後に開始できます。'
-    : availableDomainIds.length === 0
+  const startDisabled = !packAvailable
+  const startHint =
+    availableDomainIds.length === 0
       ? '業務パックを読み込み中です…'
       : !packAvailable
         ? `選択した業種パックが利用できません。この環境には ${script.label} の Domain Pack が公開されていません。`
         : ''
   const shareOption = SHARE_VIEWS.find((view) => view.id === shareView) ?? SHARE_VIEWS[0]
   const shareUrl = buildShareUrl(script.id, shareView)
+  const showcaseUrl = buildShowcaseUrl()
 
   const handleCancel = (event: SyntheticEvent<HTMLDialogElement>) => {
     // 退場アニメーションをネイティブに扱えないブラウザでは Esc も同じアニメーション付きクローズへ流す
@@ -561,6 +571,18 @@ export function SalesDemoGuideModal({
                 : copyState === 'failed'
                   ? 'クリップボードにコピーできませんでした。URL を選択したので Ctrl+C（⌘+C）でコピーしてください。'
                   : ''}
+            </p>
+            <p className="mt-2 border-t border-[var(--panel-border)] pt-2 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+              旅行企画の Microsoft 4IQ マルチエージェント ショーケースは、審査ワークベンチとは別の URL（
+              <code className="font-mono">?mode=showcase</code>）で案内します。{' '}
+              <a
+                href={showcaseUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-semibold text-[var(--accent-strong)] underline underline-offset-2"
+              >
+                4IQ ショーケースを開く ↗
+              </a>
             </p>
           </section>
 

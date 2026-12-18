@@ -118,7 +118,9 @@ describe('AzureArchitectureModal', () => {
 
     render(<AzureArchitectureModal open onClose={vi.fn()} appMode="workbench" />)
     expect(screen.getByRole('button', { name: '根拠付き審査・原本修正' })).toHaveAttribute('aria-pressed', 'true')
-    expect(document.querySelectorAll('.arch-steps li')).toHaveLength(5)
+    // 判定に使わない Foundry IQ 事前照会は審査フローから外したため 4 ステップ
+    expect(document.querySelectorAll('.arch-steps li')).toHaveLength(4)
+    expect(screen.queryByRole('button', { name: /Foundry IQ に事前照会/ })).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: '全体' }))
     expect(screen.getByRole('button', { name: '全体' })).toHaveAttribute('aria-pressed', 'true')
@@ -173,10 +175,13 @@ describe('AzureArchitectureModal', () => {
     expect(document.querySelector('line[data-link="models-webiq"]')).toHaveClass('arch-line--optional')
 
     const linkMarks = Array.from(document.querySelectorAll('.arch-step-marks:not(.arch-step-marks--node)'))
-    expect(linkMarks.map((mark) => mark.textContent)).toContain('15')
+    // 投入（1）とダウンロード（4）が同じ利用者 → APIM 経路を通る
+    expect(linkMarks.map((mark) => mark.textContent)).toContain('14')
+    // 審査フローは原稿を Foundry IQ へ送らないため、その経路は強調しない
+    expect(document.querySelector('line[data-link="aca-foundryIq"]')).not.toHaveClass('arch-line--on')
 
-    fireEvent.mouseEnter(screen.getByRole('button', { name: /Foundry IQ に事前照会/ }))
-    expect(document.querySelector('line[data-link="aca-foundryIq"]')).toHaveClass('arch-line--on')
+    fireEvent.mouseEnter(screen.getByRole('button', { name: /1 件ずつ採否を決め、原本へ修正を反映/ }))
+    expect(document.querySelector('line[data-link="aca-cosmos"]')).toHaveClass('arch-line--on')
     expect(userToApim).toHaveClass('arch-line--muted')
   })
 
@@ -218,7 +223,9 @@ describe('AzureArchitectureModal', () => {
 
   it('opens the step target detail and shows the demo difference in the production view', () => {
     render(<AzureArchitectureModal open onClose={vi.fn()} appMode="workbench" />)
-    fireEvent.click(screen.getByRole('button', { name: /Foundry IQ に事前照会/ }))
+    // Foundry IQ を使うのは 4IQ 生成パイプラインの規制チェックだけ
+    fireEvent.click(screen.getByRole('button', { name: '生成パイプライン (4IQ)' }))
+    fireEvent.click(screen.getByRole('button', { name: /Foundry IQ で規制チェックし、企画書を修正/ }))
     expect(screen.getByRole('dialog', { name: 'Foundry IQ' })).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: '本番推奨構成（Japan East・閉域）' }))
@@ -308,11 +315,11 @@ describe('AzureArchitectureModal', () => {
     render(<AzureArchitectureModal open onClose={vi.fn()} appMode="workbench" />)
     const section = screen.getByRole('region', { name: 'データ境界と守り方' })
     expect(
-      within(section).getByText(/AI 文脈補助と Web IQ を OFF にしても、SEARCH_ENDPOINT が構成されていれば Foundry IQ の事前照会/),
+      within(section).getByText(/審査ワークベンチの決定的審査.*原稿本文や持ち込み規程を Foundry IQ や外部 AI へ一切送信しません/),
     ).toBeInTheDocument()
-    expect(within(section).getByText(/Web IQ は Microsoft DPA の対象外です/)).toBeInTheDocument()
+    expect(within(section).getByText(/Web IQ（外部検索）は審査ワークベンチの UI からは無効化されています/)).toBeInTheDocument()
     const table = within(section).getByRole('table')
-    for (const data of ['Office 原本', '原稿・独自規程・採否', '原稿先頭160字＋Pack名', '原稿・規程の一部', 'Pack名・規制カテゴリのみ', 'M365情報']) {
+    for (const data of ['Office 原本', '原稿・独自規程・採否', '規制検索クエリ（4IQ ショーケースのみ）', '原稿・規程の一部', 'Pack名・規制カテゴリのみ', 'M365情報']) {
       expect(within(table).getByRole('rowheader', { name: data })).toBeInTheDocument()
     }
   })
@@ -371,7 +378,7 @@ describe('AzureArchitectureModal', () => {
     )
     expect(getNode('cosmos')).toHaveTextContent('原本≦1.5MB')
     const settings = screen.getByRole('region', { name: 'このデモの構成状態' })
-    expect(within(settings).getByText('Foundry IQ 事前照会').nextElementSibling).toHaveTextContent('構成済み')
+    expect(within(settings).getByText('Foundry IQ（4IQ ショーケース用）').nextElementSibling).toHaveTextContent('構成済み')
     expect(within(settings).getByText('Microsoft Fabric').nextElementSibling).toHaveTextContent('未構成')
     expect(within(settings).getByText('任意（匿名デモ利用可）')).toBeInTheDocument()
 

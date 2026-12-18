@@ -1,7 +1,7 @@
 """既存資料持ち込み型「根拠付き審査・差分修正ワークベンチ」のコアエンジン。
 
 - 多形式ファイル抽出 (.txt / .md / .docx / .pptx / .xlsx / .pdf) と審査カバレッジの明示
-- 判定前グラウンディング（Pack 規程 + 顧客独自規程 + 任意で Foundry IQ）
+- 判定前グラウンディング（Pack 規程 + 顧客独自規程 + 任意で Web IQ / AI 文脈審査、e-Gov 法令条文の照合）
 - 全角・互換文字の NFKC 正規化照合（原文オフセットへ写像して局所パッチの精度を維持）
 - 構造化指摘 (ReviewFinding) の生成と 1 件単位の採否管理
 - 全文再生成を行わない決定的・局所差分パッチ適用と修正版の非破壊再検査
@@ -141,8 +141,8 @@ class ApprovalRecord(BaseModel):
 class EvidenceSourceRecord(BaseModel):
     """判定前に参照した根拠ソースの記録。
 
-    `source` の既知値: pack_rule / custom_regulation / foundry_iq / web_iq / foundry_llm / egov_law
-    （過去に保存した案件との互換性のため文字列のまま受け付ける）。
+    `source` の既知値: pack_rule / custom_regulation / web_iq / foundry_llm / egov_law
+    （過去に保存した案件との互換性のため文字列のまま受け付ける。旧 `foundry_iq` は新規審査では記録しない）。
     """
 
     source: str
@@ -258,6 +258,16 @@ class RecheckSummary(BaseModel):
     checked_at: str
 
 
+def is_decorative_legacy_evidence(source: EvidenceSourceRecord) -> bool:
+    """旧バージョンで保存された判定未使用の飾り Foundry IQ 事前照会レコードかを判定する。"""
+    return source.source == "foundry_iq" and not source.used_in_verdict
+
+
+def visible_evidence_sources(sources: list[EvidenceSourceRecord]) -> list[EvidenceSourceRecord]:
+    """公開レスポンスおよび帳票出力に含める根拠ソース一覧（旧飾り Foundry IQ を除外）を返す。"""
+    return [src for src in sources if not is_decorative_legacy_evidence(src)]
+
+
 class ReviewCase(BaseModel):
     """案件中心の審査・修正ケース。
 
@@ -296,10 +306,15 @@ class ReviewCase(BaseModel):
     updated_at: str
 
     def public_dict(self) -> dict[str, object]:
-        """owner_id と Pack スナップショット本体を除いた API レスポンス用辞書を返す。"""
+        """owner_id と Pack スナップショット本体を除いた API レスポンス用辞書を返す。
+
+        旧案件に保存済みの飾り Foundry IQ 事前照会レコード（`source == "foundry_iq"` かつ
+        `used_in_verdict == False`）は、承認ハッシュ連鎖を壊さず公開レスポンスからのみ除外する。
+        """
         data = self.model_dump()
         data.pop("owner_id", None)
         data["pack_snapshot_recorded"] = data.pop("pack_snapshot", None) is not None
+        data["evidence_sources"] = [src.model_dump() for src in visible_evidence_sources(self.evidence_sources)]
         chain_ok, chain_msg = verify_approval_chain(self)
         data["approval_chain_valid"] = chain_ok
         data["approval_chain_message"] = chain_msg
@@ -1136,67 +1151,6 @@ def _evaluate_custom_regulations(
 # ---------------------------------------------------------------------------
 
 
-async def _prefetch_foundry_iq_for_pack(pack: DomainPack, document: str) -> EvidenceSourceRecord:
-    """判定前に Pack 指定の Foundry IQ ナレッジベースを照会し、実接続かフォールバックかを厳密に記録する。"""
-    from src.agents.regulation_check import _get_search_credentials, search_knowledge_base_for_kb
-
-    target_kb = pack.knowledge_base_name
-    endpoint, _ = _get_search_credentials()
-    if not endpoint:
-        return EvidenceSourceRecord(
-            source="foundry_iq",
-            state="fallback",
-            title=f"Domain Pack ローカル規程（{pack.name} v{pack.version}・Foundry IQ 未接続）",
-            excerpt=pack.regulations_summary[:280],
-            used_in_verdict=False,
-        )
-
-    query = f"{pack.name} {document[:160]}".strip()
-    try:
-        raw = await search_knowledge_base_for_kb(query, knowledge_base_name=target_kb)
-        raw_str = str(raw or "")
-        is_live_kb = False
-        kb_used = target_kb
-        excerpt = raw_str[:400]
-        try:
-            parsed = json.loads(raw_str)
-            if isinstance(parsed, dict):
-                source_name = str(parsed.get("source", ""))
-                kb_used = str(parsed.get("knowledge_base") or target_kb)
-                is_live_kb = source_name == "Foundry IQ Agentic Retrieval" and bool(parsed.get("results"))
-                if parsed.get("results") and isinstance(parsed["results"], list):
-                    first_content = str(parsed["results"][0].get("content", ""))
-                    if first_content:
-                        excerpt = first_content[:400]
-        except json.JSONDecodeError:
-            is_live_kb = False
-
-        if is_live_kb:
-            return EvidenceSourceRecord(
-                source="foundry_iq",
-                state="grounded",
-                title=f"Foundry IQ KB ({kb_used}・事前参照コンテキスト)",
-                excerpt=excerpt,
-                used_in_verdict=False,
-            )
-        return EvidenceSourceRecord(
-            source="foundry_iq",
-            state="fallback",
-            title=f"ローカル規程フォールバック（Foundry IQ KB '{kb_used}' は応答なし・Pack ルールで判定）",
-            excerpt=pack.regulations_summary[:280],
-            used_in_verdict=False,
-        )
-    except Exception as exc:
-        logger.warning("Workbench Foundry IQ 事前検索に失敗（ローカル規程へフォールバック）: %s", exc)
-        return EvidenceSourceRecord(
-            source="foundry_iq",
-            state="fallback",
-            title=f"ローカル規程フォールバック（Foundry IQ KB '{target_kb}' 照会失敗）",
-            excerpt=pack.regulations_summary[:280],
-            used_in_verdict=False,
-        )
-
-
 @dataclass(frozen=True, slots=True)
 class DeterministicReviewResult:
     """決定的審査の結果（指摘・手動確認チェックリスト・持ち込み規程の条項数）。"""
@@ -1215,15 +1169,12 @@ def evaluate_document_deterministic_detailed(
     pack: DomainPack,
     document: str,
     custom_regulations: str = "",
-    *,
-    foundry_iq_record: EvidenceSourceRecord | None = None,
 ) -> DeterministicReviewResult:
     """Pack ルール・必須確認項目・顧客独自規程に対して決定的な構造化指摘を生成し、規程条項の判定内訳も返す。
 
     ルール照合は NFKC 正規化テキストで行い（全角英数・記号の表記揺れを検出）、一致範囲は原文の文字範囲へ
     写像するため `original_excerpt == 原文行[match_start:match_end]` が常に成り立つ。
     """
-    del foundry_iq_record  # 決定的正規表現指摘を部分一致だけで Foundry IQ 根拠済みに偽装しない
     findings: list[ReviewFinding] = []
     doc_lines = document.splitlines()
     match_lines = [_MatchLine.of(line) for line in doc_lines]
@@ -1368,16 +1319,9 @@ def evaluate_document_deterministic(
     pack: DomainPack,
     document: str,
     custom_regulations: str = "",
-    *,
-    foundry_iq_record: EvidenceSourceRecord | None = None,
 ) -> tuple[list[ReviewFinding], list[str]]:
     """Pack ルール・必須確認項目・顧客独自規程に対して決定的な構造化指摘を生成する。"""
-    result = evaluate_document_deterministic_detailed(
-        pack,
-        document,
-        custom_regulations,
-        foundry_iq_record=foundry_iq_record,
-    )
+    result = evaluate_document_deterministic_detailed(pack, document, custom_regulations)
     return result.findings, result.unverified_rules
 
 
@@ -2632,6 +2576,9 @@ async def run_review_for_case(
 ) -> ReviewCase:
     """案件に対して判定前グラウンディング + 審査（スレッドオフロード + 原子的 CAS 保存）を実行する。
 
+    `evidence_sources` には判定に実際に関与した根拠ソースだけを記録する: Pack 決定的ルール（常時）、
+    持ち込み規程（入力時）、Web IQ（`enable_web_iq=True` 時）、AI 文脈審査（`enable_llm_review=True` 時）、
+    e-Gov 法令条文（引用条文を照合できた場合）。
     `target_source="revised"` は局所反映済みの修正版を決定的ルールで非破壊に再検査し、前回指摘との
     突合（解消・残存・新規）だけを記録する（AI 文脈審査・Web IQ は再検査では実行しない）。
     審査・再検査とも案件に記録した Pack スナップショット（作成時の版）を使い、`migrate_to_latest_pack=True`
@@ -2664,7 +2611,7 @@ async def run_review_for_case(
     if pack is None:
         raise ValueError(f"Domain Pack が見つかりません: {case.domain_id}")
 
-    iq_record = await _prefetch_foundry_iq_for_pack(pack, case.original_document)
+    # 根拠ソースには判定に実際に寄与したものだけを記録する（参照しただけの飾り照会は行わない）
     pack_excerpt = f"{pack_warning} {pack.regulations_summary}" if pack_warning else pack.regulations_summary
     evidence_sources: list[EvidenceSourceRecord] = [
         EvidenceSourceRecord(
@@ -2685,14 +2632,12 @@ async def run_review_for_case(
                 used_in_verdict=True,
             )
         )
-    evidence_sources.append(iq_record)
 
     findings_result = await asyncio.to_thread(
         evaluate_document_deterministic_detailed,
         pack,
         case.original_document,
         case.custom_regulations,
-        foundry_iq_record=iq_record,
     )
     findings = findings_result.findings
     unverified_rules = findings_result.unverified_rules

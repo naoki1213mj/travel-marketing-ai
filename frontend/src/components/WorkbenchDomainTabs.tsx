@@ -1,6 +1,7 @@
-import { useEffect, useRef, type CSSProperties, type KeyboardEvent } from 'react'
+import { Fragment, useEffect, useId, useRef, type CSSProperties, type KeyboardEvent } from 'react'
 import { prefersReducedMotion, scrollElementIntoView } from '../lib/dom-motion'
 import type { DomainPackSummary } from '../lib/workbench-client'
+import { groupPacksByTier, type PackTier } from '../lib/workbench-packs'
 
 interface WorkbenchDomainTabsProps {
   domains: DomainPackSummary[]
@@ -10,12 +11,20 @@ interface WorkbenchDomainTabsProps {
   tabId: (domainId: string) => string
   /** タブが切り替える審査ペイン（tabpanel）の id。描画中のときだけ渡す */
   panelId?: string
+  /** 重点パック / 業種テンプレート / カスタム基準の見出し。指定したグループの先頭に区切りとして表示する */
+  groupLabels?: Partial<Record<PackTier, string>>
 }
 
 const HEX_COLOR = /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i
 
+const GROUP_CAPTION_CLASS: Record<PackTier, string> = {
+  primary: 'border-[var(--accent)]/45 bg-[var(--accent-soft)] text-[var(--accent-strong)]',
+  template: 'border-[var(--panel-border)] bg-[var(--panel-strong)] text-[var(--text-muted)]',
+  custom: 'border-[var(--panel-border)] bg-[var(--panel-strong)] text-[var(--text-muted)]',
+}
+
 /**
- * Domain Pack の 1 行横スクロール tablist。
+ * Domain Pack の 1 行横スクロール tablist。重点パック・業種テンプレート・カスタム基準の順に並べ、グループの境目に見出しを置く。
  * タブ選択は進行中の案件を切り替える副作用を持つため「選択は明示的な有効化 (Enter / Space / クリック)」とし、
  * 矢印キー・Home・End はフォーカス移動のみ行う。
  */
@@ -26,9 +35,14 @@ export function WorkbenchDomainTabs({
   ariaLabel,
   tabId,
   panelId,
+  groupLabels,
 }: WorkbenchDomainTabsProps) {
   const scrollerRef = useRef<HTMLDivElement>(null)
+  const groupIdPrefix = useId()
+  const groups = groupPacksByTier(domains)
+  const orderedDomains = groups.flatMap((group) => group.packs)
   const hasSelected = domains.some((d) => d.id === selectedDomainId)
+  const firstTabId = orderedDomains[0]?.id
 
   useEffect(() => {
     const tab = scrollerRef.current?.querySelector('[role="tab"][aria-selected="true"]')
@@ -80,6 +94,9 @@ export function WorkbenchDomainTabs({
     tabs[nextIndex].focus()
   }
 
+  const showGroupCaptions = groups.length > 1
+  const groupDescriptionId = (tier: PackTier) => `${groupIdPrefix}-group-${tier}`
+
   return (
     <div
       ref={scrollerRef}
@@ -88,40 +105,65 @@ export function WorkbenchDomainTabs({
       onKeyDown={handleKeyDown}
       className="wb-tablist-scroller min-w-0 flex-1 gap-1 px-1 pt-1"
     >
-      {domains.map((pack, index) => {
-        const isSelected = pack.id === selectedDomainId
-        const accent = HEX_COLOR.test(pack.accent_color) ? pack.accent_color : 'var(--accent)'
+      {groups.map(({ tier, packs }) => {
+        const groupLabel = showGroupCaptions ? groupLabels?.[tier] : undefined
         return (
-          <button
-            key={pack.id}
-            id={tabId(pack.id)}
-            type="button"
-            role="tab"
-            aria-selected={isSelected}
-            aria-controls={panelId}
-            tabIndex={isSelected || (!hasSelected && index === 0) ? 0 : -1}
-            onClick={() => onSelect(pack.id)}
-            style={{ '--pack-accent': accent } as CSSProperties}
-            className={`wb-domain-tab inline-flex items-center gap-2 rounded-t-xl px-3.5 pb-2.5 pt-2 text-xs font-semibold transition-colors ${
-              isSelected
-                ? 'text-[var(--text-primary)]'
-                : 'text-[var(--text-secondary)] hover:bg-[var(--panel-strong)] hover:text-[var(--text-primary)]'
-            }`}
-          >
-            <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-[var(--pack-accent)]" />
-            <span className="whitespace-nowrap">{pack.short_name}</span>
-            {pack.is_custom && (
-              <span className="rounded-full bg-[var(--accent-soft)] px-1.5 text-[10px] font-semibold leading-4 text-[var(--accent-strong)]">
-                Custom
+          <Fragment key={tier}>
+            {groupLabel && (
+              <span
+                aria-hidden="true"
+                className={`ml-1 inline-flex shrink-0 snap-start items-center self-center whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-semibold first:ml-0 ${GROUP_CAPTION_CLASS[tier]}`}
+              >
+                {groupLabel}
               </span>
             )}
-            <span
-              aria-hidden="true"
-              className="rounded-full border border-[var(--panel-border)] px-1.5 font-mono text-[10px] font-medium leading-4 text-[var(--text-muted)]"
-            >
-              v{pack.version}
-            </span>
-          </button>
+            {/* 見出しは視覚用。スクリーンリーダーには各タブの説明としてグループ名を伝える */}
+            {groupLabel && (
+              <span id={groupDescriptionId(tier)} hidden>
+                {groupLabel}
+              </span>
+            )}
+            {packs.map((pack) => {
+              const isSelected = pack.id === selectedDomainId
+              const accent = HEX_COLOR.test(pack.accent_color) ? pack.accent_color : 'var(--accent)'
+              return (
+                <button
+                  key={pack.id}
+                  id={tabId(pack.id)}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  aria-controls={panelId}
+                  aria-describedby={groupLabel ? groupDescriptionId(tier) : undefined}
+                  data-pack-tier={tier}
+                  tabIndex={isSelected || (!hasSelected && pack.id === firstTabId) ? 0 : -1}
+                  onClick={() => onSelect(pack.id)}
+                  style={{ '--pack-accent': accent } as CSSProperties}
+                  className={`wb-domain-tab inline-flex items-center gap-2 rounded-t-xl px-3.5 pb-2.5 pt-2 text-xs font-semibold transition-colors ${
+                    isSelected
+                      ? 'text-[var(--text-primary)]'
+                      : tier === 'primary'
+                        ? 'text-[var(--text-primary)] hover:bg-[var(--panel-strong)]'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--panel-strong)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-[var(--pack-accent)]" />
+                  <span className="whitespace-nowrap">{pack.short_name}</span>
+                  {pack.is_custom && (
+                    <span className="rounded-full bg-[var(--accent-soft)] px-1.5 text-[10px] font-semibold leading-4 text-[var(--accent-strong)]">
+                      Custom
+                    </span>
+                  )}
+                  <span
+                    aria-hidden="true"
+                    className="rounded-full border border-[var(--panel-border)] px-1.5 font-mono text-[10px] font-medium leading-4 text-[var(--text-muted)]"
+                  >
+                    v{pack.version}
+                  </span>
+                </button>
+              )
+            })}
+          </Fragment>
         )
       })}
     </div>

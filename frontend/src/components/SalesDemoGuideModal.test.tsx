@@ -22,7 +22,7 @@ const makePack = (id: string, shortName: string): DomainPackSummary => ({
 })
 
 const DOMAINS = [
-  makePack('proposal_review', '営業提案・見積り'),
+  makePack('proposal_review', '社内提案書テンプレート'),
   makePack('retail_cpg', '小売・EC'),
   makePack('manufacturing', '製造業 B2B'),
   makePack('travel', '旅行・観光'),
@@ -75,6 +75,10 @@ describe('SalesDemoGuideModal', () => {
     expect(steps[2]).toHaveTextContent('Word 変更履歴＆原本維持')
     expect(steps[3]).toHaveTextContent('4 週間 PoC クロージング')
     expect(steps[1]).toHaveTextContent('子ども無料')
+    // 操作手順は赤入れビューと 2 本の主出力（Word 変更履歴・Excel 指摘対応表）に合わせ、ベンダー用語を使わない
+    expect(steps[2]).toHaveTextContent('「採用した修正を反映」→「Word で出力（変更履歴付き）」と「Excel 指摘対応表」')
+    expect(dialog).not.toHaveTextContent('局所反映')
+    expect(dialog).not.toHaveTextContent('正式審査へ送る')
 
     // 顧客からよく出る質問は、誠実な返し方を折りたたんで用意する
     expect(within(dialog).getByText('「AI が勝手に『適法』と判断しない？」')).toBeInTheDocument()
@@ -98,13 +102,14 @@ describe('SalesDemoGuideModal', () => {
     expect(props.onStartDemo).toHaveBeenCalledWith('retail_cpg')
   })
 
-  it('offers the legal / regulatory pack as the 7th industry with an e-Gov grounded, audit-ready talk track', () => {
+  it('leads with the primary real estate and legal / regulatory packs and keeps an e-Gov grounded, audit-ready legal talk track', () => {
     const props = renderGuide()
     const dialog = screen.getByRole('dialog', { name: GUIDE_TITLE })
 
     const industries = within(dialog).getAllByRole('radio').filter((radio) => radio.getAttribute('name')?.endsWith('-industry'))
     expect(industries).toHaveLength(7)
-    expect(industries.at(-1)).toHaveAccessibleName('法令・規程・約款')
+    expect(industries.slice(0, 2).map((radio) => radio.getAttribute('value'))).toEqual(['real_estate', 'legal_regulatory'])
+    expect(industries.at(-1)).toHaveAccessibleName('社内提案書テンプレート')
     expect(dialog).toHaveTextContent('7 業種から選んで')
 
     fireEvent.click(within(dialog).getByRole('radio', { name: '法令・規程・約款' }))
@@ -146,7 +151,7 @@ describe('SalesDemoGuideModal', () => {
     expect(copilotFaq).toHaveTextContent('OOXML レベルで原本書式を保った局所パッチ')
     expect(copilotFaq).toHaveTextContent('SHA-256 承認ハッシュ（変更時自動失効）')
     expect(copilotFaq).toHaveTextContent('過去 20〜50 件の PoC 定量評価まで一貫統制できる点が違い')
-    expect(copilotFaq).toHaveTextContent('任意の AI 文脈補助は確率的な補助指摘として人の確認前提で扱います')
+    expect(copilotFaq).toHaveTextContent('任意の AI 言い換え・文脈チェックは確率的な補助指摘として人の確認前提で扱います')
     expect(dialog).toHaveTextContent('内蔵の評価セット 35 件（7 業種 × 5 件）')
     expect(dialog).not.toHaveTextContent('30 件（6 業種 × 5 件）')
   })
@@ -185,23 +190,39 @@ describe('SalesDemoGuideModal', () => {
     expect(dialog).toHaveTextContent('「案件を削除」でアプリと API から即座に削除され')
     expect(dialog).toHaveTextContent('旧バージョンはライフサイクル管理ルールを設定しない限り残存')
     expect(dialog).not.toHaveTextContent('完全に消せます')
+    // 審査ワークベンチの画面から Web IQ（外部検索）は使わないため、ON/OFF の説明はしない
+    expect(dialog).toHaveTextContent('審査ワークベンチは外部 Web 検索を使わず、原稿本文を外部検索へ送信しません')
+    expect(dialog).not.toHaveTextContent('Web IQ')
   })
 
-  it('copies a clean customer URL (focus view) or an SE cockpit URL (presenter view) with feedback', async () => {
+  it('copies a clean customer URL (/?domain=) or an SE / admin URL (&admin=1) with feedback', async () => {
     renderGuide({ initialDomainId: 'retail_cpg' })
     const dialog = screen.getByRole('dialog', { name: GUIDE_TITLE })
     const urlField = within(dialog).getByRole('textbox', { name: '共有 URL' })
-    expect(urlField).toHaveValue(shareUrl('domain=retail_cpg&focus=1'))
+    expect(urlField).toHaveValue(shareUrl('domain=retail_cpg'))
 
     fireEvent.click(within(dialog).getByRole('button', { name: '顧客共有用 URL をコピー' }))
-    await waitFor(() => expect(writeText).toHaveBeenCalledWith(shareUrl('domain=retail_cpg&focus=1')))
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(shareUrl('domain=retail_cpg')))
     expect(await within(dialog).findByText(/コピーしました/)).toBeInTheDocument()
 
-    fireEvent.click(within(dialog).getByRole('radio', { name: /SE・商談向け/ }))
-    expect(urlField).toHaveValue(shareUrl('domain=retail_cpg&presenter=1'))
+    fireEvent.click(within(dialog).getByRole('radio', { name: /SE・管理者向け/ }))
+    expect(urlField).toHaveValue(shareUrl('domain=retail_cpg&admin=1'))
     expect(within(dialog).queryByText(/コピーしました/)).not.toBeInTheDocument()
     fireEvent.click(within(dialog).getByRole('button', { name: 'SE 用 URL をコピー' }))
-    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(shareUrl('domain=retail_cpg&presenter=1')))
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(shareUrl('domain=retail_cpg&admin=1')))
+  })
+
+  it('defaults to the real estate script and points to the standalone 4IQ showcase URL', () => {
+    renderGuide({ initialDomainId: undefined })
+    const dialog = screen.getByRole('dialog', { name: GUIDE_TITLE })
+
+    expect(within(dialog).getByRole('radio', { name: '不動産' })).toBeChecked()
+    expect(within(dialog).getByRole('textbox', { name: '共有 URL' })).toHaveValue(shareUrl('domain=real_estate'))
+    const showcaseLink = within(dialog).getByRole('link', { name: '4IQ ショーケースを開く ↗' })
+    expect(showcaseLink).toHaveAttribute('href', shareUrl('mode=showcase'))
+    expect(showcaseLink).toHaveAttribute('target', '_blank')
+    expect(showcaseLink).toHaveAttribute('rel', 'noopener noreferrer')
+    expect(dialog).toHaveTextContent('?mode=showcase')
   })
 
   it('falls back to selecting the URL when the clipboard is unavailable', async () => {

@@ -8,6 +8,11 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+PackTier = Literal["primary", "template", "custom"]
+
+# 実務対応の重点パック（日常 UI の既定・先頭グループ）。その他の内蔵 Pack は業種テンプレート扱い。
+PRIMARY_DOMAIN_PACK_IDS: frozenset[str] = frozenset({"real_estate", "legal_regulatory"})
+
 
 class DomainRule(BaseModel):
     """正規表現ベースの決定的検査ルール（誤表現・根拠不足・矛盾検出）。"""
@@ -119,10 +124,15 @@ class DomainPack(BaseModel):
     sample_custom_regulation: str = Field(default="", max_length=4000)
     sample_change_scenario: str = Field(default="", max_length=400)
 
+    def pack_tier(self) -> PackTier:
+        """内蔵・overlay Pack の階層（重点パック / 業種テンプレート）を返す。カスタム Pack は API 層で上書きする。"""
+        return "primary" if self.id in PRIMARY_DOMAIN_PACK_IDS else "template"
+
     def public_summary(self) -> dict[str, object]:
         """フロントエンドへ公開して安全なメタデータのみを返す。"""
         return {
             "id": self.id,
+            "pack_tier": self.pack_tier(),
             "version": self.version,
             "name": self.name,
             "short_name": self.short_name,

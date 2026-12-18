@@ -251,9 +251,17 @@ def _try_resolve_owner(request: Request) -> str:
         return ""
 
 
+def _custom_pack_summary(pack: DomainPack) -> dict[str, object]:
+    """所有者専用カスタム Pack の公開メタデータ（内蔵 Pack と ID が重なっても階層は常に custom）。"""
+    return {**pack.public_summary(), "is_custom": True, "pack_tier": "custom"}
+
+
 @router.get("/api/domains")
 async def get_domains(request: Request) -> dict[str, object]:
-    """利用可能な Domain Pack（内蔵＋所有者専用カスタム Pack）の公開メタデータ一覧と検証用モデル候補を返す。"""
+    """利用可能な Domain Pack（内蔵＋所有者専用カスタム Pack）の公開メタデータ一覧と検証用モデル候補を返す。
+
+    各 Pack の `pack_tier` は `primary`（重点パック）/ `template`（業種テンプレート）/ `custom`（利用者作成）。
+    """
     packs = list_domain_packs()
     summaries: list[dict[str, object]] = [{**pack.public_summary(), "is_custom": False} for pack in packs]
     owner_id = _try_resolve_owner(request)
@@ -261,12 +269,12 @@ async def get_domains(request: Request) -> dict[str, object]:
         try:
             custom_packs = await asyncio.to_thread(list_custom_packs_sync, owner_id)
             for cp in custom_packs:
-                summaries.append({**cp.public_summary(), "is_custom": True})
+                summaries.append(_custom_pack_summary(cp))
         except StorageUnavailableError:
             pass
     return {
         "domains": summaries,
-        "default_domain_id": packs[0].id if packs else "proposal_review",
+        "default_domain_id": packs[0].id if packs else "real_estate",
         "review_models": get_workbench_review_models(),
     }
 
@@ -898,7 +906,7 @@ async def list_custom_packs_endpoint(request: Request) -> dict[str, object]:
     return {
         "packs": [
             {
-                "summary": {**pack.public_summary(), "is_custom": True},
+                "summary": _custom_pack_summary(pack),
                 "draft": pack_to_draft(pack).model_dump(),
             }
             for pack in packs
@@ -931,7 +939,7 @@ async def save_custom_pack_endpoint(payload: PackStudioSaveRequest, request: Req
     except StorageUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
     return {
-        "pack": {**saved.public_summary(), "is_custom": True},
+        "pack": _custom_pack_summary(saved),
         "draft": pack_to_draft(saved).model_dump(),
     }
 

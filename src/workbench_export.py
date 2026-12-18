@@ -24,7 +24,7 @@ _XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0c\x0e-\x1f\x7f\ufffe\uffff]")
 _DECISION_LABELS = {"pending": "未対応", "accepted": "採用", "rejected": "却下"}
 _SEVERITY_LABELS = {"high": "高 (High)", "medium": "中 (Medium)", "low": "低 (Low)"}
 _STATE_LABELS = {
-    "grounded": "Foundry IQ 参照済",
+    "grounded": "外部根拠参照済",
     "custom_regulation": "顧客持ち込み規程",
     "deterministic": "Pack 決定的ルール",
     "llm_contextual": "Foundry AI 文脈補助（要人確認）",
@@ -396,7 +396,9 @@ def export_case_docx(case: ReviewCase, pack: DomainPack | None) -> bytes:
         doc.add_paragraph("指摘事項はありません。")
 
     doc.add_heading("3. 判定前に参照した根拠ソース", level=1)
-    for src in case.evidence_sources:
+    from src.workbench import visible_evidence_sources
+
+    for src in visible_evidence_sources(case.evidence_sources):
         used = "判定に反映" if src.used_in_verdict else "参考のみ（判定に未反映）"
         doc.add_paragraph(
             _clean_xml(f"[{_STATE_LABELS.get(src.state, src.state)}・{used}] {src.title}: {src.excerpt[:200]}"),
@@ -516,7 +518,9 @@ def export_case_pptx(case: ReviewCase, pack: DomainPack | None) -> bytes:
     p.font.bold = True
     p.font.color.rgb = navy
     # 根拠ソースは 6 件まで本スライドへ全件記載し、超過分は黙って省略せず続きスライドへ送る
-    evidence = list(case.evidence_sources)
+    from src.workbench import visible_evidence_sources
+
+    evidence = visible_evidence_sources(case.evidence_sources)
     inline_evidence = evidence if len(evidence) <= _PPTX_EVIDENCE_INLINE_MAX else evidence[: _PPTX_EVIDENCE_INLINE_MAX - 1]
     overflow_evidence = evidence[len(inline_evidence) :]
     for src in inline_evidence:
