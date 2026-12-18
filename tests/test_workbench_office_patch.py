@@ -835,8 +835,11 @@ class _FakeCosmosContainer:
         except KeyError as exc:
             raise _FakeCosmosError(404) from exc
 
-    def delete_item(self, item: str, partition_key: str) -> None:
+    def delete_item(self, item: str, partition_key: str, etag: str | None = None, match_condition: object = None) -> None:
         self.deleted.append(item)
+        current = self.items.get((item, partition_key))
+        if current is not None and etag is not None and current.get("_etag") != etag:
+            raise _FakeCosmosError(412)
         if self.items.pop((item, partition_key), None) is None:
             raise _FakeCosmosError(404)
 
@@ -968,7 +971,7 @@ class TestBinaryStore:
 
     def test_cosmos_delete_failure_fails_closed_with_storage_unavailable(self, monkeypatch) -> None:
         class _DeleteFailingContainer(_FakeCosmosContainer):
-            def delete_item(self, item: str, partition_key: str) -> None:
+            def delete_item(self, item: str, partition_key: str, **_kwargs: object) -> None:
                 raise _FakeCosmosError(503)
 
         fake = _DeleteFailingContainer()
@@ -977,6 +980,41 @@ class TestBinaryStore:
         with pytest.raises(workbench_store.StorageUnavailableError):
             binary_store.delete_case_and_binary_sync("case-503", "owner-a")
         assert ("wb-case-503", "owner-a") in fake.items
+
+    def test_cosmos_delete_is_conditional_on_etag_and_pending_review_lock(self, monkeypatch) -> None:
+        fake = _FakeCosmosContainer()
+        _use_fake_cosmos(monkeypatch, fake)
+        case = _bare_case("case-cas", "owner-a")
+        prepared = binary_store.prepare_source_binary("case-cas", "owner-a", "plan.docx", b"PK data")
+        binary_store.apply_binary_result_to_case(case, prepared.result)
+        binary_store.save_case_and_binary_sync(case, prepared)
+        case_key = ("wb-case-cas", "owner-a")
+        both = {case_key, ("wb-bin-case-cas", "owner-a")}
+
+        with pytest.raises(workbench_store.StoreConflictError):
+            binary_store.delete_case_and_binary_sync("case-cas", "owner-a", expected_etag='"stale-etag"')
+        fake.items[case_key]["status"] = "pending_review"
+        with pytest.raises(workbench_store.CaseDeleteLockedError):
+            binary_store.delete_case_and_binary_sync("case-cas", "owner-a")
+        assert set(fake.items) == both
+
+        # 削除直前の読込の後に別要求が案件を更新した（ETag 変化）場合、If-Match 条件付き削除が 412 で失敗する
+        fake.items[case_key]["status"] = "applied"
+        real_read = fake.read_item
+        case_reads = {"count": 0}
+
+        def _read_then_concurrent_update(item: str, partition_key: str) -> dict[str, object]:
+            doc = real_read(item, partition_key)
+            if (item, partition_key) == case_key:
+                case_reads["count"] += 1
+                if case_reads["count"] == 2:
+                    fake.items[case_key]["_etag"] = '"etag-2"'
+            return doc
+
+        fake.read_item = _read_then_concurrent_update
+        with pytest.raises(workbench_store.StoreConflictError):
+            binary_store.delete_case_and_binary_sync("case-cas", "owner-a")
+        assert set(fake.items) == both
 
 
 # ---------------------------------------------------------------------------
@@ -1183,7 +1221,8 @@ class TestAtomicCaseAndBinaryCreate:
             raise sqlite3.OperationalError("disk I/O error")
 
         monkeypatch.setattr(workbench_store, "insert_case_sqlite", _boom)
-        with pytest.raises(sqlite3.OperationalError):
+        # SQLite の障害は案件・原本とも作成せず 503（StorageUnavailableError）へ変換される
+        with pytest.raises(workbench_store.StorageUnavailableError):
             binary_store.save_case_and_binary_sync(case, prepared)
         assert binary_store.load_source_binary_sync("case-a1", "owner-a") is None
         assert _binary_row_count(tmp_path / "workbench_binary_test.db") == 0
@@ -1212,7 +1251,7 @@ class TestAtomicCaseAndBinaryCreate:
 
         monkeypatch.setattr(workbench_store, "insert_case_sqlite", _boom)
         raw = _simple_docx()
-        with pytest.raises(sqlite3.OperationalError):
+        with pytest.raises(workbench_store.StorageUnavailableError):
             await create_review_case(
                 owner_id="owner-a",
                 domain_id="proposal_review",
@@ -1392,7 +1431,8 @@ class TestOfficeApprovalGate:
 
         approved = await self._approve(case, acknowledge_office_exceptions=True)
         record = approved.approval_history[-1]
-        assert record.hash_version == CURRENT_APPROVAL_HASH_VERSION == 3
+        assert record.hash_version == CURRENT_APPROVAL_HASH_VERSION == 4
+        assert record.approved_artifact_sha256 == approved.approved_artifact_sha256 != ""
         assert record.source_binary_sha256 == approved.source_binary_sha256
         assert verify_approval_chain(approved)[0] is True
 

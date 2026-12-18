@@ -353,9 +353,10 @@ describe('ReviewWorkbench', () => {
     })
 
     // サーバーが approval_chain_valid=false を返したら赤の警告バナーが表示され、緑の OK バッジは出ないこと
+    // 単独承認（デモ・例外）は主操作の「承認者へ回付」ではなく「⋯」メニューから開く
+    openCaseMenu()
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.dual.single_approve' }))
     fireEvent.click(screen.getByRole('button', { name: /workbench\.approval\.button/ }))
-    const approveButtons = screen.getAllByRole('button', { name: /workbench\.approval\.button/ })
-    fireEvent.click(approveButtons[0])
     await waitFor(() => {
       expect(screen.getByText(/workbench\.approval\.tampered_badge/)).toBeInTheDocument()
       expect(screen.queryByText(/workbench\.approval\.valid_badge/)).not.toBeInTheDocument()
@@ -579,8 +580,9 @@ describe('ReviewWorkbench', () => {
     await waitFor(() => expect(findJsonBody('/api/workbench/cases')).toBeTruthy())
     const body = findJsonBody('/api/workbench/cases')
     expect(body?.enable_web_iq).toBe(false)
-    expect(body?.enable_llm_review).toBe(false)
-    expect(body).not.toHaveProperty('review_model')
+    // 二層審査（AI確認候補）は既定 ON。管理・提案モードでは AI 詳細設定の検証モデル（既定）も送る
+    expect(body?.enable_llm_review).toBe(true)
+    expect(body?.review_model).toBe('gpt-5-4-mini')
   })
 
   it('shows the verification model selector with AI context assist and passes the chosen review_model', async () => {
@@ -597,8 +599,8 @@ describe('ReviewWorkbench', () => {
     const { container } = render(<ReviewWorkbench t={t} presenterMode />)
     await waitForPacks()
 
-    expect(screen.queryByRole('combobox', { name: 'workbench.model.select_label' })).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /workbench\.action\.llm_toggle/ }))
+    // 二層審査は既定 ON のため、検証モデルの選択は最初から表示される
+    expect(screen.getByRole('button', { name: /workbench\.action\.llm_toggle/ })).toHaveAttribute('aria-pressed', 'true')
 
     const modelSelect = screen.getByRole('combobox', { name: 'workbench.model.select_label' })
     expect(modelSelect).toHaveValue('gpt-5-4-mini')
@@ -674,7 +676,6 @@ describe('ReviewWorkbench Phase 3 hardening', () => {
     // 取込直後は赤入れビューを開く
     expect(docTabButton('visual')).toHaveAttribute('aria-pressed', 'true')
 
-    fireEvent.click(screen.getByRole('button', { name: /workbench\.action\.llm_toggle/ }))
     fireEvent.change(screen.getByRole('combobox', { name: 'workbench.model.select_label' }), {
       target: { value: 'gpt-5.4' },
     })
@@ -809,7 +810,7 @@ describe('ReviewWorkbench Phase 3 hardening', () => {
     render(<ReviewWorkbench t={t} />)
     await waitForPacks()
     loadSample()
-    const approveOpener = await screen.findByRole('button', { name: /workbench\.approval\.button/ })
+    await findFindingId('REV-001')
 
     const dialog = document.querySelector('dialog.wb-modal') as HTMLDialogElement
     expect(dialog).not.toHaveAttribute('open')
@@ -817,7 +818,9 @@ describe('ReviewWorkbench Phase 3 hardening', () => {
     expect(dialog).not.toHaveAttribute('aria-modal')
     expect(dialog).toHaveAttribute('closedby', 'any')
 
-    fireEvent.click(approveOpener)
+    // 単独承認（デモ・例外）は「⋯」メニューから開く
+    openCaseMenu()
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.dual.single_approve' }))
     expect(dialog).toHaveAttribute('open')
     const modal = screen.getByRole('dialog', { name: 'workbench.approval.heading' })
     expect(within(modal).getByRole('heading', { level: 1, name: 'workbench.approval.heading' })).toBeInTheDocument()
@@ -1839,12 +1842,13 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
       'workbench.action.benchmark',
       'workbench.action.roi',
       'workbench.action.llm_toggle',
-      'workbench.action.foundry_settings',
       '3分デモ台本・URL',
       'Azure 構成図',
     ]) {
       expect(screen.getByRole('button', { name })).toBeInTheDocument()
     }
+    // 二層審査は既定 ON のため、Foundry 拡張設定ボタンには有効件数が添えられる
+    expect(screen.getByRole('button', { name: /^workbench\.action\.foundry_settings/ })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'workbench.action.web_iq_toggle' })).not.toBeInTheDocument()
     // 業種タブは審査ペイン（tabpanel）を制御する。既定は重点パックの不動産
     const selectedTab = screen.getByRole('tab', { name: '不動産広告' })
@@ -1956,7 +1960,7 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
       title: '不動産広告 サンプル',
       document: '不動産広告 の審査対象原稿',
       auto_review: true,
-      enable_llm_review: false,
+      enable_llm_review: true,
       enable_web_iq: false,
     })
     // 入力欄は審査 API の応答が確定するまで書き換えず、応答待ちの間は編集もロックする
@@ -2332,7 +2336,7 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
     expect(onActiveCaseChange).toHaveBeenLastCalledWith(expect.objectContaining({ case_id: 'case-real_estate' }))
   })
 
-  it('resets AI rephrasing & context check when leaving admin mode so daily reviews never send it', async () => {
+  it('defaults two-tier review ON, and resets the admin AI setting to ON (without a review_model) when leaving admin mode', async () => {
     mockWorkbenchApi(PHASE3_DOMAINS, (url, init) =>
       url.endsWith('/api/workbench/cases') && init?.method === 'POST'
         ? new Response(JSON.stringify({ case: SAMPLE_CASE }), { status: 201 })
@@ -2340,21 +2344,24 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
     )
     const { rerender } = render(<ReviewWorkbench t={t} presenterMode />)
     await waitForPacks()
-    fireEvent.click(screen.getByRole('button', { name: 'workbench.action.llm_toggle' }))
+    // 管理・提案モードでは決定的審査だけのデモのために OFF にできる
     expect(screen.getByRole('button', { name: 'workbench.action.llm_toggle' })).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.action.llm_toggle' }))
+    expect(screen.getByRole('button', { name: 'workbench.action.llm_toggle' })).toHaveAttribute('aria-pressed', 'false')
 
     rerender(<ReviewWorkbench t={t} presenterMode={false} />)
     expect(screen.queryByRole('button', { name: 'workbench.action.llm_toggle' })).not.toBeInTheDocument()
 
+    // 日常ビューは常に既定の二層審査で送り、検証モデルは指定しない
     loadSample()
     await findFindingId('REV-001')
     const dailyBody = findJsonBody('/api/workbench/cases')
-    expect(dailyBody).toMatchObject({ enable_llm_review: false, enable_web_iq: false })
+    expect(dailyBody).toMatchObject({ enable_llm_review: true, enable_web_iq: false })
     expect(dailyBody?.review_model).toBeUndefined()
 
-    // 管理・提案モードへ戻しても、前回 ON にした AI 詳細設定は OFF のまま
+    // 管理・提案モードへ戻すと、前回 OFF にした AI 詳細設定は既定の ON に戻っている
     rerender(<ReviewWorkbench t={t} presenterMode />)
-    expect(screen.getByRole('button', { name: 'workbench.action.llm_toggle' })).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.getByRole('button', { name: 'workbench.action.llm_toggle' })).toHaveAttribute('aria-pressed', 'true')
   })
 
   it('always flags 審査対象外あり for a DOCX case with exclusions but no empty units, and reminds manual checks at approval', async () => {
@@ -2401,8 +2408,825 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
     expect(within(coverageGroup).getByText(exclusions[0])).toBeInTheDocument()
     expect(within(coverageGroup).getByText(exclusions[1])).toBeInTheDocument()
 
-    // 承認ボタンの横にも未解決の手動確認件数を添え、承認時に見落とさないようにする
-    const approve = screen.getByRole('button', { name: 'workbench.approval.button' })
+    // 主承認操作（承認者へ回付）の横にも未解決の手動確認件数を添え、回付・承認時に見落とさないようにする
+    const approve = screen.getByRole('button', { name: 'workbench.dual.request_button' })
     expect(approve).toHaveAccessibleDescription('承認前に手動確認 1 件をご確認ください')
+  })
+})
+
+const PHASE7B_TEMPLATES: Record<string, string> = {
+  'workbench.master.citation_values': '正本「{expected}」／原稿「{observed}」',
+  'workbench.tier.confidence': 'confidence {level}',
+  'workbench.master.selected': '正本: {name}',
+  'workbench.master.matched': '正本突合済: {filename} ({key})',
+  'workbench.master.ambiguous': '候補 {n} 件から選択',
+  'workbench.dual.pending_title': '承認依頼中（第 {n} 回回付）',
+  'workbench.dual.returned_meta': '{name} · {at} · 第 {rev} 版',
+  'workbench.artifact.mismatched_detail': '照合 SHA-256: {sha}',
+  'workbench.export.approved_artifact_summary': '承認版を取得（SHA-256: {sha}）',
+}
+const t7b = (key: string) => PHASE7B_TEMPLATES[key] ?? key
+
+const MASTER_CITATION = {
+  filename: '物件台帳.xlsx',
+  sheet_name: 'Sheet1',
+  cell_ref: 'E4',
+  record_key: 'P-001 グランドメゾン',
+  field_name: '販売価格',
+  expected_value: '5,280万円',
+  observed_value: '4,980万円',
+}
+
+const TIERED_CASE = {
+  ...SAMPLE_CASE,
+  evidence_sources: [
+    ...SAMPLE_CASE.evidence_sources,
+    { source: 'foundry_llm', state: 'llm_contextual', title: 'Foundry AI 文脈審査', excerpt: '', used_in_verdict: false },
+  ],
+  findings: [
+    { ...SAMPLE_CASE.findings[0], detection_tier: 'deterministic' },
+    {
+      ...SAMPLE_CASE.findings[0],
+      finding_id: 'MST-001',
+      rule_id: 'MASTER-PRICE-MISMATCH',
+      severity: 'high',
+      title: '販売価格が正本と不一致',
+      line_number: 2,
+      original_excerpt: '4,980万円',
+      suggested_replacement: '5,280万円',
+      detection_tier: 'master_data',
+      master_citation: MASTER_CITATION,
+    },
+    {
+      ...SAMPLE_CASE.findings[0],
+      finding_id: 'LLM-001',
+      rule_id: 'LLM-CONTEXT',
+      title: '誇大な印象を与える言い換え',
+      // 事実確認フラグが無くても、AI確認候補は一括採用の対象にしない
+      requires_evidence: false,
+      suggested_replacement: '控えめな表現',
+      detection_tier: 'llm_candidate',
+      confidence: 'medium',
+    },
+  ],
+}
+
+const PENDING_REQUEST = {
+  request_id: 'req-1',
+  requested_by_name: '作成者 太郎',
+  reviewer_email: 'reviewer@example.com',
+  submitted_revision: 5,
+  submitted_document_sha256: 'c'.repeat(64),
+  request_comment: '価格表記を確認してください',
+  requested_at: '2026-12-18T01:00:00+00:00',
+  expires_at: '2026-12-25T01:00:00+00:00',
+  delivery_mode: 'manual',
+  round_trip_count: 1,
+  expired: false,
+}
+
+const formDataOf = (suffix: string, index = 0): FormData => {
+  const calls = mockFetch.mock.calls.filter((c) => String(c[0]).endsWith(suffix))
+  return (calls[index]?.[1] as RequestInit).body as FormData
+}
+
+describe('ReviewWorkbench Phase 7B workbench core', () => {
+  beforeEach(() => {
+    mockFetch.mockReset()
+  })
+
+  it('shows 確定 / 正本不一致 (with the master cell citation) / AI確認候補 tier badges, filters by tier, and never bulk-accepts AI candidates', async () => {
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
+      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ case: TIERED_CASE }), { status: 201 })
+      }
+      if (url.endsWith('/findings/bulk-decision')) {
+        return new Response(JSON.stringify({ case: TIERED_CASE }), { status: 200 })
+      }
+      return undefined
+    })
+
+    render(<ReviewWorkbench t={t7b} />)
+    await waitForPacks()
+    loadSample()
+    await findFindingId('LLM-001')
+
+    expect(screen.getByText('workbench.review_mode.two_tier')).toBeInTheDocument()
+
+    const confirmedCard = findingCard('REV-001')
+    expect(confirmedCard).toHaveAttribute('data-detection-tier', 'deterministic')
+    expect(within(confirmedCard).getByText('workbench.tier.deterministic')).toBeInTheDocument()
+
+    const masterCard = findingCard('MST-001')
+    expect(within(masterCard).getByText('workbench.tier.master_data')).toBeInTheDocument()
+    const citation = within(masterCard).getByRole('group', { name: 'workbench.master.citation_label' })
+    expect(citation).toHaveTextContent('物件台帳.xlsx / Sheet1!E4')
+    expect(citation).toHaveTextContent('販売価格')
+    expect(citation).toHaveTextContent('正本「5,280万円」／原稿「4,980万円」')
+
+    const llmCard = findingCard('LLM-001')
+    expect(within(llmCard).getByText('workbench.tier.llm_candidate')).toBeInTheDocument()
+    expect(llmCard).toHaveTextContent('confidence workbench.tier.confidence.medium')
+
+    // 一括採用は確定・正本の 2 件だけ（AI確認候補は人が個別に判断する）
+    fireEvent.click(screen.getByRole('button', { name: /workbench\.action\.accept_auto_fixable \(2\)/ }))
+    await waitFor(() => expect(findJsonBody('/findings/bulk-decision')).toBeTruthy())
+    expect(findJsonBody('/findings/bulk-decision')?.finding_ids).toEqual(['REV-001', 'MST-001'])
+
+    const filters = screen.getByRole('group', { name: 'workbench.filter.group_label' })
+    expect(
+      within(filters)
+        .getAllByRole('button')
+        .map((button) => button.textContent),
+    ).toEqual([
+      'workbench.filter.all',
+      'workbench.filter.confirmed2',
+      'workbench.filter.llm_candidate1',
+      'workbench.filter.pending',
+      'workbench.filter.high',
+      'workbench.filter.accepted',
+    ])
+    fireEvent.click(within(filters).getByRole('button', { name: /workbench\.filter\.llm_candidate/ }))
+    expect(queryFindingId('REV-001')).not.toBeInTheDocument()
+    expect(queryFindingId('MST-001')).not.toBeInTheDocument()
+    expect(getFindingId('LLM-001')).toBeInTheDocument()
+
+    fireEvent.click(within(filters).getByRole('button', { name: /workbench\.filter\.confirmed/ }))
+    expect(getFindingId('REV-001')).toBeInTheDocument()
+    expect(getFindingId('MST-001')).toBeInTheDocument()
+    expect(queryFindingId('LLM-001')).not.toBeInTheDocument()
+
+    fireEvent.click(within(filters).getByRole('button', { name: 'workbench.filter.high' }))
+    expect(getFindingId('MST-001')).toBeInTheDocument()
+    expect(queryFindingId('REV-001')).not.toBeInTheDocument()
+  })
+
+  it('labels a Foundry-offline review as deterministic-only', async () => {
+    const fallbackCase = {
+      ...SAMPLE_CASE,
+      evidence_sources: [
+        ...SAMPLE_CASE.evidence_sources,
+        { source: 'foundry_llm', state: 'fallback', title: '未接続のため決定的ルール審査のみ', excerpt: '', used_in_verdict: false },
+      ],
+    }
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) =>
+      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+        ? new Response(JSON.stringify({ case: fallbackCase }), { status: 201 })
+        : undefined,
+    )
+
+    render(<ReviewWorkbench t={t} />)
+    await waitForPacks()
+    loadSample()
+    await findFindingId('REV-001')
+
+    const mode = screen.getByText('workbench.review_mode.deterministic_only').closest('[data-review-mode]')
+    expect(mode).toHaveAttribute('data-review-mode', 'deterministic_only')
+    expect(mode).toHaveAttribute('title', '未接続のため決定的ルール審査のみ')
+    expect(findJsonBody('/api/workbench/cases')?.enable_llm_review).toBe(true)
+  })
+
+  it('sends the master data file with the draft, re-reviews with the chosen row when ambiguous, and attaches master data to an open case', async () => {
+    const ambiguousCase = {
+      ...SAMPLE_CASE,
+      master_dataset: {
+        filename: '物件台帳.xlsx',
+        sheet_name: 'Sheet1',
+        headers: ['物件ID', '物件名', '販売価格'],
+        row_count: 12,
+        matched_row_index: null,
+        matched_record_key: '',
+        match_status: 'ambiguous',
+        candidate_rows: [
+          { row_index: 2, key: 'P-002 パークハウス', preview: '販売価格 4,980万円' },
+          { row_index: 3, key: 'P-003 パークタワー', preview: '販売価格 5,280万円' },
+        ],
+        matched_row_values: {},
+      },
+    }
+    const matchedCase = {
+      ...ambiguousCase,
+      revision: 3,
+      selected_master_row_index: 3,
+      master_dataset: {
+        ...ambiguousCase.master_dataset,
+        matched_row_index: 3,
+        matched_record_key: 'P-003 パークタワー',
+        match_status: 'manual',
+        candidate_rows: [],
+        matched_row_values: { 販売価格: '5,280万円' },
+      },
+    }
+    const reattachedCase = {
+      ...matchedCase,
+      revision: 4,
+      master_dataset: { ...matchedCase.master_dataset, filename: '価格表.csv', match_status: 'matched' },
+    }
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
+      if (url.endsWith('/api/workbench/cases/upload')) {
+        return new Response(JSON.stringify({ case: ambiguousCase }), { status: 201 })
+      }
+      if (url.endsWith('/api/workbench/cases/case-123/review') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ case: matchedCase }), { status: 200 })
+      }
+      if (url.endsWith('/api/workbench/cases/case-123/master-data') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ case: reattachedCase }), { status: 200 })
+      }
+      return undefined
+    })
+
+    render(<ReviewWorkbench t={t7b} />)
+    await waitForPacks()
+
+    fireEvent.change(screen.getByLabelText('workbench.document.label'), { target: { value: 'グランドメゾン 4,980万円' } })
+    // 正本は .xlsx / .csv だけを受け付ける
+    fireEvent.change(screen.getByLabelText('workbench.master.intake_label'), {
+      target: { files: [new File(['x'], 'notes.pdf')] },
+    })
+    expect(screen.getByRole('alert')).toHaveTextContent('workbench.error.unsupported_file')
+    fireEvent.change(screen.getByLabelText('workbench.master.intake_label'), {
+      target: { files: [new File(['xlsx-bytes'], '物件台帳.xlsx')] },
+    })
+    expect(screen.getByText('正本: 物件台帳.xlsx')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+
+    // 正本を添付した原稿はファイル取込 API で送り、二層審査も既定 ON で送る
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.action.run_review' }))
+    await findFindingId('REV-001')
+    const uploadForm = formDataOf('/api/workbench/cases/upload')
+    expect(uploadForm.get('master_file')).toHaveProperty('name', '物件台帳.xlsx')
+    expect(uploadForm.get('file')).toHaveProperty('name', 'draft.md')
+    expect(uploadForm.get('enable_llm_review')).toBe('true')
+    expect(mockFetch.mock.calls.some((c) => String(c[0]).endsWith('/api/workbench/cases') && (c[1] as RequestInit)?.method === 'POST')).toBe(false)
+
+    // 対象行が曖昧なときは置換せず、候補行から選ぶと選んだ行で再審査する
+    const masterStatus = screen.getByRole('group', { name: 'workbench.master.status_label' })
+    expect(masterStatus).toHaveTextContent('候補 2 件から選択')
+    const rowSelect = within(masterStatus).getByRole('combobox', { name: 'workbench.master.row_select_label' })
+    expect(within(rowSelect).getAllByRole('option')).toHaveLength(3)
+    fireEvent.change(rowSelect, { target: { value: '3' } })
+
+    await waitFor(() => expect(findJsonBody('/api/workbench/cases/case-123/review')).toBeTruthy())
+    expect(findJsonBody('/api/workbench/cases/case-123/review')).toMatchObject({
+      expected_revision: 2,
+      selected_master_row_index: 3,
+      enable_llm_review: true,
+    })
+    await waitFor(() =>
+      expect(screen.getByRole('group', { name: 'workbench.master.status_label' })).toHaveTextContent(
+        '正本突合済: 物件台帳.xlsx (P-003 パークタワー)',
+      ),
+    )
+    expect(screen.getByText('workbench.master.manual_suffix')).toBeInTheDocument()
+
+    // 表示中の案件へは「正本を差し替え」から添付し直せる
+    fireEvent.change(screen.getByLabelText('workbench.master.intake_label'), {
+      target: { files: [new File(['csv'], '価格表.csv')] },
+    })
+    await waitFor(() =>
+      expect(screen.getByRole('group', { name: 'workbench.master.status_label' })).toHaveTextContent(
+        '正本突合済: 価格表.csv (P-003 パークタワー)',
+      ),
+    )
+    const attachForm = formDataOf('/api/workbench/cases/case-123/master-data')
+    expect(attachForm.get('master_file')).toHaveProperty('name', '価格表.csv')
+    expect(attachForm.get('expected_revision')).toBe('3')
+  })
+
+  it('sends a case for approval, locks editing while pending, shares the one-time portal link, and withdraws the request', async () => {
+    const pendingCase = { ...APPLIED_CASE, revision: 5, status: 'pending_review', review_request: PENDING_REQUEST }
+    const withdrawnCase = { ...APPLIED_CASE, revision: 6, status: 'applied', review_request: null }
+    const writeText = vi.fn(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
+      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ case: APPLIED_CASE }), { status: 201 })
+      }
+      if (url.endsWith('/api/workbench/cases/case-123/request-approval')) {
+        return new Response(
+          JSON.stringify({
+            case: pendingCase,
+            review_portal_url: '/?review_case_id=case-123#reviewer_token=tok-abc',
+            delivery_mode: 'manual',
+            expires_at: PENDING_REQUEST.expires_at,
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/api/workbench/cases/case-123/withdraw-approval')) {
+        return new Response(JSON.stringify({ case: withdrawnCase }), { status: 200 })
+      }
+      return undefined
+    })
+
+    try {
+      render(<ReviewWorkbench t={t7b} />)
+      await waitForPacks()
+      loadSample()
+      await findFindingId('REV-001')
+
+      fireEvent.click(screen.getByRole('button', { name: 'workbench.dual.request_button' }))
+      const dialog = screen.getByRole('dialog', { name: 'workbench.dual.dialog_heading' })
+      fireEvent.change(within(dialog).getByLabelText('workbench.dual.reviewer_email_label'), {
+        target: { value: 'reviewer@example.com' },
+      })
+      fireEvent.change(within(dialog).getByLabelText('workbench.dual.request_comment_label'), {
+        target: { value: '価格表記を確認してください' },
+      })
+      fireEvent.click(within(dialog).getByRole('button', { name: 'workbench.dual.submit' }))
+
+      await waitFor(() => expect(findJsonBody('/request-approval')).toBeTruthy())
+      expect(findJsonBody('/request-approval')).toEqual({
+        expected_revision: 4,
+        reviewer_email: 'reviewer@example.com',
+        request_comment: '価格表記を確認してください',
+        acknowledge_open_high: false,
+        acknowledge_office_exceptions: false,
+      })
+
+      const banner = await screen.findByRole('group', { name: '承認依頼中（第 1 回回付）' })
+      expect(banner).toHaveTextContent('workbench.dual.pending_lock')
+      const expectedUrl = `${window.location.origin}/?review_case_id=case-123#reviewer_token=tok-abc`
+      expect(within(banner).getByLabelText('workbench.dual.link_label')).toHaveValue(expectedUrl)
+      const portalLink = within(banner).getByRole('link', { name: 'workbench.dual.open_portal' })
+      expect(portalLink).toHaveAttribute('href', expectedUrl)
+      expect(portalLink).toHaveAttribute('target', '_blank')
+      expect(portalLink.getAttribute('rel')).toContain('noreferrer')
+      fireEvent.click(within(banner).getByRole('button', { name: 'workbench.dual.copy_link' }))
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith(expectedUrl))
+
+      // 回付中はサーバーと同じく採否・反映・再審査・削除・回付を UI でもロックする
+      expect(within(findingCard('REV-001')).getByRole('button', { name: 'workbench.decision.reject' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: /workbench\.action\.apply_accepted/ })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'workbench.action.recheck_revised' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'workbench.dual.request_button' })).toBeDisabled()
+      expect(screen.queryByRole('button', { name: 'workbench.master.replace' })).not.toBeInTheDocument()
+      openCaseMenu()
+      expect(screen.getByRole('button', { name: 'workbench.action.delete_case' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'workbench.dual.single_approve' })).toBeDisabled()
+      openCaseMenu()
+
+      fireEvent.click(within(banner).getByRole('button', { name: 'workbench.dual.withdraw' }))
+      await waitFor(() => expect(findJsonBody('/withdraw-approval')).toEqual({ expected_revision: 5 }))
+      await waitFor(() =>
+        expect(screen.queryByRole('group', { name: '承認依頼中（第 1 回回付）' })).not.toBeInTheDocument(),
+      )
+      expect(within(findingCard('REV-001')).getByRole('button', { name: 'workbench.decision.reject' })).toBeEnabled()
+      expect(screen.getByRole('button', { name: 'workbench.dual.request_button' })).toBeEnabled()
+    } finally {
+      Reflect.deleteProperty(navigator, 'clipboard')
+    }
+  })
+
+  it('shows the latest return comment and re-reviews an uploaded 2nd draft, rejecting unaccepted tracked changes', async () => {
+    const returnedCase = {
+      ...APPLIED_CASE,
+      revision: 7,
+      status: 'returned',
+      review_request: null,
+      review_decisions: [
+        {
+          decision_id: 'dec-1',
+          decision: 'returned',
+          revision: 5,
+          reviewer_name: '審査部 花子',
+          reviewer_auth_mode: 'reviewer_link_demo',
+          comment: '古い指摘',
+          decided_at: '2026-12-17T09:00:00+00:00',
+        },
+        {
+          decision_id: 'dec-2',
+          decision: 'returned',
+          revision: 7,
+          reviewer_name: '審査部 花子',
+          reviewer_auth_mode: 'reviewer_link_demo',
+          comment: '価格表記を正本と一致させてください',
+          decided_at: '2026-12-18T09:30:00+00:00',
+        },
+      ],
+    }
+    const secondDraftCase = {
+      ...SAMPLE_CASE,
+      revision: 8,
+      status: 'reviewed',
+      original_document: '2 稿目の原稿',
+      revision_diff: '--- 前稿\n+++ 2 稿目\n@@ -1 +1 @@\n-価格 4,980万円\n+価格 5,280万円',
+      findings: [{ ...SAMPLE_CASE.findings[0], finding_id: 'REV-201' }],
+    }
+    let revisionAttempts = 0
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
+      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ case: returnedCase }), { status: 201 })
+      }
+      if (url.endsWith('/api/workbench/cases/case-123/upload-revision')) {
+        revisionAttempts += 1
+        return revisionAttempts === 1
+          ? new Response(
+              JSON.stringify({ detail: { code: 'UNACCEPTED_TRACK_CHANGES', message: 'tracked changes remain' } }),
+              { status: 400 },
+            )
+          : new Response(JSON.stringify({ case: secondDraftCase }), { status: 200 })
+      }
+      return undefined
+    })
+
+    render(<ReviewWorkbench t={t7b} />)
+    await waitForPacks()
+    loadSample()
+    await findFindingId('REV-001')
+
+    const banner = screen.getByRole('group', { name: 'workbench.dual.returned_title' })
+    expect(banner).toHaveTextContent('価格表記を正本と一致させてください')
+    expect(banner).toHaveTextContent('審査部 花子 · 2026-12-18 09:30 · 第 7 版')
+    expect(banner).not.toHaveTextContent('古い指摘')
+    const uploadButton = within(banner).getByRole('button', { name: 'workbench.dual.upload_revision_rereview' })
+    expect(uploadButton).toHaveAccessibleDescription('workbench.dual.revision_hint')
+
+    const revisionInput = screen.getByLabelText('workbench.dual.revision_file_label')
+    fireEvent.change(revisionInput, { target: { files: [new File(['v2'], 'draft-v2.docx')] } })
+    expect(await screen.findByRole('alert')).toHaveTextContent('workbench.error.unaccepted_track_changes')
+    expect(getFindingId('REV-001')).toBeInTheDocument()
+
+    fireEvent.change(revisionInput, { target: { files: [new File(['v2-clean'], 'draft-v2.docx')] } })
+    await findFindingId('REV-201')
+    const revisionForm = formDataOf('/upload-revision', 1)
+    expect(revisionForm.get('file')).toHaveProperty('name', 'draft-v2.docx')
+    expect(revisionForm.get('expected_revision')).toBe('7')
+    expect(revisionForm.get('enable_llm_review')).toBe('true')
+    expect(screen.queryByRole('group', { name: 'workbench.dual.returned_title' })).not.toBeInTheDocument()
+
+    // 前稿との差分タブで 2 稿目の変更点を確認できる
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.tab.revision_diff' }))
+    expect(screen.getByText('+価格 5,280万円')).toBeInTheDocument()
+    expect(screen.getByText('-価格 4,980万円')).toBeInTheDocument()
+  })
+
+  it('verifies a file before submission against the SHA-256 pinned at approval (exact match and tampering)', async () => {
+    const approvedSha = 'a'.repeat(64)
+    const approvedCase = {
+      ...APPLIED_CASE,
+      revision: 9,
+      status: 'approved',
+      approved_artifact_sha256: approvedSha,
+      approved_artifact_filename: 'patched-review.docx',
+      approval_chain_valid: true,
+      approval_history: [
+        {
+          approval_id: 'APR-0002',
+          approved_revision: 9,
+          approver_id: 'reviewer-1',
+          approver_name: '審査部 花子',
+          approver_auth_mode: 'reviewer_link_demo',
+          approval_comment: '',
+          approved_at: '2026-12-18T10:00:00+00:00',
+          original_doc_sha256: 'a'.repeat(64),
+          revised_doc_sha256: 'b'.repeat(64),
+          findings_sha256: 'c'.repeat(64),
+          previous_chain_hash: 'GENESIS',
+          chain_hash: 'd'.repeat(64),
+          valid: true,
+          invalidated_reason: '',
+        },
+      ],
+    }
+    let verifyCalls = 0
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
+      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ case: approvedCase }), { status: 201 })
+      }
+      if (url.endsWith('/api/workbench/cases/case-123/verify-artifact')) {
+        verifyCalls += 1
+        const matched = verifyCalls === 1
+        return new Response(
+          JSON.stringify({
+            case_id: 'case-123',
+            matched,
+            uploaded_sha256: matched ? approvedSha : 'b'.repeat(64),
+            approved_artifact_sha256: approvedSha,
+            approved_artifact_filename: 'patched-review.docx',
+            message: matched ? 'match' : 'mismatch',
+          }),
+          { status: 200 },
+        )
+      }
+      return undefined
+    })
+
+    render(<ReviewWorkbench t={t7b} />)
+    await waitForPacks()
+    loadSample()
+    await findFindingId('REV-001')
+
+    const bar = screen.getByRole('group', { name: 'workbench.artifact.title' })
+    expect(bar).toHaveTextContent('patched-review.docx · sha256:aaaaaaaaaaaaaaaa…')
+    // 承認済みの案件は重ねて回付しない
+    expect(screen.getByRole('button', { name: 'workbench.dual.request_button' })).toBeDisabled()
+
+    const artifactInput = screen.getByLabelText('workbench.artifact.file_label')
+    fireEvent.change(artifactInput, { target: { files: [new File(['approved'], 'patched-review.docx')] } })
+    await waitFor(() => expect(within(bar).getByText('workbench.artifact.matched')).toBeInTheDocument())
+    expect(bar.querySelector('[data-artifact-match]')).toHaveAttribute('data-artifact-match', 'true')
+    expect(formDataOf('/verify-artifact').get('file')).toHaveProperty('name', 'patched-review.docx')
+
+    fireEvent.change(artifactInput, { target: { files: [new File(['tampered'], 'patched-review.docx')] } })
+    await waitFor(() => expect(within(bar).getByText('workbench.artifact.mismatched')).toBeInTheDocument())
+    expect(bar.querySelector('[data-artifact-match]')).toHaveAttribute('data-artifact-match', 'false')
+    expect(bar).toHaveTextContent('照合 SHA-256: bbbbbbbbbbbbbbbb…')
+    expect(within(bar).queryByText('workbench.artifact.matched')).not.toBeInTheDocument()
+  })
+
+  it('downloads the approved submission of a text-only case as .md / .txt (never .bin) without fabricated patch counts (B10)', async () => {
+    const approvedSha = 'a'.repeat(64)
+    const textApprovedCase = {
+      ...APPLIED_CASE,
+      revision: 9,
+      status: 'approved',
+      source_filename: 'チラシ.md',
+      has_preserved_source_binary: false,
+      source_binary_ext: '',
+      approved_artifact_sha256: approvedSha,
+      approved_artifact_filename: 'チラシ-approved.md',
+    }
+    const downloads: string[] = []
+    vi.stubGlobal('URL', { ...URL, createObjectURL: vi.fn(() => 'blob:approved'), revokeObjectURL: vi.fn() })
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(function (this: HTMLAnchorElement) {
+        downloads.push(this.download)
+      })
+    let exportCalls = 0
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
+      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ case: textApprovedCase }), { status: 201 })
+      }
+      if (url.includes('/export?format=original')) {
+        exportCalls += 1
+        return exportCalls === 1
+          ? new Response(new Blob(['# 承認版']), {
+              status: 200,
+              headers: {
+                'Content-Disposition': `attachment; filename="approved.md"; filename*=UTF-8''${encodeURIComponent('チラシ-approved.md')}`,
+                'X-Workbench-Approved-Artifact': 'true',
+                'X-Workbench-Artifact-Sha256': approvedSha,
+                'X-Workbench-Preserved-Format': 'md',
+                'X-Workbench-Case-Revision': '9',
+              },
+            })
+          : new Response(new Blob(['承認版']), {
+              status: 200,
+              // 旧ヘッダー名（承認版の出所・SHA-256）でも承認版として扱う
+              headers: {
+                'Content-Disposition': 'attachment; filename="draft-approved.txt"',
+                'X-Workbench-Artifact-Source': 'approved_immutable',
+                'X-Workbench-Approved-Artifact-Sha256': approvedSha,
+                'X-Workbench-Preserved-Format': 'txt',
+              },
+            })
+      }
+      return undefined
+    })
+
+    try {
+      render(<ReviewWorkbench t={t7b} />)
+      await waitForPacks()
+      loadSample()
+      await findFindingId('REV-001')
+
+      // 原本バイナリを保管していないテキスト案件でも、承認済み提出版はダウンロードできる
+      const bar = screen.getByRole('group', { name: 'workbench.artifact.title' })
+      const download = within(bar).getByRole('button', { name: 'workbench.artifact.download' })
+      fireEvent.click(download)
+
+      const summary = await screen.findByRole('group', { name: 'workbench.export.summary_label' })
+      expect(summary).toHaveTextContent(`承認版を取得（SHA-256: ${'a'.repeat(16)}…）`)
+      expect(summary).toHaveTextContent(`sha256:${approvedSha}`)
+      expect(summary).toHaveTextContent('.MD')
+      expect(summary).not.toHaveTextContent('workbench.export.original_summary')
+      expect(summary).not.toHaveTextContent('workbench.export.no_patch_counts')
+      expect(downloads).toEqual(['チラシ-approved.md'])
+      const exportUrl = String(mockFetch.mock.calls.find((c) => String(c[0]).includes('/export?format=original'))?.[0])
+      expect(exportUrl).toContain('expected_revision=9')
+
+      fireEvent.click(download)
+      await waitFor(() => expect(downloads).toEqual(['チラシ-approved.md', 'draft-approved.txt']))
+      expect(screen.getByRole('group', { name: 'workbench.export.summary_label' })).toHaveTextContent('.TXT')
+    } finally {
+      clickSpy.mockRestore()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('distinguishes a broken approval chain, a stale pinned hash and an unapproved case when verifying a submission (N7)', async () => {
+    const approvedSha = 'a'.repeat(64)
+    const approvedCase = {
+      ...APPLIED_CASE,
+      revision: 9,
+      status: 'approved',
+      approved_artifact_sha256: approvedSha,
+      approved_artifact_filename: 'patched-review.docx',
+    }
+    const verifyResponses = [
+      {
+        matched: false,
+        status: 'invalid_approval',
+        uploaded_sha256: approvedSha,
+        approved_artifact_sha256: approvedSha,
+        message: '承認記録の整合性検証に失敗したため照合できません: chain_hash mismatch',
+      },
+      // サーバーが一致と返しても、照合に使った承認版 SHA-256 が画面の承認記録と違えば一致とは表示しない
+      {
+        matched: true,
+        status: 'matched',
+        uploaded_sha256: 'f'.repeat(64),
+        approved_artifact_sha256: 'f'.repeat(64),
+        message: 'match',
+      },
+      {
+        matched: false,
+        status: 'not_approved',
+        uploaded_sha256: 'b'.repeat(64),
+        approved_artifact_sha256: '',
+        message: 'この案件には有効な承認版がありません。',
+      },
+    ]
+    let verifyCalls = 0
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
+      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ case: approvedCase }), { status: 201 })
+      }
+      if (url.endsWith('/api/workbench/cases/case-123/verify-artifact')) {
+        const body = verifyResponses[verifyCalls]
+        verifyCalls += 1
+        return new Response(
+          JSON.stringify({ case_id: 'case-123', approved_artifact_filename: 'patched-review.docx', ...body }),
+          { status: 200 },
+        )
+      }
+      return undefined
+    })
+
+    render(<ReviewWorkbench t={t7b} />)
+    await waitForPacks()
+    loadSample()
+    await findFindingId('REV-001')
+
+    const bar = screen.getByRole('group', { name: 'workbench.artifact.title' })
+    const artifactInput = screen.getByLabelText('workbench.artifact.file_label')
+    const verdict = () => bar.querySelector('[data-artifact-status]')
+    const verify = () =>
+      fireEvent.change(artifactInput, { target: { files: [new File(['submission'], 'patched-review.docx')] } })
+
+    verify()
+    await waitFor(() => expect(verdict()).toHaveAttribute('data-artifact-status', 'invalid_approval'))
+    expect(verdict()).toHaveAttribute('data-artifact-match', 'false')
+    expect(verdict()).toHaveTextContent('workbench.artifact.invalid_approval')
+    expect(verdict()).toHaveTextContent('承認記録の整合性検証に失敗したため照合できません: chain_hash mismatch')
+
+    verify()
+    await waitFor(() => expect(verdict()).toHaveTextContent('workbench.artifact.pinned_sha_mismatch'))
+    expect(verdict()).toHaveAttribute('data-artifact-status', 'invalid_approval')
+    expect(within(bar).queryByText('workbench.artifact.matched')).not.toBeInTheDocument()
+
+    verify()
+    await waitFor(() => expect(verdict()).toHaveAttribute('data-artifact-status', 'not_approved'))
+    expect(verdict()).toHaveTextContent('workbench.artifact.not_approved')
+    expect(verdict()).toHaveTextContent('この案件には有効な承認版がありません。')
+  })
+
+  it('keeps the master row selector after a manual pick, accepts a 1-based row beyond the candidates, and resets to auto (N11)', async () => {
+    const manualCase = {
+      ...SAMPLE_CASE,
+      selected_master_row_index: 3,
+      master_dataset: {
+        filename: '物件台帳.xlsx',
+        sheet_name: 'Sheet1',
+        headers: ['物件ID', '物件名', '販売価格'],
+        row_count: 40,
+        matched_row_index: 3,
+        matched_record_key: 'P-003 パークタワー',
+        match_status: 'manual',
+        candidate_rows: [
+          { row_index: 2, key: 'P-002 パークハウス', preview: '販売価格 4,980万円' },
+          { row_index: 3, key: 'P-003 パークタワー', preview: '販売価格 5,280万円' },
+        ],
+        matched_row_values: { 販売価格: '5,280万円' },
+      },
+    }
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
+      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ case: manualCase }), { status: 201 })
+      }
+      if (url.endsWith('/api/workbench/cases/case-123/review') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ case: manualCase }), { status: 200 })
+      }
+      return undefined
+    })
+    const reviewBodies = () =>
+      mockFetch.mock.calls
+        .filter((c) => String(c[0]).endsWith('/api/workbench/cases/case-123/review'))
+        .map((c) => JSON.parse(String((c[1] as RequestInit).body)) as Record<string, unknown>)
+
+    render(<ReviewWorkbench t={t7b} />)
+    await waitForPacks()
+    loadSample()
+    await findFindingId('REV-001')
+
+    const masterStatus = screen.getByRole('group', { name: 'workbench.master.status_label' })
+    expect(masterStatus).toHaveTextContent('正本突合済: 物件台帳.xlsx (P-003 パークタワー)')
+    expect(within(masterStatus).getByRole('combobox', { name: 'workbench.master.row_select_label' })).toBeEnabled()
+    const rowNumber = within(masterStatus).getByRole('spinbutton', { name: 'workbench.master.row_number_label' })
+    expect(rowNumber).toHaveAttribute('min', '1')
+    expect(rowNumber).toHaveAttribute('max', '40')
+    const submitRow = within(masterStatus).getByRole('button', { name: 'workbench.master.row_number_submit' })
+
+    fireEvent.change(rowNumber, { target: { value: '41' } })
+    fireEvent.click(submitRow)
+    expect(screen.getByRole('alert')).toHaveTextContent('workbench.master.row_number_invalid')
+    expect(reviewBodies()).toHaveLength(0)
+
+    fireEvent.change(rowNumber, { target: { value: '33' } })
+    fireEvent.click(submitRow)
+    await waitFor(() => expect(reviewBodies()).toHaveLength(1))
+    expect(reviewBodies()[0]).toMatchObject({ expected_revision: 2, selected_master_row_index: 33 })
+
+    const resetAuto = await screen.findByRole('button', { name: 'workbench.master.reset_auto' })
+    await waitFor(() => expect(resetAuto).toBeEnabled())
+    fireEvent.click(resetAuto)
+    await waitFor(() => expect(reviewBodies()).toHaveLength(2))
+    expect(reviewBodies()[1]).toMatchObject({ selected_master_row_index: 0 })
+  })
+
+  it('carries the admin AI opt-out and review model into master attach and 2nd-draft upload (N5)', async () => {
+    const returnedCase = { ...APPLIED_CASE, status: 'returned', review_request: null }
+    mockWorkbenchApi(PHASE3_DOMAINS, (url, init) => {
+      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ case: returnedCase }), { status: 201 })
+      }
+      if (url.endsWith('/case-123/master-data') || url.endsWith('/case-123/upload-revision')) {
+        return new Response(JSON.stringify({ case: returnedCase }), { status: 200 })
+      }
+      return undefined
+    })
+    const called = (suffix: string) => mockFetch.mock.calls.some((c) => String(c[0]).endsWith(suffix))
+
+    render(<ReviewWorkbench t={t7b} presenterMode />)
+    await waitForPacks()
+    fireEvent.change(screen.getByRole('combobox', { name: 'workbench.model.select_label' }), {
+      target: { value: 'Microsoft-Decision-1.1' },
+    })
+    loadSample()
+    await findFindingId('REV-001')
+
+    fireEvent.change(screen.getByLabelText('workbench.master.intake_label'), {
+      target: { files: [new File(['csv'], '価格表.csv')] },
+    })
+    await waitFor(() => expect(called('/master-data')).toBe(true))
+    const attachForm = formDataOf('/master-data')
+    expect(attachForm.get('enable_llm_review')).toBe('true')
+    expect(attachForm.get('review_model')).toBe('Microsoft-Decision-1.1')
+    await waitFor(() => expect(screen.getByRole('button', { name: 'workbench.master.attach' })).toBeEnabled())
+
+    // 管理者が AI 確認を OFF にしたら、2 稿目の再審査も OFF のまま送り、検証モデルは送らない
+    fireEvent.click(screen.getByRole('button', { name: /workbench\.action\.llm_toggle/ }))
+    fireEvent.change(screen.getByLabelText('workbench.dual.revision_file_label'), {
+      target: { files: [new File(['v2'], 'draft-v2.docx')] },
+    })
+    await waitFor(() => expect(called('/upload-revision')).toBe(true))
+    const revisionForm = formDataOf('/upload-revision')
+    expect(revisionForm.get('enable_llm_review')).toBe('false')
+    expect(revisionForm.get('review_model')).toBeNull()
+  })
+
+  it('starts every newly opened case with an empty reviewer email and request note (N12)', async () => {
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) =>
+      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+        ? new Response(JSON.stringify({ case: APPLIED_CASE }), { status: 201 })
+        : undefined,
+    )
+
+    render(<ReviewWorkbench t={t7b} />)
+    await waitForPacks()
+    loadSample()
+    await findFindingId('REV-001')
+
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.dual.request_button' }))
+    const firstDialog = screen.getByRole('dialog', { name: 'workbench.dual.dialog_heading' })
+    fireEvent.change(within(firstDialog).getByLabelText('workbench.dual.reviewer_email_label'), {
+      target: { value: 'old-reviewer@example.com' },
+    })
+    fireEvent.change(within(firstDialog).getByLabelText('workbench.dual.request_comment_label'), {
+      target: { value: '前の案件への申し送り' },
+    })
+    fireEvent.click(within(firstDialog).getByRole('button', { name: 'workbench.dual.close' }))
+
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.action.new_case' }))
+    await waitFor(() => expect(queryFindingId('REV-001')).not.toBeInTheDocument())
+    loadSample()
+    await findFindingId('REV-001')
+
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.dual.request_button' }))
+    const nextDialog = screen.getByRole('dialog', { name: 'workbench.dual.dialog_heading' })
+    expect(within(nextDialog).getByLabelText('workbench.dual.reviewer_email_label')).toHaveValue('')
+    expect(within(nextDialog).getByLabelText('workbench.dual.request_comment_label')).toHaveValue('')
   })
 })

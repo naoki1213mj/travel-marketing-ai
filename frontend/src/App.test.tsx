@@ -233,6 +233,14 @@ vi.mock('./lib/workbench-client', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./lib/workbench-client')>()),
   fetchArchitectureSummary: () => mockFetchArchitectureSummary(),
 }))
+const mockWorkbenchReviewPortalProps = vi.fn()
+vi.mock('./components/WorkbenchReviewPortal', () => ({
+  WorkbenchReviewPortal: (props: { caseId: string; reviewerToken: string }) => {
+    mockWorkbenchReviewPortalProps(props)
+    // 承認 token は DOM に出さない（実装と同じく props でだけ受け渡す）
+    return <div data-testid="workbench-review-portal" data-case-id={props.caseId} />
+  },
+}))
 
 const mockWorkbenchCase: ReviewCase = {
   case_id: 'case-arch',
@@ -322,6 +330,7 @@ describe('App', () => {
     mockVideoPreviewProps.mockClear()
     mockRefineChatProps.mockClear()
     mockFetchArchitectureSummary.mockClear()
+    mockWorkbenchReviewPortalProps.mockClear()
     realSSE.connectSSE.mockClear()
     realSSE.sendApproval.mockClear()
     // 既定起動は審査ワークベンチのため、旅行 4IQ ショーケースの検証は ?mode=pipeline（旧エイリアス）で明示的に開く
@@ -563,6 +572,60 @@ describe('App', () => {
       expect(screen.getByRole('button', { name: 'app.architecture.open' })).toBeInTheDocument()
     },
   )
+
+  it('renders only the standalone reviewer portal at /?review_case_id=c1#reviewer_token=tok1 without the SSE hook or creator controls', () => {
+    window.history.replaceState({}, '', '/?review_case_id=c1#reviewer_token=tok1')
+
+    render(<App />)
+
+    const portal = within(screen.getByRole('main')).getByTestId('workbench-review-portal')
+    expect(portal).toHaveAttribute('data-case-id', 'c1')
+    expect(portal).not.toHaveTextContent('tok1')
+    expect(mockWorkbenchReviewPortalProps).toHaveBeenLastCalledWith(
+      expect.objectContaining({ caseId: 'c1', reviewerToken: 'tok1' }),
+    )
+    expect(screen.getByRole('heading', { level: 1, name: 'workbench.portal.title' })).toBeInTheDocument()
+    expect(document.title).toBe('workbench.portal.title | app.unified_title')
+    // 承認者ポータルは単独で開き、旅行ショーケースの SSE hook も作成者向けの審査ワークベンチもマウントしない
+    expect(mockUseSSE).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('review-workbench')).not.toBeInTheDocument()
+    expect(screen.queryByText('Workflow')).not.toBeInTheDocument()
+    expect(screen.queryByText('app.admin.badge')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'app.architecture.open' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'app.display_settings' })).not.toBeInTheDocument()
+    // 承認 token は URL ハッシュにだけ残し、クエリ文字列へ移さない
+    expect(window.location.search).toBe('?review_case_id=c1')
+    expect(window.location.hash).toBe('#reviewer_token=tok1')
+  })
+
+  it('restores the reviewer portal once after the Entra sign-in redirect returns to the base path, ignoring stale entries', () => {
+    window.sessionStorage.setItem(
+      'workbenchReviewPortalReturn',
+      JSON.stringify({ caseId: 'c2', reviewerToken: 'tok2', savedAt: Date.now() }),
+    )
+    window.history.replaceState({}, '', '/')
+
+    const { unmount } = render(<App />)
+
+    expect(screen.getByTestId('workbench-review-portal')).toHaveAttribute('data-case-id', 'c2')
+    expect(mockWorkbenchReviewPortalProps).toHaveBeenLastCalledWith(
+      expect.objectContaining({ caseId: 'c2', reviewerToken: 'tok2' }),
+    )
+    expect(window.location.search).toBe('?review_case_id=c2')
+    expect(window.location.hash).toBe('#reviewer_token=tok2')
+    expect(window.sessionStorage.getItem('workbenchReviewPortalReturn')).toBeNull()
+    unmount()
+
+    window.sessionStorage.setItem(
+      'workbenchReviewPortalReturn',
+      JSON.stringify({ caseId: 'c3', reviewerToken: 'tok3', savedAt: Date.now() - 60 * 60 * 1000 }),
+    )
+    window.history.replaceState({}, '', '/')
+    render(<App />)
+    expect(screen.queryByTestId('workbench-review-portal')).not.toBeInTheDocument()
+    expect(screen.getByTestId('review-workbench')).toBeInTheDocument()
+    expect(window.sessionStorage.getItem('workbenchReviewPortalReturn')).toBeNull()
+  })
 
   it('provides a skip link and a single main landmark without rewriting the URL hash', () => {
     mockUseSSE.mockReturnValue({
