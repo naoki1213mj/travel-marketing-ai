@@ -501,8 +501,10 @@ class TestReviewPipelineIntegration:
         pack = get_domain_pack("legal_regulatory")
         assert pack is not None
         findings, _ = evaluate_document_deterministic(pack, _LEGAL_DRAFT)
+        # Phase 7B 以前の指摘ペイロード（e-Gov 参照・検出層・信頼度・正本引用フィールドを持たない形式）
+        pre_7b_fields = {"statutory_reference", "detection_tier", "confidence", "master_citation"}
         legacy_payload = [
-            {k: v for k, v in f.model_dump(mode="json").items() if k != "statutory_reference"} for f in findings
+            {k: v for k, v in f.model_dump(mode="json").items() if k not in pre_7b_fields} for f in findings
         ]
         legacy_hash = hashlib.sha256(
             json.dumps(legacy_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")

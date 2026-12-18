@@ -1078,12 +1078,21 @@ Azure Speech STT 用の短命 authorization token を Managed Identity で発行
 | --- | --- |
 | `GET /api/domains` | 内蔵 6 業界 Pack + 呼び出し元所有者専用カスタム Pack 一覧 |
 | `GET /api/architecture/summary` | 非機密ランタイム構成（`storage_backend` / `binary_storage_backend` / `max_binary_bytes` 等） |
-| `POST /api/workbench/cases` / `POST /api/workbench/cases/upload` | テキストまたは Office / PDF 取り込みによる案件作成（`WORKBENCH_BLOB_STORAGE_ACCOUNT_URL` 構成時は Office 原本最大 50MB、非構成時は 10MB） |
-| `POST /api/workbench/cases/{case_id}/review` | 審査実行および修正版非破壊再検査（`target_source="revised"`）。案件作成時の `pack_snapshot` 版で固定検査し、`migrate_to_latest_pack=true` 時のみ最新版へ明示移行 |
+| `POST /api/workbench/cases` / `POST /api/workbench/cases/upload` | テキストまたは Office / PDF 取り込みによる案件作成（`WORKBENCH_BLOB_STORAGE_ACCOUNT_URL` 構成時は Office 原本最大 50MB、非構成時は 10MB）。upload は任意で正本 `master_file`（`.xlsx` / `.csv`）と `selected_master_row_index` を受け付ける。正本の添付に失敗した場合は、この要求で作成した下書き（作成直後の revision）だけを巻き戻し、並行要求が既に更新した案件は削除しない |
+| `POST /api/workbench/cases/{case_id}/review` | 二層審査（Layer 1: 決定的ルール + 構造化正本突合 / Layer 2: 全文チャンク AI 確認候補、`enable_llm_review` 既定 `true`・Foundry 未接続時は `foundry_llm` を `fallback` として記録）および修正版非破壊再検査（`target_source="revised"`）。案件作成時の `pack_snapshot` 版で固定検査し、`migrate_to_latest_pack=true` 時のみ最新版へ明示移行。`selected_master_row_index` で正本の対象行を手動指定（`0` で解除） |
 | `PATCH /api/workbench/cases/{case_id}/findings/{finding_id}` | 指摘単位の採否更新（`expected_revision` 楽観ロック必須） |
-| `POST /api/workbench/cases/{case_id}/apply` / `/approve` | 採用指摘の局所適用およびハッシュ連鎖承認 |
-| `GET /api/workbench/cases/{case_id}/export` | `format=xlsx \| docx \| pptx \| md \| original \| docx_redline`（`expected_revision` 検証付き） |
-| `DELETE /api/workbench/cases/{case_id}` | 案件本体と保管済み原本バイナリの所有者チェック付き削除 |
+| `POST /api/workbench/cases/{case_id}/apply` / `/approve` | 採用指摘の局所適用およびハッシュ連鎖承認（`/approve` は単独承認。回付中は職務分掌判定より先に `409 CASE_LOCKED_PENDING_REVIEW`、`WORKBENCH_REQUIRE_DUAL_APPROVAL=true` では Entra ID 案件を `403 DUAL_APPROVAL_REQUIRED` で拒否、Entra 利用者の単独承認は `self_exception` として記録。承認コメントは 500 文字以内） |
+| `POST /api/workbench/cases/{case_id}/master-data` | 正本（物件台帳・価格表・商品マスター、5MB・2,000 行・保管ストア上限）の添付・差し替えと再審査（`enable_llm_review` / `review_model` を受け付ける）。正本は添付操作ごとに一意なスロット（`master:{SHA-256 先頭 16 桁}:{nonce}`）へ段階保存し、正本メタデータと二層審査の結果を 1 回の CAS で確定（失敗時は案件を変更しない）。指摘には `detection_tier="master_data"` とセル座標付き `master_citation` を付与 |
+| `POST /api/workbench/cases/{case_id}/request-approval` | 承認前提条件を検証して承認者リンク（`review_portal_url`、トークンは URL フラグメントで 1 回だけ返却・DB には SHA-256 のみ）を発行し、案件を `pending_review`（変更ロック）へ遷移。`WORKBENCH_APPROVAL_TRIGGER_URL` 構成時は `pending_review` の確定後にだけ通知し、成功時は `delivery_mode="workflow"`（失敗時は `manual` のまま共有リンクを返す） |
+| `POST /api/workbench/cases/{case_id}/withdraw-approval` | 回付の取下げ（承認者リンクを即時失効し `applied` へ復帰） |
+| `GET /api/workbench/cases/{case_id}/review-portal` | 承認者の閲覧（`X-Reviewer-Token` ヘッダー必須・7 日で `410 REVIEW_TOKEN_EXPIRED`・Entra ID 作成案件は同一テナントの Entra 認証必須） |
+| `POST /api/workbench/cases/{case_id}/review-portal/decision` | 承認者の承認 / 差し戻し（作成者本人は `403 SELF_APPROVAL_FORBIDDEN`、差し戻しはコメント必須・500 文字以内、未解決 High / Office 未反映は承認者自身の確認とコメント必須）。提出用成果物を承認確定より前に承認操作ごとに一意なスロット（`approved_artifact:{SHA-256 先頭 16 桁}:{nonce}`）へ不変保存し、保存に失敗した場合は承認せず `503`（承認者リンクは有効なまま） |
+| `POST /api/workbench/cases/{case_id}/upload-revision` | 2 稿目の取込（未承諾の変更履歴を含む `.docx` は `400 UNACCEPTED_TRACK_CHANGES`、直近 5 世代保持、`enable_llm_review` / `review_model` を受け付ける）。保管ストア上限（Blob 50MB / Cosmos DB 1.2MB / SQLite 10MB）を超える Office ファイルは案件を変更せず `413`。2 稿目を `rev-{世代}-{SHA-256 先頭 8 桁}:{nonce}` へ段階保存し、`revision_diff`・再審査結果と合わせて 1 回の CAS で確定 |
+| `POST /api/workbench/cases/{case_id}/verify-artifact` | 提出ファイルと不変承認版の SHA-256 照合（`status`: `matched` / `mismatch` / `invalid_approval` / `not_approved`、`matched` / `uploaded_sha256` / `approved_artifact_sha256` / `approved_artifact_filename` / `message`） |
+| `GET /api/workbench/cases/{case_id}/export` | `format=xlsx \| docx \| pptx \| md \| original \| docx_redline`（`expected_revision` 検証付き）。承認済み案件の `original` は承認時に不変保存した提出用成果物をそのまま返し、`X-Workbench-Approved-Artifact: true` / `X-Workbench-Artifact-Sha256` と（Office 原本の場合）承認時の反映検証件数 `X-Workbench-Office-Patched-Count` / `-Skipped-Formula-Count` / `-Unmapped-Count` を付与 |
+| `DELETE /api/workbench/cases/{case_id}` | 案件本体と保管済み原本・正本・承認版・2 稿目以降の原本の所有者チェック付き削除。案件は状態確認時の revision / ETag を条件に削除し、回付中（読込後の遷移を含む）は `409 CASE_LOCKED_PENDING_REVIEW`、並行更新は `409`（いずれもバイナリは削除しない） |
+
+保管ストア（Cosmos DB / Blob / SQLite のロック競合 `database is locked` 等）の障害はいずれの操作でも `503` を返し、案件・承認者リンクは変更しません。回付中（`pending_review`）の案件に対する採否変更・適用・再審査・正本添付・2 稿目取込・単独承認・削除はすべて `409`（`{"error": "CASE_LOCKED_PENDING_REVIEW: …", "code": "CASE_LOCKED_PENDING_REVIEW"}`）で拒否されます。`WORKBENCH_AUDIT_HMAC_KEY` を構成すると承認レコードのチェーンハッシュに HMAC-SHA256 署名を付与し、検証時に署名を必須とします。承認者リンクのベース URL は `WORKBENCH_PUBLIC_BASE_URL` → `PUBLIC_APP_BASE_URL` → リクエストのベース URL の順に解決し、APIM 等のパス（例: `https://gateway.example/app`）を保持します。
 
 ### Rule Pack Studio（所有者分離カスタム Pack）
 

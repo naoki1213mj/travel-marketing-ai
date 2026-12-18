@@ -285,6 +285,7 @@ export function WorkbenchApprovalDialog({
               <textarea
                 id={commentId}
                 rows={3}
+                maxLength={500}
                 value={approvalComment}
                 onChange={(event) => onApprovalCommentChange(event.target.value)}
                 placeholder={t('workbench.approval.comment_placeholder')}

@@ -350,6 +350,155 @@ def iter_docx_physical_cells(row: Any) -> list[Any]:
     return cells
 
 
+# ---------------------------------------------------------------------------
+# Word 補助領域（ヘッダー / フッター / 脚注 / テキストボックス）の抽出
+#   `_extract_docx_text` と `_DocxSession` が同一の行を同一順序で再現するための共通関数。
+#   補助領域の行は本文の後ろへ追記するため、本文の行番号は従来抽出と変わらない。
+# ---------------------------------------------------------------------------
+
+DOCX_HEADER_PREFIX = "[ヘッダー] "
+DOCX_FOOTER_PREFIX = "[フッター] "
+DOCX_FOOTNOTE_PREFIX = "[脚注] "
+DOCX_TEXTBOX_PREFIX = "[テキストボックス] "
+DOCX_SUPPLEMENTARY_PREFIXES = (DOCX_HEADER_PREFIX, DOCX_FOOTER_PREFIX, DOCX_FOOTNOTE_PREFIX, DOCX_TEXTBOX_PREFIX)
+_WML_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_OFFICE_REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_PACKAGE_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+_FOOTNOTE_SKIP_TYPES = frozenset({"separator", "continuationSeparator", "continuationNotice"})
+_LINE_BOUNDARY_RE = re.compile(r"[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]+")
+
+
+def _single_line(text: str) -> str:
+    """補助領域の段落テキストを 1 行へ畳む（改行・行境界文字は空白へ置換）。"""
+    return _LINE_BOUNDARY_RE.sub(" ", text or "").strip()
+
+
+def _docx_rel_targets(zf: zipfile.ZipFile) -> dict[str, tuple[str, str]]:
+    """document.xml.rels の rId → (関係種別の末尾, パッケージ内パス) を返す（外部参照は除外）。"""
+    from docx.oxml import parse_xml
+
+    try:
+        rels_root = parse_xml(zf.read("word/_rels/document.xml.rels"))
+    except (KeyError, ValueError, SyntaxError):
+        return {}
+    targets: dict[str, tuple[str, str]] = {}
+    for rel in rels_root.iter(f"{{{_PACKAGE_REL_NS}}}Relationship"):
+        if (rel.get("TargetMode") or "").lower() == "external":
+            continue
+        rel_id = rel.get("Id") or ""
+        target = rel.get("Target") or ""
+        if not rel_id or not target:
+            continue
+        path = target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join("word", target))
+        targets[rel_id] = ((rel.get("Type") or "").rsplit("/", 1)[-1], path)
+    return targets
+
+
+def _docx_part_root(zf: zipfile.ZipFile, path: str) -> Any | None:
+    from docx.oxml import parse_xml
+
+    try:
+        return parse_xml(zf.read(path))
+    except KeyError:
+        return None
+    except (ValueError, SyntaxError) as exc:
+        logger.warning("Word 補助領域パーツ %s を解析できないため抽出をスキップしました: %s", path, exc)
+        return None
+
+
+_MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
+
+def _paragraph_region(element: Any) -> tuple[bool, bool]:
+    """段落の (テキストボックス内か, 代替表示 `mc:Fallback` 内か) を返す。
+
+    Word は同じ図形を DrawingML（`mc:Choice`）と VML（`mc:Fallback`）の 2 通りで保存するため、
+    `mc:Fallback` 内の段落は同じ図形の重複表現として抽出しない。
+    """
+    in_textbox = False
+    in_fallback = False
+    parent = element.getparent()
+    while parent is not None:
+        if parent.tag == f"{{{_WML_NS}}}txbxContent":
+            in_textbox = True
+        elif parent.tag == f"{{{_MC_NS}}}Fallback":
+            in_fallback = True
+        parent = parent.getparent()
+    return in_textbox, in_fallback
+
+
+def _paragraph_texts(root: Any, *, textbox: bool) -> list[str]:
+    """パーツ内の段落テキスト（textbox=True ならテキストボックス内、False なら外側の段落のみ）を返す。"""
+    from docx.text.paragraph import Paragraph
+
+    texts: list[str] = []
+    for p_elem in root.iter(f"{{{_WML_NS}}}p"):
+        in_textbox, in_fallback = _paragraph_region(p_elem)
+        if in_fallback or in_textbox != textbox:
+            continue
+        text = _single_line(Paragraph(p_elem, None).text)
+        if text:
+            texts.append(text)
+    return texts
+
+
+def docx_supplementary_lines(raw: bytes) -> list[str]:
+    """Word のヘッダー・フッター・脚注・テキストボックスを接頭辞付きの 1 行ずつに抽出する。
+
+    - ヘッダー / フッター: セクション参照順に重複除去（同一パーツ・同一文言は 1 回のみ）
+    - 脚注: `word/footnotes.xml` の本文脚注（区切り線・継続区切りは除外）
+    - テキストボックス: 本文・ヘッダー・フッター内の `w:txbxContent` の段落をすべて抽出する。本文と同じ文言でも
+      独立した図形の記載として審査・未反映報告の対象にし、同じ図形の代替表示（`mc:Fallback`）だけを除外する
+
+    `_extract_docx_text` と `_DocxSession` の双方から呼ばれ、同じ入力に対して常に同じ行を返す。
+    """
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+    except zipfile.BadZipFile:
+        return []
+    with zf:
+        rels = _docx_rel_targets(zf)
+        document_root = _docx_part_root(zf, "word/document.xml")
+        header_paths: list[str] = []
+        footer_paths: list[str] = []
+        if document_root is not None:
+            for ref_tag, bucket in (("headerReference", header_paths), ("footerReference", footer_paths)):
+                for ref in document_root.iter(f"{{{_WML_NS}}}{ref_tag}"):
+                    resolved = rels.get(ref.get(f"{{{_OFFICE_REL_NS}}}id") or "")
+                    if resolved is not None and resolved[1] not in bucket:
+                        bucket.append(resolved[1])
+        footnote_path = next((path for kind, path in rels.values() if kind == "footnotes"), "")
+
+        header_roots = [root for root in (_docx_part_root(zf, p) for p in header_paths) if root is not None]
+        footer_roots = [root for root in (_docx_part_root(zf, p) for p in footer_paths) if root is not None]
+        footnote_root = _docx_part_root(zf, footnote_path) if footnote_path else None
+
+    lines: list[str] = []
+    for prefix, roots in ((DOCX_HEADER_PREFIX, header_roots), (DOCX_FOOTER_PREFIX, footer_roots)):
+        seen: set[str] = set()
+        for root in roots:
+            for text in _paragraph_texts(root, textbox=False):
+                if text not in seen:
+                    seen.add(text)
+                    lines.append(f"{prefix}{text}")
+
+    if footnote_root is not None:
+        from docx.text.paragraph import Paragraph
+
+        for footnote in footnote_root.iter(f"{{{_WML_NS}}}footnote"):
+            if (footnote.get(f"{{{_WML_NS}}}type") or "") in _FOOTNOTE_SKIP_TYPES:
+                continue
+            for p_elem in footnote.iter(f"{{{_WML_NS}}}p"):
+                text = _single_line(Paragraph(p_elem, None).text)
+                if text:
+                    lines.append(f"{DOCX_FOOTNOTE_PREFIX}{text}")
+
+    for root in [r for r in (document_root,) if r is not None] + header_roots + footer_roots:
+        for text in _paragraph_texts(root, textbox=True):
+            lines.append(f"{DOCX_TEXTBOX_PREFIX}{text}")
+    return lines
+
+
 def _docx_atoms(p_elem: Any) -> list[_Atom]:
     """python-docx の CT_P.text と同じ順序・同じ文字表現で原子要素を列挙する。"""
     from docx.oxml.ns import qn
@@ -1114,13 +1263,15 @@ class _DocxDocumentSession(_OfficeSession):
 
 
 class _DocxSession(_DocxDocumentSession):
-    """`_extract_docx_text` と同じ本文順（段落 → 表 `[表 N]` + 行）で再構築する。
+    """`_extract_docx_text` と同じ本文順（段落 → 表 `[表 N]` + 行 → 補助領域）で再構築する。
 
     `dedupe_merged_cells=False` は結合セルを論理グリッド位置ごとに重複出力していた旧抽出器の再現で、
     旧形式で作成済みの案件原文と行を対応付けるためだけに使う（重複出現は別名参照として衝突判定する）。
+    `include_supplementary=True` はヘッダー・フッター・脚注・テキストボックスを本文の後ろへ追記する現行抽出器の
+    再現で、補助領域の行は書き込み先を持たない（採用指摘は unmapped として手動対応を明示する）。
     """
 
-    def __init__(self, raw: bytes, *, dedupe_merged_cells: bool = True) -> None:
+    def __init__(self, raw: bytes, *, dedupe_merged_cells: bool = True, include_supplementary: bool = True) -> None:
         from docx import Document
         from docx.table import Table
         from docx.text.paragraph import Paragraph
@@ -1149,6 +1300,8 @@ class _DocxSession(_DocxDocumentSession):
                         table_count += 1
                         extractor_lines.append(_pchars(f"[表 {table_count}]", None))
                         extractor_lines.extend(table_rows)
+        if include_supplementary:
+            extractor_lines.extend(_pchars(line, None) for line in docx_supplementary_lines(raw))
         self.lines = _psplitlines(_normalize_like_case(_pjoin(extractor_lines, "\n")))
 
     def _paragraph_chars(self, paragraph: Any) -> list[_PChar]:
@@ -1701,13 +1854,18 @@ def _validate_office_input(
 
 
 def _open_aligned_docx_session(raw_bytes: bytes, original_document: str) -> _DocxSession:
-    """案件原文と対応付く Word セッションを開く（結合セルを重複出力していた旧抽出器の案件は旧走査で対応付ける）。"""
-    session = _DocxSession(raw_bytes)
-    if not _session_matches(session, original_document):
-        legacy_session = _DocxSession(raw_bytes, dedupe_merged_cells=False)
-        if _session_matches(legacy_session, original_document):
-            return legacy_session
-    return session
+    """案件原文と対応付く Word セッションを開く。
+
+    現行抽出（補助領域あり）→ 補助領域抽出の導入前に作成した案件（本文のみ）→ 結合セルを重複出力していた
+    旧抽出器の案件、の順に原文と一致する再構築を選ぶ（いずれも一致しなければ現行抽出のセッションを返す）。
+    """
+    sessions: list[_DocxSession] = []
+    for dedupe, supplementary in ((True, True), (True, False), (False, False)):
+        session = _DocxSession(raw_bytes, dedupe_merged_cells=dedupe, include_supplementary=supplementary)
+        if _session_matches(session, original_document):
+            return session
+        sessions.append(session)
+    return sessions[0]
 
 
 def patch_office_binary(

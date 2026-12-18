@@ -842,7 +842,10 @@ class _MinimalCosmosContainer:
             raise _FakeBlobError(404)
         return dict(self.items[(item, partition_key)])
 
-    def delete_item(self, item: str, partition_key: str) -> None:
+    def delete_item(self, item: str, partition_key: str, etag: str | None = None, match_condition: object = None) -> None:
+        current = self.items.get((item, partition_key))
+        if current is not None and etag is not None and current.get("_etag") != etag:
+            raise _FakeBlobError(412)
         if self.items.pop((item, partition_key), None) is None:
             raise _FakeBlobError(404)
 
@@ -924,7 +927,7 @@ class TestBlobBinaryStore:
             raise sqlite3.OperationalError("database is locked")
 
         monkeypatch.setattr(workbench_store, "insert_case_sqlite", _boom)
-        with pytest.raises(sqlite3.OperationalError):
+        with pytest.raises(workbench_store.StorageUnavailableError):
             _save_case_with_binary("case-comp", "owner-a", _two_mb_docx())
         assert fake_blob.blobs == {} and fake_blob.deleted == [_blob_name("owner-a", "case-comp")]
 
@@ -1184,11 +1187,11 @@ class TestSafeBlobCommitAndDelete:
         payload = b"PK\x03\x04 keep me"
         _save_case_with_binary("case-int", "owner-a", payload)
 
-        def _locked(_conn, _case_id, _owner_id) -> bool:
+        def _locked(_conn, _case_id, _owner_id, **_kwargs) -> bool:
             raise sqlite3.OperationalError("database is locked")
 
         monkeypatch.setattr(workbench_store, "delete_case_sqlite", _locked)
-        with pytest.raises(sqlite3.OperationalError):
+        with pytest.raises(workbench_store.StorageUnavailableError):
             binary_store.delete_case_and_binary_sync("case-int", "owner-a")
 
         assert _blob_name("owner-a", "case-int") in fake_blob.blobs and fake_blob.deleted == []
@@ -1203,7 +1206,7 @@ class TestSafeBlobCommitAndDelete:
         monkeypatch.setattr(workbench_store, "_get_cosmos_container", lambda: cosmos)
         _save_case_with_binary("case-cint", "owner-a", _two_mb_docx())
 
-        def _delete_down(item: str, partition_key: str) -> None:
+        def _delete_down(item: str, partition_key: str, **_kwargs: object) -> None:
             raise _FakeBlobError(503)
 
         cosmos.delete_item = _delete_down

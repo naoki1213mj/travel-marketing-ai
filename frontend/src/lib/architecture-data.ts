@@ -1212,7 +1212,16 @@ export function deriveLiveProvenance(
   } else {
     items.push({ id: 'approval', status: 'used', label: text.chainValid, detail: activeCase.approval_chain_message ?? '' })
   }
-  if (history.some((record) => record.approver_auth_mode === 'delegated')) nodes.entra = 'used'
+  if (
+    history.some(
+      (record) =>
+        record.approver_auth_mode === 'delegated' ||
+        record.approver_auth_mode === 'reviewer_link_delegated' ||
+        record.approver_auth_mode === 'self_exception',
+    )
+  ) {
+    nodes.entra = 'used'
+  }
 
   return { items, nodes }
 }

@@ -23,6 +23,12 @@
 - 原本の保管先は案件ごとに `storage_backend`（"blob" / "cosmos_inline" / "sqlite"）として記録し、読込・削除は
   記録された保管先へ直接ルーティングする。Blob の有効化・無効化（ロールバック）で既存原本を孤児化・喪失させない。
   保管先が未記録の旧案件は構成中のバックエンドを先に参照し、未検出（404）のときだけ旧ストアへフォールバックする。
+- 正本（"master:{SHA-256 先頭 16 桁}:{nonce}"）・固定承認版（"approved_artifact:{SHA-256 先頭 16 桁}:{nonce}"）・2 稿目以降の
+  原本（"rev-{n}-{SHA-256 先頭 8 桁}:{nonce}"）は段階保存ごとに一意な物理スロットとして別途保管し（`save_case_slot_binary_sync` /
+  `load_case_slot_binary_sync`）、案件の CAS 保存より前に段階保存する。同一内容でも操作ごとに nonce が異なるため、CAS に
+  敗れた要求の補償削除が別の操作の確定済みスロットを削除・上書きすることはない。
+  旧形式のスロット名（"master" / "approved_artifact" / "rev-{n}" / nonce なし）も読込・削除できる。案件削除時に原本と合わせて一括削除する。
+- SQLite のロック競合・I/O 障害（`sqlite3.Error`、一意制約違反を除く）は StorageUnavailableError（503）へ変換する。
 """
 
 from __future__ import annotations
@@ -34,6 +40,7 @@ import hmac
 import logging
 import os
 import re
+import secrets
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
@@ -786,6 +793,7 @@ def _insert_binary_sqlite(conn: sqlite3.Connection, binary: PreparedSourceBinary
     )
 
 
+@workbench_store.translate_sqlite_errors
 def save_case_and_binary_sync(
     case: ReviewCase,
     binary: PreparedSourceBinary | None,
@@ -835,6 +843,7 @@ def save_case_and_binary_sync(
     return binary.result
 
 
+@workbench_store.translate_sqlite_errors
 def save_source_binary_sync(case_id: str, owner_id: str, filename: str, raw_bytes: bytes) -> BinaryStoreResult:
     """原本 Office バイナリ単体を所有者分離して新規保存する（上限超過・対象外形式は stored=False で返す）。
 
@@ -964,6 +973,7 @@ def _legacy_inline_backend() -> SourceBinaryStorageBackend:
     return STORAGE_BACKEND_COSMOS_INLINE if workbench_store._is_cosmos_configured() else STORAGE_BACKEND_SQLITE
 
 
+@workbench_store.translate_sqlite_errors
 def load_source_binary_sync(
     case_id: str,
     owner_id: str,
@@ -993,9 +1003,11 @@ def load_source_binary_sync(
 
 
 def clear_sqlite_binaries_sync() -> None:
-    """テスト用: SQLite の原本バイナリテーブルを初期化する。"""
+    """テスト用: SQLite の原本バイナリテーブルとスロットバイナリテーブルを初期化する。"""
     with closing(_connect_sqlite()) as conn, conn:
         conn.execute("DELETE FROM workbench_binaries")
+        _ensure_slot_table(conn)
+        conn.execute("DELETE FROM workbench_slot_binaries")
 
 
 def _delete_cosmos_item(container: Any, item_id: str, owner_id: str) -> bool:
@@ -1010,7 +1022,7 @@ def _delete_cosmos_item(container: Any, item_id: str, owner_id: str) -> bool:
     return True
 
 
-def _delete_case_and_binary_cosmos(case_id: str, owner_id: str) -> tuple[bool, bool]:
+def _delete_case_and_binary_cosmos(case_id: str, owner_id: str, expected_etag: str | None = None) -> tuple[bool, bool]:
     container = workbench_store._get_cosmos_container()
     case_item_id = f"{workbench_store._COSMOS_ID_PREFIX}{case_id}"
     binary_item_id = _cosmos_binary_item_id(case_id)
@@ -1028,6 +1040,8 @@ def _delete_case_and_binary_cosmos(case_id: str, owner_id: str) -> tuple[bool, b
         or item.get("user_id") != owner_id
     ):
         return False, False
+    # 回付中ロックと ETag を検査し、以降の削除はこの ETag を条件（If-Match）にする（読込後の回付中遷移を 412 で検出）
+    case_etag = workbench_store.cosmos_case_delete_etag(item, expected_etag)
 
     has_binary = False
     try:
@@ -1041,13 +1055,20 @@ def _delete_case_and_binary_cosmos(case_id: str, owner_id: str) -> tuple[bool, b
     # 同一パーティション (user_id = 所有者) の案件＋原本を Transactional Batch で原子的に同時削除する (B4)
     execute_batch = getattr(container, "execute_item_batch", None)
     if has_binary and callable(execute_batch):
+        case_operation: tuple[Any, ...] = (
+            ("delete", (case_item_id,), {"if_match_etag": case_etag}) if case_etag else ("delete", (case_item_id,))
+        )
         try:
             execute_batch(
-                batch_operations=[("delete", (binary_item_id,)), ("delete", (case_item_id,))],
+                batch_operations=[("delete", (binary_item_id,)), case_operation],
                 partition_key=owner_id,
             )
             return True, True
         except Exception as exc:
+            if workbench_store._is_cosmos_status(exc, 412):
+                raise workbench_store.StoreConflictError(
+                    "他の操作により案件が同時に更新されたため削除を中止しました。最新状態を再読込してください。"
+                ) from exc
             if workbench_store._is_cosmos_status(exc, 404):
                 # 原本が同時操作で既に消えていた場合は案件単体削除へフォールバック
                 has_binary = False
@@ -1056,19 +1077,23 @@ def _delete_case_and_binary_cosmos(case_id: str, owner_id: str) -> tuple[bool, b
                 raise workbench_store.StorageUnavailableError("案件の削除に失敗しました（Cosmos DB 障害）。") from exc
 
     if has_binary:
-        # execute_item_batch 非対応環境（軽量テストモック等）のフォールバック。案件を先に削除し、
+        # execute_item_batch 非対応環境（軽量テストモック等）のフォールバック。案件を先に（ETag 条件付きで）削除し、
         # 案件削除に失敗した場合は原本に触れない（案件だけが残り原本が消えた不整合を作らない）
-        case_deleted = _delete_cosmos_item(container, case_item_id, owner_id)
+        case_deleted = workbench_store.delete_cosmos_case_item(container, case_item_id, owner_id, case_etag)
         binary_deleted = _delete_cosmos_item(container, binary_item_id, owner_id) if case_deleted else False
         return case_deleted, binary_deleted
 
-    case_deleted = _delete_cosmos_item(container, case_item_id, owner_id)
+    case_deleted = workbench_store.delete_cosmos_case_item(container, case_item_id, owner_id, case_etag)
     return case_deleted, False
 
 
-def _delete_case_and_binary_sqlite(case_id: str, owner_id: str) -> tuple[bool, bool]:
+def _delete_case_and_binary_sqlite(
+    case_id: str,
+    owner_id: str,
+    expected_revision: int | None = None,
+) -> tuple[bool, bool]:
     with closing(_connect_sqlite()) as conn, conn:
-        if not workbench_store.delete_case_sqlite(conn, case_id, owner_id):
+        if not workbench_store.delete_case_sqlite(conn, case_id, owner_id, expected_revision=expected_revision):
             return False, False
         cur = conn.execute(
             "DELETE FROM workbench_binaries WHERE case_id = ? AND owner_id = ?",
@@ -1105,6 +1130,7 @@ def _delete_inline_binary_sqlite(case_id: str, owner_id: str) -> bool:
         return cur.rowcount > 0
 
 
+@workbench_store.translate_sqlite_errors
 def delete_source_binary_sync(case_id: str, owner_id: str, *, storage_backend: str | None = None) -> bool:
     """所有者一致の原本バイナリだけを削除し、削除できたかを返す（案件本体には触れない）。
 
@@ -1153,14 +1179,24 @@ def _cleanup_orphan_blobs(case_id: str, owner_id: str) -> bool:
     return deleted
 
 
-def delete_case_and_binary_sync(case_id: str, owner_id: str) -> tuple[bool, bool]:
+@workbench_store.translate_sqlite_errors
+def delete_case_and_binary_sync(
+    case_id: str,
+    owner_id: str,
+    *,
+    expected_revision: int | None = None,
+    expected_etag: str | None = None,
+) -> tuple[bool, bool]:
     """所有者一致の案件と保管済み原本バイナリを完全削除し、(案件を削除したか, 原本を削除したか) を返す。
 
     原本の保管先は案件に記録された `source_binary_storage_backend`（未記録の旧案件は構成から推定）で解決する。
+    案件の削除は条件付きで行い、承認者へ回付中（pending_review）の案件は CaseDeleteLockedError、
+    `expected_revision` / `expected_etag`（呼び出し側が状態確認に使った版）と異なる場合は StoreConflictError とし、
+    いずれの場合も原本・スロットのバイナリには一切触れない（読込から削除までの間の回付中遷移で成果物を消さない）。
 
-    - SQLite / Cosmos（案件と同じストアの原本）: SQLite は単一トランザクション、Cosmos は同一パーティションの
-      Transactional Batch で案件と原本を原子的に削除する。案件が存在しない（別所有者を含む）場合は
-      何も削除せず (False, False)。障害時は StorageUnavailableError（503）で失敗を明示する
+    - SQLite / Cosmos（案件と同じストアの原本）: SQLite は `BEGIN IMMEDIATE` の単一トランザクション、Cosmos は
+      ETag 条件付きの同一パーティション Transactional Batch で案件と原本を原子的に削除する。案件が存在しない
+      （別所有者を含む）場合は何も削除せず (False, False)。障害時は StorageUnavailableError（503）で失敗を明示する
     - Blob Storage: 案件削除の前に Blob の到達性と削除対象を確認し（障害時は案件を残したまま 503）、
       案件を先に削除してから原本 Blob を削除する。案件削除に失敗した場合、原本 Blob には一切触れない。
       案件削除後の Blob 削除に失敗した場合は 503 を返し、再実行時は案件不在のまま所有者名前空間の孤児原本を削除する
@@ -1183,11 +1219,14 @@ def delete_case_and_binary_sync(case_id: str, owner_id: str) -> tuple[bool, bool
         blob_names = _find_case_blob_names(blob_container, case_id, owner_id)
 
     if workbench_store._is_cosmos_configured():
-        case_deleted, inline_deleted = _delete_case_and_binary_cosmos(case_id, owner_id)
+        case_deleted, inline_deleted = _delete_case_and_binary_cosmos(case_id, owner_id, expected_etag)
     else:
-        case_deleted, inline_deleted = _delete_case_and_binary_sqlite(case_id, owner_id)
+        case_deleted, inline_deleted = _delete_case_and_binary_sqlite(case_id, owner_id, expected_revision)
     if not case_deleted:
         return False, False
+
+    # 正本・固定承認版・2 稿目以降の原本（スロット）は案件削除後にベストエフォートで一括削除する
+    slots_deleted = _delete_case_slots_after_case_delete(case_id, owner_id, _slot_hints_from_record(record))
 
     blob_deleted = False
     if blob_names:
@@ -1198,4 +1237,542 @@ def delete_case_and_binary_sync(case_id: str, owner_id: str) -> tuple[bool, bool
             raise workbench_store.StorageUnavailableError(
                 f"案件は削除しましたが、原本ファイルを削除できませんでした。{exc}"
             ) from exc
-    return True, blob_deleted or inline_deleted
+    return True, blob_deleted or inline_deleted or slots_deleted
+
+
+# ---------------------------------------------------------------------------
+# 案件スロットバイナリ（正本 "master:{sha16}:{nonce}" / 固定承認版 "approved_artifact:{sha16}:{nonce}" /
+# 2 稿目以降の原本 "rev-{n}-{sha8}:{nonce}"）
+#   - 原本（案件作成時の第 1 稿）とは別に、案件ごとに名前付きスロットで保管する（同一スロットは上書き）
+#   - 新規保存は段階保存ごとに一意な物理スロットへ案件 CAS より前に保存し、案件側にスロット名を記録する（旧形式名も読込可）
+#   - 保管先は新規保存時点の構成（Blob > Cosmos DB > SQLite）。読込・削除は Blob（URL 構成時）→ 案件ストアの順に探す
+#   - いずれも所有者分離（Blob は所有者ハッシュ名前空間、Cosmos は所有者パーティション、SQLite は owner_id 列）
+#   - 読み込み時は保存済み SHA-256 と実データ、および呼び出し側が案件に記録した SHA-256 を照合する
+# ---------------------------------------------------------------------------
+
+CASE_SLOT_MASTER = "master"
+CASE_SLOT_APPROVED_ARTIFACT = "approved_artifact"
+MAX_REVISION_SLOT_GENERATION = 9_999
+# 段階保存ごとの一意な物理スロット名に付与する操作 nonce（12 桁の 16 進数）
+_SLOT_NONCE_HEX_CHARS = 12
+_CASE_SLOT_RE = re.compile(
+    r"^(?:master(?::[0-9a-f]{16}(?::[0-9a-f]{12})?)?"
+    r"|approved_artifact(?::[0-9a-f]{16}(?::[0-9a-f]{12})?)?"
+    r"|rev-[1-9]\d{0,3}(?:-[0-9a-f]{8}(?::[0-9a-f]{12})?)?)$"
+)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_SLOT_EXT_RE = re.compile(r"^\.[a-z0-9]{1,8}$")
+_COSMOS_SLOT_DOC_TYPE = "workbench_slot_binary"
+_COSMOS_SLOT_ID_PREFIX = "wb-slot-"
+_SLOT_CONTENT_TYPES = {
+    **_OFFICE_CONTENT_TYPES,
+    ".csv": "text/csv",
+    ".txt": "text/plain",
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".pdf": "application/pdf",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class StoredSlotBinary:
+    """所有者チェックと SHA-256 照合を通過した案件スロットのバイナリ（`storage_backend` は読み込んだ保管先）。"""
+
+    case_id: str
+    slot: str
+    ext: str
+    filename: str
+    sha256: str
+    size_bytes: int
+    payload: bytes
+    created_at: str
+    storage_backend: SourceBinaryStorageBackend | None = None
+
+
+def _slot_sha(sha256: str) -> str:
+    normalized = (sha256 or "").strip().lower()
+    if not _SHA256_HEX_RE.fullmatch(normalized):
+        raise ValueError("スロット名の生成に使う SHA-256 の形式が不正です。")
+    return normalized
+
+
+def _slot_nonce() -> str:
+    """段階保存 1 回ごとに一意な nonce（同一内容でも操作ごとに別の物理スロットへ保存する）。"""
+    return secrets.token_hex(_SLOT_NONCE_HEX_CHARS // 2)
+
+
+def revision_slot(generation: int, sha256: str = "") -> str:
+    """2 稿目以降の原本を保管するスロット名（`rev-{世代}-{SHA-256 先頭 8 桁}:{nonce}`。SHA-256 省略時は旧形式 `rev-{世代}`）を返す。
+
+    呼び出しごとに一意な nonce を付けるため、同じ世代・同じ内容の並行取込でも物理スロットを共有しない
+    （CAS に敗れた取込の補償削除が、確定済みの世代を削除・上書きすることはない）。
+    """
+    if not 1 <= generation <= MAX_REVISION_SLOT_GENERATION:
+        raise ValueError("原本の世代番号が範囲外です。")
+    return f"rev-{generation}-{_slot_sha(sha256)[:8]}:{_slot_nonce()}" if sha256 else f"rev-{generation}"
+
+
+def master_slot_name(sha256: str) -> str:
+    """正本を段階保存するスロット名（`master:{SHA-256 先頭 16 桁}:{nonce}`・呼び出しごとに一意）を返す。"""
+    return f"{CASE_SLOT_MASTER}:{_slot_sha(sha256)[:16]}:{_slot_nonce()}"
+
+
+def approved_artifact_slot_name(sha256: str) -> str:
+    """不変承認版を段階保存するスロット名（`approved_artifact:{SHA-256 先頭 16 桁}:{nonce}`・呼び出しごとに一意）を返す。"""
+    return f"{CASE_SLOT_APPROVED_ARTIFACT}:{_slot_sha(sha256)[:16]}:{_slot_nonce()}"
+
+
+def _validate_slot(slot: str) -> str:
+    if not _CASE_SLOT_RE.fullmatch(slot or ""):
+        raise ValueError(f"未知のバイナリスロットです: {str(slot)[:32]}")
+    return slot
+
+
+def _normalize_slot_ext(ext: str) -> str:
+    normalized = (ext or "").strip().lower()
+    if normalized and not normalized.startswith("."):
+        normalized = f".{normalized}"
+    if not _SLOT_EXT_RE.fullmatch(normalized):
+        raise ValueError(f"保管できない拡張子です: {normalized[:16] or '拡張子なし'}")
+    return normalized
+
+
+def _ensure_slot_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS workbench_slot_binaries (
+            case_id TEXT NOT NULL,
+            owner_id TEXT NOT NULL,
+            slot TEXT NOT NULL,
+            ext TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            payload BLOB NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (case_id, owner_id, slot)
+        )
+        """
+    )
+
+
+def _connect_slot_sqlite() -> sqlite3.Connection:
+    conn = _connect_sqlite()
+    _ensure_slot_table(conn)
+    return conn
+
+
+def _slot_size_limit(backend: SourceBinaryStorageBackend) -> int:
+    if backend == STORAGE_BACKEND_BLOB:
+        return MAX_BLOB_BINARY_BYTES
+    if backend == STORAGE_BACKEND_COSMOS_INLINE:
+        return MAX_COSMOS_BINARY_BYTES
+    return MAX_SQLITE_BINARY_BYTES
+
+
+def max_case_slot_bytes() -> int:
+    """新規に保存する案件スロットの最大サイズ（構成中の保管先: Blob 50MB / Cosmos DB 1.2MB / SQLite 10MB）。"""
+    return _slot_size_limit(configured_storage_backend())
+
+
+def _slot_read_backends() -> list[SourceBinaryStorageBackend]:
+    """スロットを探す保管先（Blob URL 構成時は Blob → 案件ストア）。Blob 無効化後も保管済みスロットを参照できる。"""
+    backends: list[SourceBinaryStorageBackend] = []
+    if os.environ.get("WORKBENCH_BLOB_STORAGE_ACCOUNT_URL", "").strip():
+        backends.append(STORAGE_BACKEND_BLOB)
+    backends.append(_legacy_inline_backend())
+    return backends
+
+
+def _slot_blob_prefix(case_id: str, owner_id: str, slot: str | None = None) -> str:
+    """スロット Blob 名の接頭辞（`{owner_hash}/{case_id}/slots/` + スロット名）。原本 Blob（`{case_id}.ext`）と衝突しない。"""
+    base = f"{_blob_prefix(case_id, owner_id)}/slots/"
+    return f"{base}{slot}" if slot else base
+
+
+def _list_slot_blob_names(container: Any, case_id: str, owner_id: str, slot: str | None = None) -> list[str]:
+    prefix = _slot_blob_prefix(case_id, owner_id, slot)
+    list_prefix = f"{prefix}." if slot else prefix
+    try:
+        return sorted(str(item.name) for item in container.list_blobs(name_starts_with=list_prefix))
+    except Exception as exc:
+        raise _blob_unavailable("確認", exc) from exc
+
+
+def _cosmos_slot_item_id(case_id: str, slot: str) -> str:
+    return f"{_COSMOS_SLOT_ID_PREFIX}{case_id}-{slot}"
+
+
+@workbench_store.translate_sqlite_errors
+def save_case_slot_binary_sync(
+    case_id: str,
+    owner_id: str,
+    slot: str,
+    raw: bytes,
+    ext: str,
+    sha256: str,
+    *,
+    filename: str = "",
+) -> BinaryStoreResult:
+    """案件スロットへバイナリを所有者分離して保存する（同一スロットは上書き・サイズ超過は ItemTooLargeError）。
+
+    `sha256` は呼び出し側が案件へ記録する SHA-256 で、実データと一致しなければ ValueError とする。
+    """
+    if not case_id or not owner_id:
+        raise ValueError("スロットバイナリの保存には case_id と owner_id が必須です。")
+    _validate_slot(slot)
+    normalized_ext = _normalize_slot_ext(ext)
+    payload = bytes(raw or b"")
+    actual_sha = hashlib.sha256(payload).hexdigest()
+    if not hmac.compare_digest(actual_sha, (sha256 or "").strip().lower()):
+        raise ValueError("保存するバイナリの SHA-256 が記録値と一致しません。")
+    safe_name = safe_source_filename(filename)[0] or f"{case_id}-{slot}{normalized_ext}"
+    backend = configured_storage_backend()
+    limit = _slot_size_limit(backend)
+    if len(payload) > limit:
+        raise workbench_store.ItemTooLargeError(
+            f"ファイル（{len(payload):,} バイト）が保管ストアの上限（{limit / 1_000_000:.1f}MB）を超えるため保存できません。"
+        )
+    now = _utc_now_iso()
+
+    if backend == STORAGE_BACKEND_BLOB:
+        try:
+            from azure.storage.blob import ContentSettings
+        except ImportError as exc:
+            raise _blob_unavailable("保存", exc) from exc
+        container = _get_blob_container_client()
+        previous = _list_slot_blob_names(container, case_id, owner_id, slot)
+        blob_name = f"{_slot_blob_prefix(case_id, owner_id, slot)}{normalized_ext}"
+        metadata = {
+            "owner_id_sha256": _owner_sha256(owner_id),
+            "case_id": case_id,
+            "slot": slot,
+            "sha256": actual_sha,
+            "filename_b64": base64.urlsafe_b64encode(safe_name.encode("utf-8")).decode("ascii"),
+            "size_bytes": str(len(payload)),
+            "created_at": now,
+        }
+        try:
+            container.upload_blob(
+                name=blob_name,
+                data=payload,
+                overwrite=True,
+                metadata=metadata,
+                content_settings=ContentSettings(
+                    content_type=_SLOT_CONTENT_TYPES.get(normalized_ext, "application/octet-stream")
+                ),
+            )
+        except Exception as exc:
+            raise _blob_unavailable("保存", exc) from exc
+        stale = [name for name in previous if name != blob_name]
+        if stale:
+            _delete_blob_names(container, stale)
+    elif backend == STORAGE_BACKEND_COSMOS_INLINE:
+        container = workbench_store._get_cosmos_container()
+        doc = {
+            "id": _cosmos_slot_item_id(case_id, slot),
+            "user_id": owner_id,
+            "doc_type": _COSMOS_SLOT_DOC_TYPE,
+            "case_id": case_id,
+            "slot": slot,
+            "ext": normalized_ext,
+            "filename": safe_name,
+            "sha256": actual_sha,
+            "size_bytes": len(payload),
+            "payload_b64": base64.b64encode(payload).decode("ascii"),
+            "created_at": now,
+            "ttl": -1,
+        }
+        try:
+            container.upsert_item(body=doc)
+        except Exception as exc:
+            if workbench_store._is_cosmos_status(exc, 413):
+                raise workbench_store.ItemTooLargeError(
+                    "Cosmos DB の項目サイズ上限によりファイルを保存できませんでした。"
+                ) from exc
+            logger.error("Workbench スロットバイナリの Cosmos 保存失敗: %s", exc)
+            raise workbench_store.StorageUnavailableError("ファイルの保存に失敗しました（Cosmos DB 障害）。") from exc
+    else:
+        with closing(_connect_slot_sqlite()) as conn, conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO workbench_slot_binaries
+                    (case_id, owner_id, slot, ext, filename, sha256, size_bytes, payload, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (case_id, owner_id, slot, normalized_ext, safe_name, actual_sha, len(payload), sqlite3.Binary(payload), now),
+            )
+    return BinaryStoreResult(
+        stored=True,
+        sha256=actual_sha,
+        size_bytes=len(payload),
+        ext=normalized_ext,
+        backend="blob" if backend == STORAGE_BACKEND_BLOB else workbench_store.get_active_storage_backend(),
+        storage_backend=backend,
+    )
+
+
+def _verify_slot_integrity(record: StoredSlotBinary, expected_sha256: str) -> StoredSlotBinary:
+    actual = hashlib.sha256(record.payload).hexdigest()
+    if len(record.payload) != record.size_bytes or not hmac.compare_digest(actual, record.sha256.lower()):
+        raise ValueError("保管済みファイルの SHA-256 が一致しません（改ざんまたは破損の可能性）。")
+    expected = (expected_sha256 or "").strip().lower()
+    if expected and not hmac.compare_digest(actual, expected):
+        raise ValueError("保管済みファイルの SHA-256 が案件記録と一致しません（改ざんまたは別ファイルの可能性）。")
+    return record
+
+
+def _load_slot_blob(case_id: str, owner_id: str, slot: str) -> StoredSlotBinary | None:
+    if not _BLOB_CASE_ID_RE.fullmatch(case_id):
+        return None
+    container = _get_blob_container_client()
+    names = _list_slot_blob_names(container, case_id, owner_id, slot)
+    if not names:
+        return None
+    if len(names) > 1:
+        raise ValueError("同一スロットに複数のファイルが保管されています（改ざんまたは不整合の可能性）。")
+    blob_name = names[0]
+    try:
+        downloader = container.get_blob_client(blob_name).download_blob(max_concurrency=1)
+        size = getattr(downloader, "size", None)
+        if isinstance(size, int) and size > MAX_BLOB_BINARY_BYTES:
+            raise ValueError("保管済みファイルのサイズが上限を超えています（改ざんの可能性）。")
+        payload = bytes(downloader.readall())
+        raw_metadata = getattr(getattr(downloader, "properties", None), "metadata", None) or {}
+    except ValueError:
+        raise
+    except Exception as exc:
+        if _blob_status(exc) == 404:
+            return None
+        raise _blob_unavailable("読み込み", exc) from exc
+    metadata = {str(k).lower(): str(v) for k, v in dict(raw_metadata).items()}
+    if not hmac.compare_digest(metadata.get("owner_id_sha256", ""), _owner_sha256(owner_id)):
+        raise ValueError("保管済みファイルの所有者情報が一致しません（改ざんまたは別所有者のファイルの可能性）。")
+    if metadata.get("case_id", "") != case_id or metadata.get("slot", "") != slot:
+        raise ValueError("保管済みファイルの案件 ID・スロットが一致しません（改ざんまたは別案件のファイルの可能性）。")
+    try:
+        filename = base64.urlsafe_b64decode(metadata.get("filename_b64", "").encode("ascii")).decode("utf-8")
+    except (binascii.Error, UnicodeError, ValueError):
+        filename = ""
+    size_text = metadata.get("size_bytes", "")
+    ext = PurePath(blob_name).suffix.lower()
+    return StoredSlotBinary(
+        case_id=case_id,
+        slot=slot,
+        ext=ext,
+        filename=safe_source_filename(filename)[0] or f"{case_id}-{slot}{ext}",
+        sha256=metadata.get("sha256", ""),
+        size_bytes=int(size_text) if size_text.isdigit() else -1,
+        payload=payload,
+        created_at=metadata.get("created_at", ""),
+        storage_backend=STORAGE_BACKEND_BLOB,
+    )
+
+
+def _load_slot_cosmos(case_id: str, owner_id: str, slot: str) -> StoredSlotBinary | None:
+    container = workbench_store._get_cosmos_container()
+    if container is None:
+        raise workbench_store.StorageUnavailableError("Cosmos DB の接続先が未構成です。")
+    try:
+        item = container.read_item(item=_cosmos_slot_item_id(case_id, slot), partition_key=owner_id)
+    except Exception as exc:
+        if workbench_store._is_cosmos_status(exc, 404):
+            return None
+        logger.error("Workbench スロットバイナリの Cosmos 読込失敗: %s", exc)
+        raise workbench_store.StorageUnavailableError("ファイルの読み込みに失敗しました（Cosmos DB 障害）。") from exc
+    if (
+        not isinstance(item, dict)
+        or item.get("doc_type") != _COSMOS_SLOT_DOC_TYPE
+        or item.get("user_id") != owner_id
+        or item.get("case_id") != case_id
+        or item.get("slot") != slot
+    ):
+        return None
+    try:
+        payload = base64.b64decode(str(item.get("payload_b64") or ""), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("保管済みファイルのデータが破損しています。") from exc
+    return StoredSlotBinary(
+        case_id=case_id,
+        slot=slot,
+        ext=str(item.get("ext", "")),
+        filename=str(item.get("filename", "")),
+        sha256=str(item.get("sha256", "")),
+        size_bytes=int(item.get("size_bytes") or 0),
+        payload=payload,
+        created_at=str(item.get("created_at", "")),
+        storage_backend=STORAGE_BACKEND_COSMOS_INLINE,
+    )
+
+
+def _load_slot_sqlite(case_id: str, owner_id: str, slot: str) -> StoredSlotBinary | None:
+    with closing(_connect_slot_sqlite()) as conn:
+        row = conn.execute(
+            """
+            SELECT ext, filename, sha256, size_bytes, payload, created_at
+              FROM workbench_slot_binaries
+             WHERE case_id = ? AND owner_id = ? AND slot = ?
+            """,
+            (case_id, owner_id, slot),
+        ).fetchone()
+    if not row:
+        return None
+    ext, filename, sha256, size_bytes, payload, created_at = row
+    return StoredSlotBinary(
+        case_id=case_id,
+        slot=slot,
+        ext=str(ext),
+        filename=str(filename),
+        sha256=str(sha256),
+        size_bytes=int(size_bytes),
+        payload=bytes(payload),
+        created_at=str(created_at),
+        storage_backend=STORAGE_BACKEND_SQLITE,
+    )
+
+
+@workbench_store.translate_sqlite_errors
+def load_case_slot_binary_sync(
+    case_id: str,
+    owner_id: str,
+    slot: str,
+    *,
+    expected_sha256: str = "",
+) -> StoredSlotBinary | None:
+    """所有者チェック付きで案件スロットのバイナリを読み込み、SHA-256 を検証する（不一致は ValueError・不在は None）。"""
+    if not case_id or not owner_id:
+        return None
+    _validate_slot(slot)
+    for backend in _slot_read_backends():
+        if backend == STORAGE_BACKEND_BLOB:
+            record = _load_slot_blob(case_id, owner_id, slot)
+        elif backend == STORAGE_BACKEND_COSMOS_INLINE:
+            record = _load_slot_cosmos(case_id, owner_id, slot)
+        else:
+            record = _load_slot_sqlite(case_id, owner_id, slot)
+        if record is not None:
+            return _verify_slot_integrity(record, expected_sha256)
+    return None
+
+
+def _delete_slot_cosmos(container: Any, case_id: str, owner_id: str, slot: str) -> bool:
+    item_id = _cosmos_slot_item_id(case_id, slot)
+    try:
+        item = container.read_item(item=item_id, partition_key=owner_id)
+    except Exception as exc:
+        if workbench_store._is_cosmos_status(exc, 404):
+            return False
+        logger.error("Workbench スロットバイナリの Cosmos 読込に失敗しました: %s", exc)
+        raise workbench_store.StorageUnavailableError("ファイルの削除に失敗しました（Cosmos DB 障害）。") from exc
+    if not isinstance(item, dict) or item.get("doc_type") != _COSMOS_SLOT_DOC_TYPE or item.get("user_id") != owner_id:
+        return False
+    return _delete_cosmos_item(container, item_id, owner_id)
+
+
+@workbench_store.translate_sqlite_errors
+def delete_case_slot_binary_sync(case_id: str, owner_id: str, slot: str) -> bool:
+    """所有者一致の案件スロット 1 件を全保管先から削除し、削除できたかを返す。"""
+    if not case_id or not owner_id:
+        return False
+    _validate_slot(slot)
+    deleted = False
+    for backend in _slot_read_backends():
+        if backend == STORAGE_BACKEND_BLOB:
+            if not _BLOB_CASE_ID_RE.fullmatch(case_id):
+                continue
+            container = _get_blob_container_client()
+            deleted = _delete_blob_names(container, _list_slot_blob_names(container, case_id, owner_id, slot)) or deleted
+        elif backend == STORAGE_BACKEND_COSMOS_INLINE:
+            deleted = _delete_slot_cosmos(workbench_store._get_cosmos_container(), case_id, owner_id, slot) or deleted
+        else:
+            with closing(_connect_slot_sqlite()) as conn, conn:
+                cur = conn.execute(
+                    "DELETE FROM workbench_slot_binaries WHERE case_id = ? AND owner_id = ? AND slot = ?",
+                    (case_id, owner_id, slot),
+                )
+                deleted = cur.rowcount > 0 or deleted
+    return deleted
+
+
+def _slot_hints_from_record(record: dict[str, object] | None) -> list[str]:
+    """案件レコードから削除対象となり得るスロット名（正本・承認版・記録済みの段階保存スロット・2 稿目以降）を返す。"""
+    slots = [CASE_SLOT_MASTER, CASE_SLOT_APPROVED_ARTIFACT]
+    if isinstance(record, dict):
+        for key in ("master_binary_slot", "approved_artifact_slot"):
+            slot = record.get(key)
+            if isinstance(slot, str) and _CASE_SLOT_RE.fullmatch(slot) and slot not in slots:
+                slots.append(slot)
+    history = record.get("source_revision_history") if isinstance(record, dict) else None
+    if isinstance(history, list):
+        for entry in history:
+            slot = entry.get("slot") if isinstance(entry, dict) else None
+            if isinstance(slot, str) and _CASE_SLOT_RE.fullmatch(slot) and slot not in slots:
+                slots.append(slot)
+    return slots
+
+
+@workbench_store.translate_sqlite_errors
+def delete_all_case_slot_binaries_sync(case_id: str, owner_id: str, slots_hint: list[str] | None = None) -> bool:
+    """所有者一致の案件スロット（正本・承認版・2 稿目以降の原本）を全保管先から削除する（障害時は 503）。"""
+    if not case_id or not owner_id:
+        return False
+    deleted = False
+    for backend in _slot_read_backends():
+        if backend == STORAGE_BACKEND_BLOB:
+            if not _BLOB_CASE_ID_RE.fullmatch(case_id):
+                continue
+            container = _get_blob_container_client()
+            deleted = _delete_blob_names(container, _list_slot_blob_names(container, case_id, owner_id)) or deleted
+        elif backend == STORAGE_BACKEND_COSMOS_INLINE:
+            container = workbench_store._get_cosmos_container()
+            slots = list(slots_hint or _slot_hints_from_record(None))
+            query_items = getattr(container, "query_items", None)
+            if callable(query_items):
+                try:
+                    for item in query_items(
+                        query="SELECT c.slot FROM c WHERE c.user_id = @owner AND c.doc_type = @dtype AND c.case_id = @case",
+                        parameters=[
+                            {"name": "@owner", "value": owner_id},
+                            {"name": "@dtype", "value": _COSMOS_SLOT_DOC_TYPE},
+                            {"name": "@case", "value": case_id},
+                        ],
+                        partition_key=owner_id,
+                    ):
+                        slot = item.get("slot") if isinstance(item, dict) else None
+                        if isinstance(slot, str) and _CASE_SLOT_RE.fullmatch(slot) and slot not in slots:
+                            slots.append(slot)
+                except Exception as exc:
+                    logger.warning("Workbench スロット一覧の Cosmos クエリに失敗しました（既知スロットのみ削除）: %s", exc)
+            for slot in slots:
+                deleted = _delete_slot_cosmos(container, case_id, owner_id, slot) or deleted
+        else:
+            with closing(_connect_slot_sqlite()) as conn, conn:
+                cur = conn.execute(
+                    "DELETE FROM workbench_slot_binaries WHERE case_id = ? AND owner_id = ?",
+                    (case_id, owner_id),
+                )
+                deleted = cur.rowcount > 0 or deleted
+    return deleted
+
+
+@workbench_store.translate_sqlite_errors
+def delete_all_case_binaries_sync(
+    case_id: str,
+    owner_id: str,
+    *,
+    storage_backend: str | None = None,
+    slots_hint: list[str] | None = None,
+) -> bool:
+    """所有者一致の案件の原本（第 1 稿）と全スロット（正本・承認版・2 稿目以降）を削除する（案件本体には触れない）。"""
+    original_deleted = delete_source_binary_sync(case_id, owner_id, storage_backend=storage_backend)
+    slots_deleted = delete_all_case_slot_binaries_sync(case_id, owner_id, slots_hint)
+    return original_deleted or slots_deleted
+
+
+def _delete_case_slots_after_case_delete(case_id: str, owner_id: str, slots_hint: list[str]) -> bool:
+    """案件削除後のスロット一括削除（失敗しても案件削除は取り消せないため、孤児として記録して継続する）。"""
+    try:
+        return delete_all_case_slot_binaries_sync(case_id, owner_id, slots_hint)
+    except (workbench_store.StorageUnavailableError, ValueError) as exc:
+        logger.error("Workbench 案件 %s は削除済みですがスロットバイナリの削除に失敗しました（孤児・GC 突合対象）: %s", case_id, exc)
+        return False
