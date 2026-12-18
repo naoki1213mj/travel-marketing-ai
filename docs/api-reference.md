@@ -1076,13 +1076,14 @@ Azure Speech STT 用の短命 authorization token を Managed Identity で発行
 
 | メソッド & パス | 用途 |
 | --- | --- |
-| `GET /api/domains` | 内蔵 6 業界 Pack + 呼び出し元所有者専用カスタム Pack 一覧 |
+| `GET /api/domains` | 内蔵 7 業界 Pack + Entra ID 認証済み利用者には組織共有 Pack（`org-*`、`pack_tier="organization"`）+ 呼び出し元所有者専用カスタム Pack 一覧。`can_manage_org_packs` は組織共有 Pack の管理者かを示す（匿名 Cookie の利用者には組織共有 Pack を返さない） |
 | `GET /api/architecture/summary` | 非機密ランタイム構成（`storage_backend` / `binary_storage_backend` / `max_binary_bytes` 等） |
 | `POST /api/workbench/cases` / `POST /api/workbench/cases/upload` | テキストまたは Office / PDF 取り込みによる案件作成（`WORKBENCH_BLOB_STORAGE_ACCOUNT_URL` 構成時は Office 原本最大 50MB、非構成時は 10MB）。upload は任意で正本 `master_file`（`.xlsx` / `.csv`）と `selected_master_row_index` を受け付ける。正本の添付に失敗した場合は、この要求で作成した下書き（作成直後の revision）だけを巻き戻し、並行要求が既に更新した案件は削除しない |
+| `POST /api/workbench/cases/sample` | 「サンプルで体験」1 クリック作成（`{domain_id, enable_llm_review?, review_model?}` → `201 {case, used_office_sample, used_master_sample}`）。`real_estate` / `legal_regulatory` は同梱の Word 原本（`data/workbench_samples/`、不動産は物件台帳 `.xlsx` も）を upload と同じ経路で取り込み、原本書式維持・正本セル引用まで完走。その他の Pack は Pack のサンプル原稿で作成。審査（正本添付を含む）が失敗した場合（指摘上限超過 `400`・保管ストア障害 `503` 等）は、この要求で作成した下書き（作成直後の revision）を巻き戻してからエラーを返す。初回保存中に要求がキャンセルされた場合も保存スレッドの完了を待ち、保存済みの下書きを補償削除してからキャンセルを伝播する |
 | `POST /api/workbench/cases/{case_id}/review` | 二層審査（Layer 1: 決定的ルール + 構造化正本突合 / Layer 2: 全文チャンク AI 確認候補、`enable_llm_review` 既定 `true`・Foundry 未接続時は `foundry_llm` を `fallback` として記録）および修正版非破壊再検査（`target_source="revised"`）。案件作成時の `pack_snapshot` 版で固定検査し、`migrate_to_latest_pack=true` 時のみ最新版へ明示移行。`selected_master_row_index` で正本の対象行を手動指定（`0` で解除） |
 | `PATCH /api/workbench/cases/{case_id}/findings/{finding_id}` | 指摘単位の採否更新（`expected_revision` 楽観ロック必須） |
 | `POST /api/workbench/cases/{case_id}/apply` / `/approve` | 採用指摘の局所適用およびハッシュ連鎖承認（`/approve` は単独承認。回付中は職務分掌判定より先に `409 CASE_LOCKED_PENDING_REVIEW`、`WORKBENCH_REQUIRE_DUAL_APPROVAL=true` では Entra ID 案件を `403 DUAL_APPROVAL_REQUIRED` で拒否、Entra 利用者の単独承認は `self_exception` として記録。承認コメントは 500 文字以内） |
-| `POST /api/workbench/cases/{case_id}/master-data` | 正本（物件台帳・価格表・商品マスター、5MB・2,000 行・保管ストア上限）の添付・差し替えと再審査（`enable_llm_review` / `review_model` を受け付ける）。正本は添付操作ごとに一意なスロット（`master:{SHA-256 先頭 16 桁}:{nonce}`）へ段階保存し、正本メタデータと二層審査の結果を 1 回の CAS で確定（失敗時は案件を変更しない）。指摘には `detection_tier="master_data"` とセル座標付き `master_citation` を付与 |
+| `POST /api/workbench/cases/{case_id}/master-data` | 正本（物件台帳・価格表・商品マスター、5MB・2,000 行・保管ストア上限）の添付・差し替えと再審査（`enable_llm_review` / `review_model` を受け付ける）。正本は添付操作ごとに一意なスロット（`master:{SHA-256 先頭 16 桁}:{nonce}`）へ段階保存し、正本メタデータと二層審査の結果を 1 回の CAS で確定（失敗時は案件を変更しない）。指摘には `detection_tier="master_data"` とセル座標付き `master_citation` を付与。案件の Pack の正本列突合ルールの `key_column`（エイリアス辞書にない列名: `管理No` 等）も識別キー列として扱い、キー列がそれだけの正本（`管理No,販売価格(万円)`）も受け付ける（upload の同時添付・再審査や 2 稿目取込時の正本の再読込も同じ基準） |
 | `POST /api/workbench/cases/{case_id}/request-approval` | 承認前提条件を検証して承認者リンク（`review_portal_url`、トークンは URL フラグメントで 1 回だけ返却・DB には SHA-256 のみ）を発行し、案件を `pending_review`（変更ロック）へ遷移。`WORKBENCH_APPROVAL_TRIGGER_URL` 構成時は `pending_review` の確定後にだけ通知し、成功時は `delivery_mode="workflow"`（失敗時は `manual` のまま共有リンクを返す） |
 | `POST /api/workbench/cases/{case_id}/withdraw-approval` | 回付の取下げ（承認者リンクを即時失効し `applied` へ復帰） |
 | `GET /api/workbench/cases/{case_id}/review-portal` | 承認者の閲覧（`X-Reviewer-Token` ヘッダー必須・7 日で `410 REVIEW_TOKEN_EXPIRED`・Entra ID 作成案件は同一テナントの Entra 認証必須） |
@@ -1094,16 +1095,19 @@ Azure Speech STT 用の短命 authorization token を Managed Identity で発行
 
 保管ストア（Cosmos DB / Blob / SQLite のロック競合 `database is locked` 等）の障害はいずれの操作でも `503` を返し、案件・承認者リンクは変更しません。回付中（`pending_review`）の案件に対する採否変更・適用・再審査・正本添付・2 稿目取込・単独承認・削除はすべて `409`（`{"error": "CASE_LOCKED_PENDING_REVIEW: …", "code": "CASE_LOCKED_PENDING_REVIEW"}`）で拒否されます。`WORKBENCH_AUDIT_HMAC_KEY` を構成すると承認レコードのチェーンハッシュに HMAC-SHA256 署名を付与し、検証時に署名を必須とします。承認者リンクのベース URL は `WORKBENCH_PUBLIC_BASE_URL` → `PUBLIC_APP_BASE_URL` → リクエストのベース URL の順に解決し、APIM 等のパス（例: `https://gateway.example/app`）を保持します。
 
-### Rule Pack Studio（所有者分離カスタム Pack）
+### Rule Pack Studio（所有者分離カスタム Pack・Entra ID 限定の組織共有 Pack）
 
 | メソッド & パス | 用途 |
 | --- | --- |
 | `POST /api/workbench/pack-studio/draft` / `draft-upload` | 規程テキストまたは PDF/Office から編集可能な Pack 下書きを生成（選言「または」・否定「必須としない」・ReDoS 静的検査対応） |
+| `POST /api/workbench/pack-studio/compile-rule` | フォーム型ルール（`rule_type`: `prohibited_phrases` / `required_disclosure` / `numeric_limit` / `master_column_check` / `ai_context_guideline`）を正規表現なしの入力から決定的に変換。`200 {kind: "domain_rule" \| "required_item" \| "master_column_rule" \| "guideline", domain_rule?, required_item?, master_column_rule?, guideline_text?}`。語句は NFKC 正規化 + `re.escape`、除外語句は固定幅の後読み/先読みへ変換し、生成した正規表現はすべて ReDoS 検証済み。`numeric_limit` は単位付きの非負数値を捕捉する正規表現と `domain_rule.numeric_limit`（`unit` / `max_value` / `allow_negative`）を返し、上限超過は審査エンジンが `Decimal` で判定（`-25%` 等の負の値は対象外。`-1,025%,20.00001%` のように単位の後の区切りのカンマに続く正の値は判定し、`-9,999円` の桁区切りの途中からは読み直さない）。`master_column_check` は `master_column_rule`（`rule_id` / `title` / `category` / `severity` / `citation` / `key_column` / `target_column` / `tolerance_percent`（0〜50）/ `guidance`）を返し、Pack の `master_column_rules` として正本突合（Layer 1）でセル座標付きに決定的実行される（金額は円単位の `Decimal` で丸めずに比較し、列ラベル直後の括弧書きの補足 `販売価格（税込）:` も読む。比較列が組み込みの価格・面積列の場合、ルールのラベルで拾えない記載（`価格: …` 等）は組み込みの突合がルールの許容誤差で判定）。AI 文脈観点の指示上書き表現は `400` |
 | `POST /api/workbench/pack-studio/preview` | 保存前下書きのサンプル原稿ライブテスト |
-| `GET /api/workbench/pack-studio/packs` | 所有者のカスタム Pack 一覧（編集用ドラフト付き） |
-| `POST /api/workbench/pack-studio/packs` | 原子的 CAS 保存。新規作成は `expected_version: null`（衝突時 `409 Conflict`）、更新は取得済み版を `expected_version` に指定（不一致時 `409 Conflict`） |
-| `GET /api/workbench/pack-studio/packs/{pack_id}/export` | `DOMAIN_PACKS_PATH` overlay 互換 JSON 書き出し |
-| `DELETE /api/workbench/pack-studio/packs/{pack_id}` | 所有するカスタム Pack の削除（既存案件の `pack_snapshot` には影響しない） |
+| `GET /api/workbench/pack-studio/packs` | 所有者のカスタム Pack と（Entra ID 認証済みなら）組織共有 Pack の一覧（各項目に `summary` / `draft` / `scope`、組織共有は `published_by` / `published_at` / `changelog`）と `can_manage_org_packs` |
+| `POST /api/workbench/pack-studio/packs` | 原子的 CAS 保存。新規作成は `expected_version: null`（衝突時 `409 Conflict`）、更新は取得済み版を `expected_version` に指定（不一致時 `409 Conflict`）。`scope="organization"` は `org-` 付き ID 必須（違反は `400`）かつ Pack 管理者のみ（それ以外は `403 ORG_PACK_ADMIN_REQUIRED`）で、公開者・公開日時・`changelog`（変更履歴 最新 20 件）を記録。個人 Pack に `org-` 付き ID は `400` |
+| `GET /api/workbench/pack-studio/packs/{pack_id}/export` | `DOMAIN_PACKS_PATH` overlay 互換 JSON 書き出し（`org-*` は Entra ID 認証済み利用者のみ） |
+| `DELETE /api/workbench/pack-studio/packs/{pack_id}` | 所有するカスタム Pack の削除（既存案件の `pack_snapshot` には影響しない）。`org-*` は Pack 管理者のみ。`?scope=` を明示した場合は ID の名前空間と一致しなければ `400`（`scope=private` の `org-*`・`scope=organization` の非 `org-*`） |
+
+Pack 管理者は次のすべてを満たす呼び出し元です（前提を構成・検証できない場合は fail-closed で拒否）: (1) Entra ID 認証済み（`auth_mode="delegated"`）で `oid` / `tid` を持ち、`exp` claim が有効（`exp` のないトークンは管理者にしない。不正な型・期限切れの `exp`、`ENTRA_TENANT_ID` と異なる `tid`、正規の Entra 発行者 URL（`https://login.microsoftonline.com/{tid}/v2.0` / `https://sts.windows.net/{tid}/`）と完全一致しない `iss`、信頼境界外のトークンは匿名扱い）、(2) `ENTRA_TENANT_ID` が構成済みで `tid` が一致（未構成なら誰も管理者にならない）、(3) `WORKBENCH_PACK_ADMIN_OIDS`（カンマ区切りの oid）に含まれる、またはアプリロール `Workbench.PackAdmin` を持つ（ロールは `ENTRA_CLIENT_ID` が構成済みでトークンの `aud` が `<client_id>` / `api://<client_id>` の場合だけ信頼。`roles` が文字列だけの配列でない場合はロールなしとして扱う）。`org-` 接頭辞は組織共有ストア専用の予約名前空間で、内蔵・`DOMAIN_PACKS_PATH` overlay・個人 Pack では使用できず（overlay の `org-*` は読み込まずに警告）、組織共有 Pack は `owner_id="__org__"` に保存し、案件作成・ベンチマーク・ギャップ診断でも匿名利用者には解決しません（`400`）。
 
 ### PoC 評価センター（過去案件一括評価 & 稟議レポート）
 
@@ -1113,5 +1117,7 @@ Azure Speech STT 用の短命 authorization token を Managed Identity で発行
 | `GET /api/workbench/benchmark/template?domain_id=...` | 顧客入力用 Excel テンプレート（`PoC_Cases` 空欄入力シート + 非取込の `記入例_Reference` + 計算ルール含む `Rule_Reference`） |
 | `POST /api/workbench/benchmark/import` | 記入済み Excel からの一括取り込み＆評価（未記入テンプレート・矛盾ラベルは `400` 拒否） |
 | `POST /api/workbench/benchmark/report` | サーバー権威 `evaluation_run_id`（または `custom_cases` 再計算）に基づく 16:9 経営報告 `.pptx` / 稟議書 `.docx` 生成 |
+| `POST /api/workbench/benchmarks/extract-docx-ground-truth` | 法務の赤入れ済み `.docx`（multipart `file`、10MB 以内）から赤入れ前の原本（通常 + `w:del` テキスト、`w:ins` と挿入された表の行 `w:trPr/w:ins` は除外、入れ子の表は 1 回だけ読む）と正解スパン（`w:del` / `word/comments.xml` のコメント範囲、同一箇所は `deletion_and_comment` に統合、複数段落にまたがるコメントは `line_number`〜`end_line_number` の範囲と範囲内の削除を統合、最大 100 件）を抽出。`200 {filename, original_document, total_lines, spans, warnings}`。拡張子違い・壊れた ZIP・ZIP 爆弾・Word 以外の Office は `400`（保存しない） |
+| `POST /api/workbench/benchmarks/docx-gap-analysis` | 実 Word 赤入れギャップ診断（`evaluation_mode="docx_redline_gap"`、customer_poc の合否ゲートとは独立）。`{domain_id, filename?, original_document, spans, include_llm?, review_model?}` を受け、Layer 1（`include_llm=true` で Layer 2 も）の指摘の原文抜粋（説明文は使わない）と ±2 行または抜粋 4 文字以上の重複で 1 対 1 に突合し（4 文字未満の抜粋は近接位置だけ、文書全体の指摘は対応ルール ID が一致する場合だけ）、`location_recall` / `layer1_location_recall` / `high_severity_missed` / `unknown_severity_count` / `matched_items` / `uncovered_backlog`（推奨フォーム型ルール種別付き）と `llm_status`（`not_requested` / `completed` / `partial` / `fallback`）・`llm_notice`（AI 確認候補で覆えなかった行範囲）を返す |
 
 

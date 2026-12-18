@@ -62,6 +62,7 @@ import {
   attachWorkbenchMasterData,
   bulkUpdateWorkbenchFindings,
   createWorkbenchCase,
+  createWorkbenchSampleCase,
   deleteWorkbenchCase,
   downloadWorkbenchExport,
   fetchDomainPacks,
@@ -817,9 +818,23 @@ export function ReviewWorkbench({
     }
   }
 
+  // 同梱サンプル（Word 原本 / 正本台帳）をどこまで実ファイルで取り込んだかを読み上げる
+  const describeSampleIntake = (usedOffice: boolean, usedMaster: boolean, findingCount: number): string => {
+    const reviewComplete = t('workbench.announce.review_complete').replace('{n}', String(findingCount))
+    if (!usedOffice && !usedMaster) return reviewComplete
+    const intake =
+      usedOffice && usedMaster
+        ? tx('workbench.announce.sample_office_master', 'Word 原本・正本台帳サンプルを取り込んで審査しました。')
+        : usedOffice
+          ? tx('workbench.announce.sample_office', 'Word 原本サンプルを取り込んで審査しました。')
+          : tx('workbench.announce.sample_master', '正本台帳サンプルを突合して審査しました。')
+    return `${intake} ${reviewComplete}`
+  }
+
   // 「サンプルで体験」: ファイルドロップと同じく 1 クリックで取り込みから審査まで進め、赤入れビューを開く。
   // 入力欄は審査 API の応答が今の世代のものだと確定してから書き換える。応答待ちの間は入力欄をロックし、
-  // 連打や直後の Pack 切替では世代番号 (requestGenRef) が進んで古い応答を捨てるため、別 Pack へ原稿や独自規程が漏れない
+  // 連打や直後の Pack 切替では世代番号 (requestGenRef) が進んで古い応答を捨てるため、別 Pack へ原稿や独自規程が漏れない。
+  // Word 原本・正本台帳サンプルを同梱する Pack では、サーバーが実アップロード経路と同じコードで .docx / .xlsx を取り込む
   const handleLoadSample = async () => {
     const pack = selectedPack
     if (!pack || !pack.sample_document.trim()) return
@@ -831,40 +846,42 @@ export function ReviewWorkbench({
     const sampleMaster = masterFile
     setLoading(true)
     try {
-      // 正本を選んでいる場合は、サンプル原稿もファイル取込経路で送り、正本突合まで 1 クリックで実演する
-      const created = sampleMaster
-        ? await uploadWorkbenchCase({
+      // 利用者が正本を選んでいる場合は、サンプル原稿もファイル取込経路で送り、手元の正本との突合まで 1 クリックで実演する
+      const result = sampleMaster
+        ? {
+            case: await uploadWorkbenchCase({
+              domain_id: pack.id,
+              title: sampleTitle.trim() || 'Review Case',
+              custom_regulations: sampleReg,
+              file: new File([sampleDoc], 'sample.md', { type: 'text/markdown' }),
+              masterFile: sampleMaster,
+              enable_llm_review: llmReviewRequested,
+              enable_web_iq: false,
+              review_model: requestedReviewModel,
+            }),
+            used_office_sample: false,
+            used_master_sample: false,
+          }
+        : await createWorkbenchSampleCase({
             domain_id: pack.id,
-            title: sampleTitle.trim() || 'Review Case',
-            custom_regulations: sampleReg,
-            file: new File([sampleDoc], 'sample.md', { type: 'text/markdown' }),
-            masterFile: sampleMaster,
             enable_llm_review: llmReviewRequested,
-            enable_web_iq: false,
-            review_model: requestedReviewModel,
-          })
-        : await createWorkbenchCase({
-            domain_id: pack.id,
-            title: sampleTitle.trim() || 'Review Case',
-            document: sampleDoc,
-            custom_regulations: sampleReg,
-            auto_review: true,
-            enable_llm_review: llmReviewRequested,
-            enable_web_iq: false,
             review_model: requestedReviewModel,
           })
       if (gen !== requestGenRef.current) return
+      const created = result.case
+      // 入力欄はサーバーが実際に審査した案件（Word 原本から抽出した本文・最新の同梱サンプル）を正として反映し、
+      // 再編集でキャッシュ済み Pack 概要の古いサンプル原稿へ戻らないようにする
       applySampleDraft({
         domainId: pack.id,
-        title: sampleTitle,
-        document: sampleDoc,
+        title: created.title || sampleTitle,
+        document: created.original_document || sampleDoc,
         customRegulations: created.custom_regulations,
       })
       if (sampleMaster) clearMasterFileSelection()
       commitLoadedCase(created)
       setDocTab('visual')
       setActiveDrawer('none')
-      announce(t('workbench.announce.review_complete').replace('{n}', String(created.findings.length)))
+      announce(describeSampleIntake(result.used_office_sample, result.used_master_sample, created.findings.length))
     } catch (err: unknown) {
       if (gen !== requestGenRef.current) return
       handleApiError(err, 'workbench.error.review_failed')
@@ -2103,6 +2120,7 @@ export function ReviewWorkbench({
             setPackStudioSession(null)
           }}
           reviewModels={reviewModels}
+          t={t}
           onPackPublished={(pack) => {
             const origin = packStudioSession
             const canAutoSelect =
@@ -2755,9 +2773,11 @@ export function ReviewWorkbench({
                     panelId={tabPanelActive ? workbenchPanelId : undefined}
                     groupLabels={{
                       primary: t('workbench.domains.group.primary'),
+                      organization: t('workbench.domains.group.organization'),
                       template: t('workbench.domains.group.template'),
                       custom: t('workbench.domains.group.custom'),
                     }}
+                    organizationBadgeLabel={t('workbench.domains.org_badge')}
                   />
                   {selectedPack && !activeCasePackMissing && (
                     <span className="hidden max-w-[220px] shrink-0 truncate pb-2 text-[11px] text-[var(--text-muted)] 2xl:inline">
@@ -3020,7 +3040,12 @@ export function ReviewWorkbench({
 
         {presenterMode && activeDrawer === 'benchmark' && selectedPack && (
           <div className="wb-drawer">
-            <WorkbenchBenchmarkPanel domainId={selectedPack.id} packName={selectedPack.name} t={t} />
+            <WorkbenchBenchmarkPanel
+              domainId={selectedPack.id}
+              packName={selectedPack.name}
+              t={t}
+              reviewModel={requestedReviewModel}
+            />
           </div>
         )}
 

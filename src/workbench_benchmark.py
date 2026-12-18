@@ -10,10 +10,14 @@
 - Pack Studio の利用者所有 Pack は `pack_override` で直接渡し、グローバル Pack レジストリを汚染しない。
 - 計測結果はサーバー側の所有者別スナップショット（`register_benchmark_run` / `get_benchmark_run`）に保存し、
   レポート出力はクライアントが送り返した値ではなく `evaluation_run_id` で引いた正本を使う。
+- 実 Word 赤入れギャップ診断（`docx_redline_gap`）は customer_poc の合否ゲートとは独立したモードで、法務の赤入れ済み
+  .docx（変更履歴・コメント）から赤入れ前の原本と正解スパンを復元し、位置（±2 行・抜粋の重複）で 1 対 1 に突合する。
 """
 
 from __future__ import annotations
 
+import asyncio
+import difflib
 import io
 import json
 import math
@@ -25,13 +29,20 @@ import unicodedata
 import zipfile
 from collections import OrderedDict
 from dataclasses import dataclass
-from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from dataclasses import field as dataclass_field
+from pathlib import Path, PurePath
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from src.domain_packs import get_domain_pack
-from src.workbench import evaluate_document_deterministic
+from src.workbench import (
+    MAX_DOCUMENT_CHARS,
+    _check_ooxml_zip_safety,
+    _run_foundry_llm_contextual_review,
+    evaluate_document_deterministic,
+    sanitize_xml_text,
+)
 
 if TYPE_CHECKING:
     from src.domain_packs import DomainPack
@@ -934,3 +945,888 @@ def clear_benchmark_runs() -> None:
     """テスト用: 評価 Run の正本スナップショットをすべて破棄する。"""
     with _benchmark_runs_lock:
         _benchmark_runs.clear()
+
+
+# ---------------------------------------------------------------------------
+# 実 Word 赤入れギャップ診断（docx_redline_gap: 変更履歴・コメントからの正解抽出と位置一致突合）
+# ---------------------------------------------------------------------------
+
+MAX_REDLINE_DOCX_BYTES = 10 * 1024 * 1024
+MAX_REDLINE_SPANS = 100
+MAX_REDLINE_ZIP_ENTRIES = 2_000
+GAP_LINE_TOLERANCE = 2
+GAP_MIN_EXCERPT_OVERLAP = 4
+_GAP_SHORT_EXCERPT_CHARS = 20
+_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_W = f"{{{_W_NS}}}"
+_SKIP_INLINE_TAGS = frozenset(
+    {"pPr", "rPr", "instrText", "delInstrText", "fldData", "sectPr", "tblPr", "trPr", "tcPr", "sdtPr", "sdtEndPr"}
+)
+_DELETED_CONTAINER_TAGS = frozenset({"del", "moveFrom"})
+_INSERTED_CONTAINER_TAGS = frozenset({"ins", "moveTo"})
+# 段落・表・行・セルを包むだけのブロックラッパー（コンテンツコントロール・カスタム XML 等）
+_BLOCK_WRAPPER_TAGS = frozenset({"sdt", "sdtContent", "customXml", "smartTag"})
+_MAX_SPAN_EXCERPT_CHARS = 240
+_REQUIRED_HINT_RE = re.compile(r"記載|明記|漏れ|追記|不足|欠落|表示義務")
+_SEVERITY_TAG_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("high", re.compile(r"[\[【［(（]\s*(?:High|HIGH|high|高|重大)\s*[\]】］)）]|重大度\s*[:：]\s*(?:High|high|高|重大)")),
+    ("medium", re.compile(r"[\[【［(（]\s*(?:Medium|MEDIUM|medium|中|要注意)\s*[\]】］)）]|重大度\s*[:：]\s*(?:Medium|medium|中)")),
+    ("low", re.compile(r"[\[【［(（]\s*(?:Low|LOW|low|低|軽微)\s*[\]】］)）]|重大度\s*[:：]\s*(?:Low|low|低|軽微)")),
+)
+_RULE_ID_HINT_RE = re.compile(r"(?<![A-Za-z0-9-])([A-Z]{2,8}(?:-[A-Z]{2,8})*-(?:\d{3}|[A-Z]{3,8}))(?![A-Za-z0-9])")
+
+SpanSeverity = Literal["high", "medium", "low", "unknown"]
+SpanChangeType = Literal["deletion", "comment", "deletion_and_comment"]
+GapRuleType = Literal["prohibited_phrases", "required_disclosure", "ai_context_guideline"]
+
+
+class GroundTruthSpan(BaseModel):
+    """実 Word の赤入れ（削除・コメント）から抽出した正解スパン（担当者が重大度・対応ルール ID を補正できる）。
+
+    複数段落にまたがるコメントは `line_number`（開始行）〜`end_line_number`（終了行）の範囲を持つ。
+    """
+
+    span_id: str = Field(..., min_length=1, max_length=40)
+    line_number: int | None = Field(default=None, ge=1, le=100_000)
+    end_line_number: int | None = Field(default=None, ge=1, le=100_000)
+    excerpt: str = Field(default="", max_length=500)
+    reviewer_comment: str = Field(default="", max_length=1000)
+    change_type: SpanChangeType = "comment"
+    inserted_text: str = Field(default="", max_length=500)
+    author: str = Field(default="", max_length=120)
+    expected_rule_id: str | None = Field(default=None, max_length=64)
+    severity: SpanSeverity = "unknown"
+
+    @model_validator(mode="after")
+    def _normalize_end_line(self) -> GroundTruthSpan:
+        if self.end_line_number is not None and (self.line_number is None or self.end_line_number < self.line_number):
+            self.end_line_number = None
+        return self
+
+    def last_line_number(self) -> int | None:
+        """スパンの終了行（複数段落のコメントは終了段落の行、それ以外は開始行）を返す。"""
+        return self.end_line_number if self.end_line_number is not None else self.line_number
+
+
+class DocxRedlineExtractionResult(BaseModel):
+    """赤入れ済み .docx から復元した赤入れ前の原本テキストと正解スパン候補。"""
+
+    filename: str
+    original_document: str
+    total_lines: int
+    spans: list[GroundTruthSpan] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class GapMatchedItem(BaseModel):
+    """位置一致で検出済みと判定した正解スパン（どの層のどの指摘と対応したか）。"""
+
+    span_id: str
+    line_number: int | None
+    excerpt: str
+    reviewer_comment: str
+    severity: SpanSeverity
+    matched_tier: Literal["layer1", "layer2"]
+    matched_finding_id: str
+    matched_rule_id: str
+    matched_title: str
+    finding_line_number: int | None = None
+    finding_excerpt: str = ""
+    match_basis: Literal["line", "excerpt", "line_and_excerpt"]
+
+
+class GapBacklogItem(BaseModel):
+    """検出できなかった差し戻し理由（Pack ルール追加バックログ）と推奨するフォーム型ルールの種類。"""
+
+    span_id: str
+    line_number: int | None
+    excerpt: str
+    reviewer_comment: str
+    severity: SpanSeverity
+    suggested_rule_type: GapRuleType
+    suggestion_note: str
+
+
+class DocxGapAnalysisReport(BaseModel):
+    """実 Word 赤入れギャップ診断の結果（customer_poc の PoC 合否ゲートとは独立した指標）。"""
+
+    evaluation_mode: Literal["docx_redline_gap"] = "docx_redline_gap"
+    domain_id: str
+    pack_name: str
+    pack_version: str
+    filename: str = ""
+    include_llm: bool = False
+    llm_status: Literal["not_requested", "completed", "partial", "fallback"] = "not_requested"
+    llm_note: str = ""
+    # AI 確認候補（Layer 2）が覆えなかった行範囲と理由（partial / fallback のときだけ設定）
+    llm_notice: str = ""
+    total_spans: int
+    matched_layer1_count: int
+    matched_layer2_count: int
+    uncovered_count: int
+    location_recall: float
+    layer1_location_recall: float
+    high_severity_total: int
+    high_severity_missed: int
+    unknown_severity_count: int
+    layer1_finding_count: int
+    layer2_finding_count: int
+    unmatched_finding_count: int
+    elapsed_ms: int
+    matched_items: list[GapMatchedItem] = Field(default_factory=list)
+    uncovered_backlog: list[GapBacklogItem] = Field(default_factory=list)
+    disclaimer: str = ""
+
+
+def _w_tag(node: Any) -> str:
+    tag = getattr(node, "tag", "")
+    if not isinstance(tag, str) or not tag.startswith(_W):
+        return ""
+    return tag[len(_W) :]
+
+
+def _w_attr(node: Any, name: str) -> str:
+    return str(node.get(f"{_W}{name}") or "")
+
+
+def _safe_xml_parser() -> Any:
+    from lxml import etree
+
+    return etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, huge_tree=False, remove_comments=True)
+
+
+def _parse_docx_part(archive: zipfile.ZipFile, name: str) -> Any | None:
+    from lxml import etree
+
+    try:
+        data = archive.read(name)
+    except KeyError:
+        return None
+    try:
+        return etree.fromstring(data, _safe_xml_parser())
+    except etree.XMLSyntaxError as exc:
+        raise ValueError(f"Word ファイルの内部 XML（{name}）を読み込めません。") from exc
+
+
+@dataclass(slots=True)
+class _CommentContentTracker:
+    """文書順の走査中に開いているコメント範囲と、範囲内に現れた赤入れ前の本文・挿入テキストを記録する。"""
+
+    open_ids: set[str] = dataclass_field(default_factory=set)
+    with_original: set[str] = dataclass_field(default_factory=set)
+    with_inserted: set[str] = dataclass_field(default_factory=set)
+
+    def insertion_only_ids(self) -> set[str]:
+        """赤入れ前の本文（通常・削除テキスト）を含まず、挿入テキストだけを囲むコメントの ID。"""
+        return self.with_inserted - self.with_original
+
+
+@dataclass(slots=True)
+class _RedlineLine:
+    """赤入れ前の 1 行（段落・表の行）と、その行内の削除範囲・コメント範囲の事象。"""
+
+    parts: list[str] = dataclass_field(default_factory=list)
+    length: int = 0
+    deletions: list[list[Any]] = dataclass_field(default_factory=list)  # [start, end, inserted_text, author]
+    pending_insert: str = ""
+    comment_starts: list[tuple[str, int]] = dataclass_field(default_factory=list)
+    comment_ends: list[tuple[str, int]] = dataclass_field(default_factory=list)
+    comment_refs: list[tuple[str, int]] = dataclass_field(default_factory=list)
+    insert_only_count: int = 0
+    tracker: _CommentContentTracker = dataclass_field(default_factory=_CommentContentTracker)
+
+    def append_original(self, text: str, *, deleted: bool, author: str = "") -> None:
+        if not text:
+            return
+        start = self.length
+        self.parts.append(text)
+        self.length += len(text)
+        if not deleted:
+            if self.pending_insert:
+                self.insert_only_count += 1
+                self.pending_insert = ""
+            return
+        last = self.deletions[-1] if self.deletions else None
+        if last is not None and last[1] == start:
+            last[1] = self.length
+            return
+        self.deletions.append([start, self.length, self.pending_insert, author])
+        self.pending_insert = ""
+
+    def append_inserted(self, text: str) -> None:
+        if not text:
+            return
+        last = self.deletions[-1] if self.deletions else None
+        if last is not None and last[1] == self.length:
+            last[2] = f"{last[2]}{text}"
+        else:
+            self.pending_insert += text
+
+    def finish(self) -> None:
+        if self.pending_insert:
+            self.insert_only_count += 1
+            self.pending_insert = ""
+
+    @property
+    def text(self) -> str:
+        return "".join(self.parts)
+
+
+def _collect_inline(node: Any, line: _RedlineLine, *, in_ins: bool, in_del: bool, author: str) -> None:
+    """段落内の要素を文書順に走査し、通常・削除（赤入れ前に存在）・挿入（赤入れ後に追加）のテキストを振り分ける。
+
+    挿入（`w:ins` / `w:moveTo`）・削除（`w:del` / `w:moveFrom`）の祖先関係はハイパーリンク・コンテンツコントロール等の
+    入れ子を通じて保持する。挿入された後に削除されたテキストは赤入れ前にも赤入れ後にも存在しないため捨てる。
+    """
+    for child in node:
+        tag = _w_tag(child)
+        if not tag or tag in _SKIP_INLINE_TAGS:
+            continue
+        if tag in _DELETED_CONTAINER_TAGS:
+            _collect_inline(child, line, in_ins=in_ins, in_del=True, author=_w_attr(child, "author") or author)
+        elif tag in _INSERTED_CONTAINER_TAGS:
+            _collect_inline(child, line, in_ins=True, in_del=in_del, author=_w_attr(child, "author") or author)
+        elif tag in ("t", "delText", "tab", "br", "cr"):
+            text = (child.text or "") if tag in ("t", "delText") else ("\t" if tag == "tab" else " ")
+            if in_ins:
+                if not in_del:
+                    line.append_inserted(text)
+                    if text.strip():
+                        line.tracker.with_inserted |= line.tracker.open_ids
+            else:
+                line.append_original(text, deleted=in_del, author=author)
+                if text.strip():
+                    line.tracker.with_original |= line.tracker.open_ids
+        elif tag == "commentRangeStart":
+            line.comment_starts.append((_w_attr(child, "id"), line.length))
+            line.tracker.open_ids.add(_w_attr(child, "id"))
+        elif tag == "commentRangeEnd":
+            line.comment_ends.append((_w_attr(child, "id"), line.length))
+            line.tracker.open_ids.discard(_w_attr(child, "id"))
+        elif tag == "commentReference":
+            line.comment_refs.append((_w_attr(child, "id"), line.length))
+        else:
+            _collect_inline(child, line, in_ins=in_ins, in_del=in_del, author=author)
+
+
+def _direct_children(container: Any, tags: frozenset[str]) -> list[Any]:
+    """直下の要素（ブロックラッパー `w:sdt` / `w:customXml` 等の内側を含む）から指定タグの要素を文書順に返す。
+
+    `iter()` による子孫走査と違い、入れ子の表の行・セル・段落を外側の表の要素として重複して拾わない。
+    """
+    found: list[Any] = []
+    for child in container:
+        tag = _w_tag(child)
+        if tag in tags:
+            found.append(child)
+        elif tag in _BLOCK_WRAPPER_TAGS:
+            found.extend(_direct_children(child, tags))
+    return found
+
+
+def _is_inserted_row(row: Any) -> bool:
+    """行プロパティ（`w:trPr`）に挿入の変更履歴（`w:ins`）がある行か（赤入れで追加された行は赤入れ前に存在しない）。"""
+    return any(
+        _w_tag(child) == "ins" for prop in row if _w_tag(prop) == "trPr" for child in prop
+    )
+
+
+_ROW_TAGS = frozenset({"tr"})
+_CELL_TAGS = frozenset({"tc"})
+_CELL_BLOCK_TAGS = frozenset({"p", "tbl"})
+
+
+def _block_lines(body: Any) -> tuple[list[_RedlineLine | str], int, set[str]]:
+    """本文の段落・表を出現順に赤入れ前の行へ変換する（表は「[表 N]」見出し行 + 「セル | セル」行）。
+
+    本文・表・行・セルはすべて直下の要素だけを走査する（入れ子の表はセルの文字列として 1 回だけ連結する）。
+    挿入の変更履歴が付いた行（`w:trPr/w:ins`）は赤入れ前に存在しないため除外し、その件数を併せて返す。
+    挿入テキストだけを囲む（赤入れ前の本文を含まない）コメントの ID も併せて返す。
+    """
+    lines: list[_RedlineLine | str] = []
+    table_count = 0
+    inserted_rows = 0
+    tracker = _CommentContentTracker()
+
+    def _append_table_text(table: Any, row_line: _RedlineLine) -> None:
+        nonlocal inserted_rows
+        first_cell = True
+        for row in _direct_children(table, _ROW_TAGS):
+            if _is_inserted_row(row):
+                inserted_rows += 1
+                continue
+            for cell in _direct_children(row, _CELL_TAGS):
+                if not first_cell:
+                    row_line.append_original(" ", deleted=False)
+                first_cell = False
+                _append_cell(cell, row_line)
+
+    def _append_cell(cell: Any, row_line: _RedlineLine) -> None:
+        for block_index, block in enumerate(_direct_children(cell, _CELL_BLOCK_TAGS)):
+            if block_index:
+                row_line.append_original(" ", deleted=False)
+            if _w_tag(block) == "p":
+                _collect_inline(block, row_line, in_ins=False, in_del=False, author="")
+            else:
+                _append_table_text(block, row_line)
+
+    def _walk_table(table: Any) -> None:
+        nonlocal table_count, inserted_rows
+        rows: list[_RedlineLine] = []
+        for row in _direct_children(table, _ROW_TAGS):
+            if _is_inserted_row(row):
+                inserted_rows += 1
+                continue
+            row_line = _RedlineLine(tracker=tracker)
+            for cell_index, cell in enumerate(_direct_children(row, _CELL_TAGS)):
+                if cell_index:
+                    row_line.append_original(" | ", deleted=False)
+                _append_cell(cell, row_line)
+            row_line.finish()
+            if row_line.text.replace("|", "").strip():
+                rows.append(row_line)
+        if rows:
+            table_count += 1
+            lines.append(f"[表 {table_count}]")
+            lines.extend(rows)
+
+    def _walk_blocks(container: Any) -> None:
+        for child in container:
+            tag = _w_tag(child)
+            if tag == "p":
+                line = _RedlineLine(tracker=tracker)
+                _collect_inline(child, line, in_ins=False, in_del=False, author="")
+                line.finish()
+                lines.append(line)
+            elif tag == "tbl":
+                _walk_table(child)
+            elif tag in _BLOCK_WRAPPER_TAGS:
+                _walk_blocks(child)
+
+    _walk_blocks(body)
+    return lines, inserted_rows, tracker.insertion_only_ids()
+
+
+def _comment_bodies(archive: zipfile.ZipFile) -> dict[str, tuple[str, str]]:
+    """`word/comments.xml` のコメント本文（段落内の分割ランは区切らずに連結）と作成者を返す。"""
+    root = _parse_docx_part(archive, "word/comments.xml")
+    if root is None:
+        return {}
+    bodies: dict[str, tuple[str, str]] = {}
+    for comment in root.iter(f"{_W}comment"):
+        paragraphs = [
+            "".join(node.text or "" for node in paragraph.iter(f"{_W}t")) for paragraph in comment.iter(f"{_W}p")
+        ] or ["".join(node.text or "" for node in comment.iter(f"{_W}t"))]
+        bodies[_w_attr(comment, "id")] = (
+            sanitize_xml_text(" ".join(" ".join(paragraphs).split()))[:1000],
+            sanitize_xml_text(_w_attr(comment, "author"))[:120],
+        )
+    return bodies
+
+
+def _infer_severity(comment: str) -> SpanSeverity:
+    for severity, pattern in _SEVERITY_TAG_RES:
+        if pattern.search(comment or ""):
+            return severity  # type: ignore[return-value]
+    return "unknown"
+
+
+def _infer_rule_id(comment: str) -> str | None:
+    match = _RULE_ID_HINT_RE.search(unicodedata.normalize("NFKC", comment or ""))
+    return match.group(1) if match else None
+
+
+def _comment_excerpt(text_lines: list[str], start_line: int, start: int, end_line: int, end: int) -> str:
+    """コメント範囲の本文（複数段落は改行で連結し最大 240 文字）を返す。"""
+    if start_line == end_line:
+        line_text = text_lines[start_line]
+        return line_text[start:end].strip() if end > start else ""
+    parts = [text_lines[start_line][start:], *text_lines[start_line + 1 : end_line], text_lines[end_line][:end]]
+    return "\n".join(part.strip() for part in parts if part.strip())[:_MAX_SPAN_EXCERPT_CHARS]
+
+
+def _deletion_in_comment(deletion: dict[str, Any], start_line: int, start: int, end_line: int, end: int) -> bool:
+    """削除がコメント範囲に含まれるか（開始行は開始位置以降・終了行は終了位置以前・途中の行はすべての削除）。"""
+    line_index = deletion["line_index"]
+    if not start_line <= line_index <= end_line:
+        return False
+    if start_line != end_line:
+        if line_index == start_line:
+            return deletion["end"] > start
+        if line_index == end_line:
+            return deletion["start"] < end
+        return True
+    overlaps = deletion["start"] < max(end, start + 1) and start < deletion["end"]
+    return overlaps or (start == end and deletion["start"] <= start <= deletion["end"])
+
+
+def extract_docx_redline_ground_truth(raw: bytes, filename: str) -> DocxRedlineExtractionResult:
+    """法務の赤入れ済み .docx から、赤入れ前の原本テキストと正解スパン（削除・コメント）を抽出する。
+
+    - 変更前テキストは通常テキスト + 削除テキスト（`w:del` / `w:delText`）で復元し、挿入（`w:ins`）は除外する
+    - `w:del` の連続範囲と `w:commentRangeStart`〜`w:commentRangeEnd`（本文は `word/comments.xml`）を正解スパン化し、
+      同じ箇所の削除とコメントは `deletion_and_comment` へ統合する（最大 100 件）。複数段落にまたがるコメントは
+      開始行〜終了行（`line_number`〜`end_line_number`）の範囲を持ち、範囲内の行の削除をすべて統合する
+    - 挿入の変更履歴が付いた表の行（`w:trPr/w:ins`）は赤入れ前に存在しないため原本から除外する
+    - 挿入（`w:ins`）されたテキストだけを囲むコメント（挿入した段落全体へのコメント等）は赤入れ前の原本に該当箇所が
+      ないため正解スパンにせず警告に記録する（削除と隣接する置換箇所へのコメントは削除と統合して残す）
+    - 拡張子・サイズ（10MB）・ZIP 爆弾・壊れた ZIP・Word 以外の Office は ValueError（API では HTTP 400）
+    """
+    safe_name = PurePath((filename or "").replace("\\", "/")).name[:120] or "redline.docx"
+    if PurePath(safe_name).suffix.lower() != ".docx":
+        raise ValueError("赤入れ済みの Word ファイル（.docx）を指定してください。")
+    if not raw:
+        raise ValueError("Word ファイルが空です。")
+    if len(raw) > MAX_REDLINE_DOCX_BYTES:
+        raise ValueError(f"Word ファイルが上限（{MAX_REDLINE_DOCX_BYTES // (1024 * 1024)}MB）を超えています。")
+    _check_ooxml_zip_safety(raw)
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(raw))
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError) as exc:
+        raise ValueError("破損した Office ファイルです（有効な ZIP 構造ではありません）。") from exc
+    with archive:
+        if len(archive.infolist()) > MAX_REDLINE_ZIP_ENTRIES:
+            raise ValueError("Word ファイルの内部構造が不正です（エントリ数が多すぎます）。")
+        document_root = _parse_docx_part(archive, "word/document.xml")
+        if document_root is None:
+            raise ValueError("Word (.docx) ファイルとして読み込めません（本文 word/document.xml がありません）。")
+        body = next(document_root.iter(f"{_W}body"), None)
+        if body is None:
+            raise ValueError("Word (.docx) ファイルとして読み込めません（本文がありません）。")
+        bodies = _comment_bodies(archive)
+        raw_lines, inserted_rows, insertion_only_comments = _block_lines(body)
+
+    text_lines: list[str] = []
+    deletion_spans: list[dict[str, Any]] = []
+    # コメントの範囲は (開始行, 開始文字, 終了行, 終了文字) で持つ（終了文字 -1 は終了行の行末）
+    comment_open: dict[str, tuple[int, int]] = {}
+    comment_ranges: dict[str, tuple[int, int, int, int]] = {}
+    comment_points: dict[str, tuple[int, int]] = {}
+    pending_starts: list[str] = []
+    insert_only = inserted_rows
+    for item in raw_lines:
+        if isinstance(item, str):
+            text_lines.append(item)
+            continue
+        insert_only += item.insert_only_count
+        original = sanitize_xml_text(item.text).replace("\n", " ")
+        stripped = original.strip()
+        lead = len(original) - len(original.lstrip())
+
+        def _local(offset: int, *, _lead: int = lead, _size: int = len(stripped)) -> int:
+            return min(max(offset - _lead, 0), _size)
+
+        if not stripped:
+            # 空段落のコメント開始は次の本文行の先頭、終了・参照は直前の本文行の行末へ寄せる
+            previous = len(text_lines) - 1
+            pending_starts.extend(comment_id for comment_id, _ in item.comment_starts)
+            for comment_id, _ in item.comment_ends:
+                if comment_id in pending_starts:
+                    pending_starts.remove(comment_id)
+                    if previous >= 0:
+                        comment_ranges[comment_id] = (previous, 0, previous, -1)
+                    continue
+                start_line, start_char = comment_open.pop(comment_id, (previous, 0))
+                if start_line >= 0:
+                    comment_ranges[comment_id] = (start_line, start_char, max(previous, start_line), -1)
+            if previous >= 0:
+                for comment_id, _ in item.comment_refs:
+                    comment_points.setdefault(comment_id, (previous, len(text_lines[previous])))
+            continue
+
+        line_index = len(text_lines)
+        for comment_id in pending_starts:
+            comment_open[comment_id] = (line_index, 0)
+        pending_starts.clear()
+        for comment_id, offset in item.comment_starts:
+            comment_open[comment_id] = (line_index, _local(offset))
+        for comment_id, offset in item.comment_ends:
+            start_line, start_char = comment_open.pop(comment_id, (line_index, 0))
+            comment_ranges[comment_id] = (start_line, start_char, line_index, _local(offset))
+        for comment_id, offset in item.comment_refs:
+            comment_points.setdefault(comment_id, (line_index, _local(offset)))
+        for start, end, inserted, author in item.deletions:
+            local_start, local_end = _local(start), _local(end)
+            if local_end > local_start:
+                deletion_spans.append(
+                    {
+                        "line_index": line_index,
+                        "start": local_start,
+                        "end": local_end,
+                        "inserted": sanitize_xml_text(str(inserted)).strip(),
+                        "author": sanitize_xml_text(str(author))[:120],
+                    }
+                )
+        text_lines.append(stripped)
+
+    original_document = "\n".join(text_lines)
+    if not original_document.strip():
+        raise ValueError("Word ファイルから本文テキストを復元できませんでした。")
+    if len(original_document) > MAX_DOCUMENT_CHARS:
+        raise ValueError(
+            f"復元した原本テキストが上限（{MAX_DOCUMENT_CHARS:,}文字）を超えています。文書を分割して診断してください。"
+        )
+
+    # 終了マーカーのないコメントは開始行の行末まで、範囲マーカーのないコメントは参照位置の点として扱う
+    for comment_id, (start_line, start_char) in comment_open.items():
+        comment_ranges.setdefault(comment_id, (start_line, start_char, start_line, -1))
+    for comment_id, (line_index, offset) in comment_points.items():
+        comment_ranges.setdefault(comment_id, (line_index, offset, line_index, offset))
+
+    spans: list[GroundTruthSpan] = []
+    warnings: list[str] = []
+    used_deletions: set[int] = set()
+    # 最初の本文段落より前の挿入段落へのコメント等、本文行へ位置付けられなかった挿入のみのコメントも除外件数に含める
+    skipped_insertion_ids: set[str] = insertion_only_comments - comment_ranges.keys()
+    entries: list[tuple[int, int, GroundTruthSpan]] = []
+    for comment_id, (start_line, start, raw_end_line, raw_end) in comment_ranges.items():
+        if not 0 <= start_line < len(text_lines):
+            if comment_id in insertion_only_comments:
+                skipped_insertion_ids.add(comment_id)
+            continue
+        end_line = min(max(raw_end_line, start_line), len(text_lines) - 1)
+        end = len(text_lines[end_line]) if raw_end < 0 or end_line != raw_end_line else raw_end
+        if comment_id in insertion_only_comments and not (
+            start_line == end_line
+            and start == end
+            and any(
+                index not in used_deletions and _deletion_in_comment(deletion, start_line, start, end_line, end)
+                for index, deletion in enumerate(deletion_spans)
+            )
+        ):
+            # 挿入テキストだけを囲むコメント（挿入した段落全体へのコメント等）は赤入れ前の原本に該当箇所がないため、
+            # 直前の段落等へ誤って位置付けず正解スパンから除外する（削除と隣接する置換箇所へのコメントは残す）
+            skipped_insertion_ids.add(comment_id)
+            continue
+        excerpt = _comment_excerpt(text_lines, start_line, start, end_line, end)
+        comment_text, comment_author = bodies.get(comment_id, ("", ""))
+        change_type: SpanChangeType = "comment"
+        inserted_parts: list[str] = []
+        for index, deletion in enumerate(deletion_spans):
+            if index in used_deletions or not _deletion_in_comment(deletion, start_line, start, end_line, end):
+                continue
+            used_deletions.add(index)
+            change_type = "deletion_and_comment"
+            if deletion["inserted"] and deletion["inserted"] not in inserted_parts:
+                inserted_parts.append(deletion["inserted"])
+            if not excerpt:
+                excerpt = text_lines[deletion["line_index"]][deletion["start"] : deletion["end"]].strip()
+        if not excerpt:
+            excerpt = text_lines[start_line][:120]
+        entries.append(
+            (
+                start_line,
+                start,
+                GroundTruthSpan(
+                    span_id="GT-000",
+                    line_number=start_line + 1,
+                    end_line_number=end_line + 1,
+                    excerpt=excerpt[:_MAX_SPAN_EXCERPT_CHARS],
+                    reviewer_comment=comment_text,
+                    change_type=change_type,
+                    inserted_text=" / ".join(inserted_parts)[:500],
+                    author=comment_author,
+                    expected_rule_id=_infer_rule_id(comment_text),
+                    severity=_infer_severity(comment_text),
+                ),
+            )
+        )
+    for index, deletion in enumerate(deletion_spans):
+        if index in used_deletions:
+            continue
+        line_text = text_lines[deletion["line_index"]]
+        entries.append(
+            (
+                deletion["line_index"],
+                deletion["start"],
+                GroundTruthSpan(
+                    span_id="GT-000",
+                    line_number=deletion["line_index"] + 1,
+                    end_line_number=deletion["line_index"] + 1,
+                    excerpt=line_text[deletion["start"] : deletion["end"]].strip()[:500],
+                    change_type="deletion",
+                    inserted_text=deletion["inserted"][:500],
+                    author=deletion["author"],
+                ),
+            )
+        )
+    entries.sort(key=lambda entry: (entry[0], entry[1]))
+    if len(entries) > MAX_REDLINE_SPANS:
+        warnings.append(
+            f"正解スパン候補が上限 {MAX_REDLINE_SPANS} 件を超えたため、先頭から {MAX_REDLINE_SPANS} 件だけを対象にしました"
+            f"（全 {len(entries)} 件）。文書を分割して診断してください。"
+        )
+    for number, (_, _, span) in enumerate(entries[:MAX_REDLINE_SPANS], 1):
+        spans.append(span.model_copy(update={"span_id": f"GT-{number:03d}"}))
+    if insert_only:
+        warnings.append(
+            f"削除を伴わない挿入のみの変更履歴 {insert_only} 件は正解スパンの対象外です（記載の追加は必須確認チェックで確認してください）。"
+        )
+    if skipped_insertion_ids:
+        warnings.append(
+            f"挿入（w:ins）されたテキストだけを対象にしたコメント {len(skipped_insertion_ids)} 件は、赤入れ前の原本に該当箇所が"
+            "ないため正解スパンから除外しました（追加記載の要否は必須確認チェックで確認してください）。"
+        )
+    if not spans and not skipped_insertion_ids and not insert_only:
+        warnings.append("変更履歴（削除）またはコメントが見つかりませんでした。赤入れ済みのファイルか確認してください。")
+    if any(span.severity == "unknown" for span in spans):
+        warnings.append("重大度が未設定のスパンは severity=unknown として High 見逃し件数とは別に集計します（画面で補正できます）。")
+    return DocxRedlineExtractionResult(
+        filename=safe_name,
+        original_document=original_document,
+        total_lines=len(text_lines),
+        spans=spans,
+        warnings=warnings,
+    )
+
+
+def _compact(text: str) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or ""))
+
+
+def _longest_overlap(left: str, right: str) -> int:
+    """正規化済みの文字列どうしの最長共通部分文字列の長さを返す。"""
+    if not left or not right:
+        return 0
+    matcher = difflib.SequenceMatcher(None, left, right, autojunk=False)
+    return matcher.find_longest_match(0, len(left), 0, len(right)).size
+
+
+def _span_line_distance(span: GroundTruthSpan, finding: Any) -> int | None:
+    """正解スパンの行範囲（開始行〜終了行）と指摘の行の距離（範囲内は 0・どちらかに行がなければ None）を返す。"""
+    if span.line_number is None or finding.line_number is None:
+        return None
+    last = span.last_line_number() or span.line_number
+    if span.line_number <= finding.line_number <= last:
+        return 0
+    return min(abs(finding.line_number - span.line_number), abs(finding.line_number - last))
+
+
+def _comment_names_finding(span: GroundTruthSpan, finding: Any) -> bool:
+    """位置のない正解スパンのコメントが指摘を明示しているか（ルール ID の記載、または指摘タイトルの半分以上の一致）。"""
+    comment = _compact(span.reviewer_comment)
+    if not comment:
+        return False
+    if finding.rule_id and finding.rule_id in comment:
+        return True
+    title = _compact(finding.title)
+    if len(title) < GAP_MIN_EXCERPT_OVERLAP:
+        return False
+    return _longest_overlap(title, comment) >= max(GAP_MIN_EXCERPT_OVERLAP, len(title) // 2)
+
+
+def _match_basis(
+    span: GroundTruthSpan,
+    span_compact: str,
+    finding: Any,
+    finding_excerpt: str,
+) -> tuple[str | None, int]:
+    """正解スパンと指摘の対応根拠と行距離を返す（照合は指摘の原文抜粋だけ・説明文は使わない）。
+
+    - 文書全体の指摘（行・抜粋なし）: 正解スパンの対応ルール ID が一致する場合、または位置のない正解スパンで
+      コメントが指摘を明示している場合だけ対応付ける（局所的な赤入れへ無関係に割り当てない）
+    - 4 文字以上の抜粋: 抜粋が 4 文字以上重なれば位置を問わず対応、±2 行以内なら行一致としても対応
+    - 4 文字未満の短い抜粋: 離れた位置の偶然一致を避けるため、±2 行以内で抜粋を含む場合か同じ行の場合だけ対応
+    """
+    far = GAP_LINE_TOLERANCE + 1
+    distance = _span_line_distance(span, finding)
+    if finding.line_number is None and not finding_excerpt:
+        if span.expected_rule_id and span.expected_rule_id == finding.rule_id:
+            return "excerpt", far
+        if span.line_number is None and _comment_names_finding(span, finding):
+            return "excerpt", far
+        return None, far
+    line_ok = distance is not None and distance <= GAP_LINE_TOLERANCE
+    overlap = _longest_overlap(span_compact, finding_excerpt)
+    if len(span_compact) >= GAP_MIN_EXCERPT_OVERLAP:
+        excerpt_ok = overlap >= GAP_MIN_EXCERPT_OVERLAP
+        if line_ok and excerpt_ok:
+            return "line_and_excerpt", distance or 0
+        if excerpt_ok:
+            return "excerpt", distance if distance is not None else far
+        if line_ok:
+            return "line", distance or 0
+        return None, far
+    if line_ok and span_compact and overlap >= len(span_compact):
+        return "line_and_excerpt", distance or 0
+    if distance == 0:
+        return "line", 0
+    return None, far
+
+
+_BASIS_RANK = {"line_and_excerpt": 0, "excerpt": 1, "line": 2}
+
+
+def _assign_spans(spans: list[GroundTruthSpan], tiers: tuple[tuple[str, list[Any]], ...]) -> dict[int, tuple[str, int, str]]:
+    """全候補を（Layer 1 優先 → 抜粋と行の両方一致 → 抜粋一致 → 行一致 → 行距離）の順に並べ、1 対 1 で貪欲に割り当てる。"""
+    span_compacts = [_compact(span.excerpt) for span in spans]
+    candidates: list[tuple[tuple[int, int, int, int, int], int, str, int, str]] = []
+    for tier_rank, (tier, findings) in enumerate(tiers):
+        for finding_index, finding in enumerate(findings):
+            finding_excerpt = _compact(finding.original_excerpt)
+            for span_index, span in enumerate(spans):
+                basis, distance = _match_basis(span, span_compacts[span_index], finding, finding_excerpt)
+                if basis is None:
+                    continue
+                key = (tier_rank, _BASIS_RANK[basis], distance, span_index, finding_index)
+                candidates.append((key, span_index, tier, finding_index, basis))
+    candidates.sort(key=lambda candidate: candidate[0])
+
+    assigned: dict[int, tuple[str, int, str]] = {}
+    used_findings: set[tuple[str, int]] = set()
+    for _, span_index, tier, finding_index, basis in candidates:
+        if span_index in assigned or (tier, finding_index) in used_findings:
+            continue
+        assigned[span_index] = (tier, finding_index, basis)
+        used_findings.add((tier, finding_index))
+    return assigned
+
+
+def _suggest_rule_type(span: GroundTruthSpan) -> tuple[GapRuleType, str]:
+    if _REQUIRED_HINT_RE.search(span.reviewer_comment or ""):
+        return "required_disclosure", "差し戻し理由が記載漏れ・明記の指示のため、フォーム型「必須記載」ルールで項目名と必須キーワードを追加してください。"
+    compact = _compact(span.excerpt)
+    if compact and len(compact) <= _GAP_SHORT_EXCERPT_CHARS:
+        return "prohibited_phrases", f"短い表現（「{span.excerpt[:30]}」）の削除のため、フォーム型「禁止表現」ルールへ語句と除外語句を追加してください。"
+    return "ai_context_guideline", "言い換え・文脈判断が必要な指摘のため、フォーム型「AI 文脈チェック観点」に判断観点を追加してください。"
+
+
+def _gap_disclaimer(include_llm: bool) -> str:
+    text = (
+        "実 Word 赤入れギャップ診断（docx_redline_gap）は、法務の変更履歴・コメントを正解スパンとして、審査指摘の原文抜粋と"
+        f"位置（±{GAP_LINE_TOLERANCE} 行以内）または抜粋の重複（{GAP_MIN_EXCERPT_OVERLAP} 文字以上）で 1 対 1 に突合した計測値です"
+        f"（{GAP_MIN_EXCERPT_OVERLAP} 文字未満の短い抜粋は近接位置だけ、文書全体の指摘は対応ルール ID が一致する場合だけ対応付けます）。"
+        "customer_poc の PoC 合否ゲート（再現率 90% 以上かつ正常原稿の誤報 0）とは独立した指標で、合否判定には使用しません。"
+        "重大度が未設定（unknown）のスパンは High 見逃し件数に含めず別枠で集計しています。"
+    )
+    if include_llm:
+        text += "Layer 2（AI 確認候補）は根拠確認必須の候補であり、検出済みでも担当者が一次資料で検証する必要があります。"
+    return text
+
+
+async def run_docx_redline_gap_analysis(
+    domain_id: str,
+    original_document: str,
+    spans: list[GroundTruthSpan],
+    *,
+    filename: str = "",
+    include_llm: bool = False,
+    review_model: str | None = None,
+    pack_override: DomainPack | None = None,
+) -> DocxGapAnalysisReport:
+    """赤入れ前の原本を審査し、正解スパンと指摘を位置一致で 1 対 1 に突合したギャップ診断を返す。
+
+    - Layer 1（決定的審査）は常に実行し、`include_llm=True` の場合だけ Layer 2（全文チャンク AI 確認候補）も実行する
+    - 突合条件: 行番号が ±2 行以内（複数段落のコメントは開始行〜終了行の範囲から）、または正規化した指摘の原文抜粋と
+      4 文字以上重なる（指摘の説明文は使わない）。4 文字未満の短い抜粋は近接位置だけ、文書全体の指摘は対応ルール ID が
+      一致する場合だけ対応付け、全候補を（Layer 1 優先 → 抜粋と行の両方一致 → 抜粋一致 → 行一致 → 行距離）の順に貪欲割当てする
+    - Layer 2 の一部のチャンクだけ完了した場合は `llm_status="partial"` とし、未審査の行範囲を `llm_notice` に明示する
+    - 既存の customer_poc / golden_regression ベンチマークとは独立し、PoC 合否は判定しない
+    """
+    pack = pack_override if pack_override is not None else get_domain_pack(domain_id)
+    if pack is None:
+        raise ValueError(f"未登録の Domain Pack です: {domain_id}")
+    document = sanitize_xml_text(original_document or "").strip()
+    if not document:
+        raise ValueError("診断対象の原本テキストが空です。")
+    if len(document) > MAX_DOCUMENT_CHARS:
+        raise ValueError(f"原本テキストが上限（{MAX_DOCUMENT_CHARS:,}文字）を超えています。")
+    if len(spans) > MAX_REDLINE_SPANS:
+        raise ValueError(f"正解スパンは最大 {MAX_REDLINE_SPANS} 件までです。")
+    span_ids = [span.span_id for span in spans]
+    if len(set(span_ids)) != len(span_ids):
+        raise ValueError("正解スパンの span_id が重複しています。")
+
+    started = time.perf_counter()
+    layer1, _ = await asyncio.to_thread(evaluate_document_deterministic, pack, document)
+    layer2: list[Any] = []
+    llm_status: Literal["not_requested", "completed", "partial", "fallback"] = "not_requested"
+    llm_note = ""
+    llm_notice = ""
+    if include_llm:
+        layer2, record = await _run_foundry_llm_contextual_review(
+            pack, document, "", [], layer1, len(layer1) + 1, review_model=review_model
+        )
+        coverage_notes = [str(note) for note in (getattr(record, "_coverage_notes", None) or []) if note]
+        if record.state != "llm_contextual":
+            llm_status = "fallback"
+            llm_notice = " / ".join(coverage_notes) or record.excerpt
+        elif coverage_notes:
+            # 一部のチャンクだけ完了（期限超過・失敗・安全スキップ・上限超過）した場合は未審査の行範囲を明示する
+            llm_status = "partial"
+            llm_notice = " / ".join(coverage_notes)
+        else:
+            llm_status = "completed"
+        llm_note = record.title[:300]
+        llm_notice = llm_notice[:1000]
+
+    assigned_spans = await asyncio.to_thread(_assign_spans, spans, (("layer1", layer1), ("layer2", layer2)))
+    used_count = len(assigned_spans)
+
+    matched_items: list[GapMatchedItem] = []
+    backlog: list[GapBacklogItem] = []
+    for span_index, span in enumerate(spans):
+        assignment = assigned_spans.get(span_index)
+        if assignment is None:
+            rule_type, note = _suggest_rule_type(span)
+            backlog.append(
+                GapBacklogItem(
+                    span_id=span.span_id,
+                    line_number=span.line_number,
+                    excerpt=span.excerpt,
+                    reviewer_comment=span.reviewer_comment,
+                    severity=span.severity,
+                    suggested_rule_type=rule_type,
+                    suggestion_note=note,
+                )
+            )
+            continue
+        tier, finding_index, basis = assignment
+        finding = (layer1 if tier == "layer1" else layer2)[finding_index]
+        matched_items.append(
+            GapMatchedItem(
+                span_id=span.span_id,
+                line_number=span.line_number,
+                excerpt=span.excerpt,
+                reviewer_comment=span.reviewer_comment,
+                severity=span.severity,
+                matched_tier=tier,  # type: ignore[arg-type]
+                matched_finding_id=finding.finding_id,
+                matched_rule_id=finding.rule_id,
+                matched_title=finding.title,
+                finding_line_number=finding.line_number,
+                finding_excerpt=finding.original_excerpt,
+                match_basis=basis,  # type: ignore[arg-type]
+            )
+        )
+
+    total = len(spans)
+    matched_l1 = sum(1 for item in matched_items if item.matched_tier == "layer1")
+    matched_l2 = len(matched_items) - matched_l1
+    missed_ids = {item.span_id for item in backlog}
+    return DocxGapAnalysisReport(
+        domain_id=pack.id,
+        pack_name=pack.name,
+        pack_version=pack.version,
+        filename=PurePath((filename or "").replace("\\", "/")).name[:120],
+        include_llm=include_llm,
+        llm_status=llm_status,
+        llm_note=llm_note,
+        llm_notice=llm_notice,
+        total_spans=total,
+        matched_layer1_count=matched_l1,
+        matched_layer2_count=matched_l2,
+        uncovered_count=len(backlog),
+        location_recall=round((matched_l1 + matched_l2) / total, 4) if total else 0.0,
+        layer1_location_recall=round(matched_l1 / total, 4) if total else 0.0,
+        high_severity_total=sum(1 for span in spans if span.severity == "high"),
+        high_severity_missed=sum(1 for span in spans if span.severity == "high" and span.span_id in missed_ids),
+        unknown_severity_count=sum(1 for span in spans if span.severity == "unknown"),
+        layer1_finding_count=len(layer1),
+        layer2_finding_count=len(layer2),
+        unmatched_finding_count=len(layer1) + len(layer2) - used_count,
+        elapsed_ms=int(round((time.perf_counter() - started) * 1000)),
+        matched_items=matched_items,
+        uncovered_backlog=backlog,
+        disclaimer=_gap_disclaimer(include_llm),
+    )

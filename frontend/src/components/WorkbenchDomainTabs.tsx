@@ -11,20 +11,23 @@ interface WorkbenchDomainTabsProps {
   tabId: (domainId: string) => string
   /** タブが切り替える審査ペイン（tabpanel）の id。描画中のときだけ渡す */
   panelId?: string
-  /** 重点パック / 業種テンプレート / カスタム基準の見出し。指定したグループの先頭に区切りとして表示する */
+  /** 重点パック / 組織共有基準 / 業種テンプレート / カスタム基準の見出し。指定したグループの先頭に区切りとして表示する */
   groupLabels?: Partial<Record<PackTier, string>>
+  /** 組織共有 Pack のタブに付けるバッジ文言 */
+  organizationBadgeLabel?: string
 }
 
 const HEX_COLOR = /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i
 
 const GROUP_CAPTION_CLASS: Record<PackTier, string> = {
   primary: 'border-[var(--accent)]/45 bg-[var(--accent-soft)] text-[var(--accent-strong)]',
+  organization: 'border-indigo-500/40 bg-indigo-500/10 text-indigo-800 dark:text-indigo-200',
   template: 'border-[var(--panel-border)] bg-[var(--panel-strong)] text-[var(--text-muted)]',
   custom: 'border-[var(--panel-border)] bg-[var(--panel-strong)] text-[var(--text-muted)]',
 }
 
 /**
- * Domain Pack の 1 行横スクロール tablist。重点パック・業種テンプレート・カスタム基準の順に並べ、グループの境目に見出しを置く。
+ * Domain Pack の 1 行横スクロール tablist。重点パック・組織共有基準・業種テンプレート・カスタム基準の順に並べ、グループの境目に見出しを置く。
  * タブ選択は進行中の案件を切り替える副作用を持つため「選択は明示的な有効化 (Enter / Space / クリック)」とし、
  * 矢印キー・Home・End はフォーカス移動のみ行う。
  */
@@ -36,6 +39,7 @@ export function WorkbenchDomainTabs({
   tabId,
   panelId,
   groupLabels,
+  organizationBadgeLabel = '組織共有',
 }: WorkbenchDomainTabsProps) {
   const scrollerRef = useRef<HTMLDivElement>(null)
   const groupIdPrefix = useId()
@@ -149,10 +153,16 @@ export function WorkbenchDomainTabs({
                 >
                   <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-[var(--pack-accent)]" />
                   <span className="whitespace-nowrap">{pack.short_name}</span>
-                  {pack.is_custom && (
-                    <span className="rounded-full bg-[var(--accent-soft)] px-1.5 text-[10px] font-semibold leading-4 text-[var(--accent-strong)]">
-                      Custom
+                  {tier === 'organization' ? (
+                    <span className="rounded-full border border-indigo-500/40 bg-indigo-500/10 px-1.5 text-[10px] font-semibold leading-4 text-indigo-800 dark:text-indigo-200">
+                      {organizationBadgeLabel}
                     </span>
+                  ) : (
+                    pack.is_custom && (
+                      <span className="rounded-full bg-[var(--accent-soft)] px-1.5 text-[10px] font-semibold leading-4 text-[var(--accent-strong)]">
+                        Custom
+                      </span>
+                    )
                   )}
                   <span
                     aria-hidden="true"

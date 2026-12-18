@@ -4,7 +4,9 @@ import base64
 import hashlib
 import hmac
 import json
-from typing import Literal, TypedDict
+import math
+import time
+from typing import Literal, NotRequired, TypedDict
 
 from fastapi import Request
 
@@ -12,10 +14,19 @@ from src.config import AppSettings, get_settings
 
 IdentityErrorCode = Literal["missing_token", "invalid_token", "identity_mismatch", "untrusted_token"]
 _TRUE_VALUES = {"1", "true", "yes", "y", "on", "enabled"}
+DELEGATED_USER_ID_PREFIX = "user-"
+_MAX_ROLE_CLAIMS = 50
+# 信頼境界（APIM 等）とアプリ間の時計ずれとして許容する秒数
+_EXPIRY_CLOCK_SKEW_SECONDS = 30
 
 
 class RequestIdentity(TypedDict):
-    """リクエスト単位の呼び出し元情報。"""
+    """リクエスト単位の呼び出し元情報。
+
+    `roles` は Entra アプリロール claim、`aud` / `iss` はトークンの宛先・発行者（匿名・旧呼び出し元では省略可）。
+    `exp_valid` は `exp` claim が有限の数値で現在時刻（時計ずれ許容後）以降の場合だけ True（`exp` なしは False）。
+    `iss_valid` は `iss` claim が Microsoft Entra ID の正規のテナント発行者 URL（v2.0 / v1）と完全一致する場合だけ True。
+    """
 
     user_id: str
     auth_mode: Literal["delegated", "anonymous"]
@@ -23,6 +34,11 @@ class RequestIdentity(TypedDict):
     tid: str
     upn: str
     auth_error: IdentityErrorCode | None
+    roles: NotRequired[list[str]]
+    aud: NotRequired[str]
+    iss: NotRequired[str]
+    exp_valid: NotRequired[bool]
+    iss_valid: NotRequired[bool]
 
 
 class RequestIdentityError(Exception):
@@ -43,7 +59,60 @@ def _sanitize_text(value: object) -> str:
 def _build_user_id(oid: str, tid: str) -> str:
     """oid/tid 由来の安定した user_id を返す。"""
     digest = hashlib.sha256(f"{tid}:{oid}".encode("utf-8")).hexdigest()[:32]
-    return f"user-{digest}"
+    return f"{DELEGATED_USER_ID_PREFIX}{digest}"
+
+
+def is_delegated_owner_id(owner_id: str) -> bool:
+    """所有者 ID が Entra ID 認証済み利用者（oid/tid 由来）のものかを返す（匿名 Cookie 由来は `anon-`）。"""
+    return (owner_id or "").startswith(DELEGATED_USER_ID_PREFIX)
+
+
+def _role_claims(claims: dict[str, object]) -> list[str]:
+    """Entra アプリロール（`roles` claim）を返す。
+
+    文字列だけの配列（上限件数以内）以外は不正な claim として空にする（文字列単体・数値などとの混在・上限超過の配列を
+    一部だけ採用しない）。
+    """
+    raw = claims.get("roles")
+    if not isinstance(raw, list) or len(raw) > _MAX_ROLE_CLAIMS or not all(isinstance(role, str) for role in raw):
+        return []
+    return [role.strip() for role in raw if role.strip()]
+
+
+def _exp_status(claims: dict[str, object]) -> tuple[bool, bool]:
+    """`exp` claim の (不正または期限切れか, 有効な期限か) を返す。
+
+    `exp` がない場合は (False, False)。ある場合は bool 以外の有限の int / float で、時計ずれ許容後も現在時刻以降のときだけ有効。
+    """
+    if "exp" not in claims:
+        return False, False
+    raw_exp = claims["exp"]
+    if isinstance(raw_exp, bool) or not isinstance(raw_exp, (int, float)):
+        return True, False
+    try:
+        # float に収まらない巨大な整数（10**400 等）は OverflowError になるため不正扱いにする
+        exp = float(raw_exp)
+    except (ValueError, TypeError, OverflowError):
+        return True, False
+    if not math.isfinite(exp):
+        return True, False
+    if exp < time.time() - _EXPIRY_CLOCK_SKEW_SECONDS:
+        return True, False
+    return False, True
+
+
+def _is_canonical_entra_issuer(issuer: object, tenant_id: str) -> bool:
+    """`iss` が指定テナントの Microsoft Entra ID 正規発行者 URL と完全一致するかを返す（大文字小文字は区別しない）。
+
+    受け付けるのは `https://login.microsoftonline.com/{tid}/v2.0`（末尾スラッシュ任意）と `https://sts.windows.net/{tid}/` だけ。
+    テナント ID を含むだけの任意の URL（`https://evil.example/{tid}` 等）は一致とみなさない。
+    """
+    tenant = (tenant_id or "").strip().lower()
+    if not tenant or not isinstance(issuer, str):
+        return False
+    candidate = issuer.strip().lower()
+    v2_issuer = f"https://login.microsoftonline.com/{tenant}/v2.0"
+    return candidate in {v2_issuer, f"{v2_issuer}/", f"https://sts.windows.net/{tenant}/"}
 
 
 def _build_anonymous_user_id(request: Request) -> str:
@@ -195,7 +264,17 @@ def extract_request_identity(
     tid = _sanitize_text(claims.get("tid"))
     upn = _sanitize_text(claims.get("preferred_username") or claims.get("upn") or claims.get("email"))
 
-    if expected_tenant_id and tid and tid != expected_tenant_id:
+    exp_rejected, exp_valid = _exp_status(claims)
+    if exp_rejected:
+        if require_owner_identity:
+            _raise_owner_boundary_error("invalid_token")
+        return {**anonymous_identity, "auth_error": "invalid_token"}
+
+    issuer_present = "iss" in claims
+    if expected_tenant_id and (
+        (tid and tid != expected_tenant_id)
+        or (issuer_present and not _is_canonical_entra_issuer(claims.get("iss"), expected_tenant_id))
+    ):
         if require_owner_identity:
             _raise_owner_boundary_error("identity_mismatch")
         return {**anonymous_identity, "auth_error": "identity_mismatch"}
@@ -212,4 +291,9 @@ def extract_request_identity(
         "tid": tid,
         "upn": upn,
         "auth_error": None,
+        "roles": _role_claims(claims),
+        "aud": _sanitize_text(claims.get("aud")),
+        "iss": _sanitize_text(claims.get("iss")),
+        "exp_valid": exp_valid,
+        "iss_valid": issuer_present and _is_canonical_entra_issuer(claims.get("iss"), tid),
     }

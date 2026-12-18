@@ -1,6 +1,7 @@
 import {
   CheckCircle2,
   Download,
+  FileSearch,
   FileText,
   FlaskConical,
   Info,
@@ -13,14 +14,31 @@ import {
   Upload,
   XCircle,
 } from 'lucide-react'
-import { useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent } from 'react'
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type DragEvent,
+  type FormEvent,
+  type KeyboardEvent,
+} from 'react'
 import {
   downloadBenchmarkTemplate,
   downloadPocEvaluationReport,
+  extractDocxGroundTruth,
   importBenchmarkXlsx,
+  runDocxGapAnalysis,
   runWorkbenchBenchmark,
   type BenchmarkInputCase,
   type BenchmarkReport,
+  type DocxBacklogRuleType,
+  type DocxChangeType,
+  type DocxGapAnalysisReport,
+  type DocxGroundTruthExtraction,
+  type DocxGroundTruthSpan,
+  type DocxSpanSeverity,
   type PocGateStatus,
 } from '../lib/workbench-client'
 
@@ -28,10 +46,12 @@ interface WorkbenchBenchmarkPanelProps {
   domainId: string
   packName: string
   t: (key: string) => string
+  /** 実 Word 赤入れギャップ診断を Layer 1 + 2 で行うときの検証モデル（管理・提案モードの AI 詳細設定） */
+  reviewModel?: string
 }
 
-type EvaluationTab = 'regression' | 'poc'
-type BusyAction = 'regression' | 'poc_run' | 'import' | 'template'
+type EvaluationTab = 'regression' | 'poc' | 'docx_gap'
+type BusyAction = 'regression' | 'poc_run' | 'import' | 'template' | 'docx_extract' | 'docx_gap'
 type ReportFormat = 'pptx' | 'docx'
 
 interface KpiCard {
@@ -41,7 +61,7 @@ interface KpiCard {
   caption?: string
 }
 
-const TAB_ORDER: EvaluationTab[] = ['regression', 'poc']
+const TAB_ORDER: EvaluationTab[] = ['regression', 'poc', 'docx_gap']
 // バックエンド BenchmarkRequest / BenchmarkInputCase / BenchmarkReportRequest の上限に合わせる
 const MAX_CUSTOM_CASES = 100
 const MAX_CASE_ID_LENGTH = 64
@@ -52,6 +72,35 @@ const MAX_CUSTOMER_NAME_LENGTH = 120
 const MAX_NOTES_LENGTH = 1000
 const DEFAULT_POC_RECALL_THRESHOLD = 0.9
 const XLSX_ACCEPT = '.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+const DOCX_ACCEPT = '.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+
+const SPAN_SEVERITIES: readonly DocxSpanSeverity[] = ['high', 'medium', 'low', 'unknown']
+const SPAN_SEVERITY_FALLBACK: Record<DocxSpanSeverity, string> = {
+  high: 'High（重大）',
+  medium: 'Medium（要注意）',
+  low: 'Low（軽微）',
+  unknown: '未設定',
+}
+const CHANGE_TYPE_FALLBACK: Record<DocxChangeType, string> = {
+  deletion: '削除',
+  comment: 'コメント',
+  deletion_and_comment: '削除＋コメント',
+}
+const BACKLOG_RULE_TYPE_FALLBACK: Record<DocxBacklogRuleType, string> = {
+  prohibited_phrases: '禁止表現',
+  required_disclosure: '必須記載',
+  ai_context_guideline: 'AI 文脈チェック観点',
+}
+const SEVERITY_TONE: Record<DocxSpanSeverity, string> = {
+  high: 'border-rose-500/40 bg-rose-500/10 text-rose-800 dark:text-rose-200',
+  medium: 'border-amber-500/45 bg-amber-500/10 text-amber-900 dark:text-amber-200',
+  low: 'border-sky-500/40 bg-sky-500/10 text-sky-900 dark:text-sky-200',
+  unknown: 'border-[var(--panel-border)] bg-[var(--panel-strong)] text-[var(--text-secondary)]',
+}
+
+function toSpanSeverity(value: string): DocxSpanSeverity {
+  return (SPAN_SEVERITIES as readonly string[]).includes(value) ? (value as DocxSpanSeverity) : 'unknown'
+}
 
 const KPI_GRID_COLUMNS: Record<number, string> = {
   4: 'sm:grid-cols-4',
@@ -101,7 +150,7 @@ function errorText(err: unknown, fallback: string): string {
   return err instanceof Error && err.message ? err.message : fallback
 }
 
-export function WorkbenchBenchmarkPanel({ domainId, packName, t }: WorkbenchBenchmarkPanelProps) {
+export function WorkbenchBenchmarkPanel({ domainId, packName, t, reviewModel }: WorkbenchBenchmarkPanelProps) {
   const [tab, setTab] = useState<EvaluationTab>('regression')
   const [regressionReport, setRegressionReport] = useState<BenchmarkReport | null>(null)
   const [pocReport, setPocReport] = useState<BenchmarkReport | null>(null)
@@ -121,12 +170,19 @@ export function WorkbenchBenchmarkPanel({ domainId, packName, t }: WorkbenchBenc
   const [notes, setNotes] = useState('')
   const [exporting, setExporting] = useState<ReportFormat | null>(null)
   const [exportError, setExportError] = useState<string | null>(null)
+  const [docxExtraction, setDocxExtraction] = useState<DocxGroundTruthExtraction | null>(null)
+  const [docxSpans, setDocxSpans] = useState<DocxGroundTruthSpan[]>([])
+  const [docxIncludeLlm, setDocxIncludeLlm] = useState(false)
+  const [docxReport, setDocxReport] = useState<DocxGapAnalysisReport | null>(null)
+  const [docxReportStale, setDocxReportStale] = useState(false)
+  const [docxDragOver, setDocxDragOver] = useState(false)
   const [lastDomainId, setLastDomainId] = useState(domainId)
   const domainRef = useRef(domainId)
   const requestSeqRef = useRef(0)
   const exportSeqRef = useRef(0)
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const tabRefs = useRef<Record<EvaluationTab, HTMLButtonElement | null>>({ regression: null, poc: null })
+  const docxInputRef = useRef<HTMLInputElement>(null)
+  const tabRefs = useRef<Record<EvaluationTab, HTMLButtonElement | null>>({ regression: null, poc: null, docx_gap: null })
   const baseId = useId()
 
   useEffect(() => {
@@ -157,6 +213,11 @@ export function WorkbenchBenchmarkPanel({ domainId, packName, t }: WorkbenchBenc
     setCustomerName('')
     setNotes('')
     setExportError(null)
+    setDocxExtraction(null)
+    setDocxSpans([])
+    setDocxReport(null)
+    setDocxReportStale(false)
+    setDocxDragOver(false)
   }
 
   // i18n.ts に未登録のキーは日本語の既定文言で表示する
@@ -170,7 +231,7 @@ export function WorkbenchBenchmarkPanel({ domainId, packName, t }: WorkbenchBenc
   const suggestedCaseId = suggestNextCaseId(customCases)
   const isBusy = busy !== null
 
-  const rawReport = tab === 'regression' ? regressionReport : pocReport
+  const rawReport = tab === 'regression' ? regressionReport : tab === 'poc' ? pocReport : null
   const report = rawReport && rawReport.domain_id === domainId ? rawReport : null
   const reportMode = report?.evaluation_mode ?? (tab === 'poc' ? 'customer_poc' : 'golden_regression')
   const isCustomerMode = reportMode === 'customer_poc'
@@ -200,6 +261,13 @@ export function WorkbenchBenchmarkPanel({ domainId, packName, t }: WorkbenchBenc
     missedHeading: `${baseId}-missed-heading`,
     customerName: `${baseId}-customer-name`,
     notes: `${baseId}-notes`,
+    docxStep1: `${baseId}-docx-step1`,
+    docxStep2: `${baseId}-docx-step2`,
+    docxSpans: `${baseId}-docx-spans`,
+    docxLayer: `${baseId}-docx-layer`,
+    docxReportHeading: `${baseId}-docx-report-heading`,
+    docxMatchedHeading: `${baseId}-docx-matched-heading`,
+    docxBacklogHeading: `${baseId}-docx-backlog-heading`,
   }
 
   const selectTab = (next: EvaluationTab, focus = false) => {
@@ -398,6 +466,97 @@ export function WorkbenchBenchmarkPanel({ domainId, packName, t }: WorkbenchBenc
       }
     } finally {
       if (exportSeqRef.current === seq) setExporting(null)
+    }
+  }
+
+  const handleDocxFile = async (file: File | undefined) => {
+    if (!file) return
+    if (!file.name.toLowerCase().endsWith('.docx')) {
+      setError(tx('workbench.docx_gap.error_docx_only', 'Word ファイル（.docx）を選択してください。'))
+      return
+    }
+    const requestedDomainId = domainId
+    const seq = ++requestSeqRef.current
+    setBusy('docx_extract')
+    setError(null)
+    setStatusMessage(null)
+    try {
+      const extraction = await extractDocxGroundTruth(file)
+      if (!isLatestRequest(requestedDomainId, seq)) return
+      setDocxExtraction(extraction)
+      setDocxSpans(extraction.spans.map((span) => ({ ...span, severity: toSpanSeverity(span.severity) })))
+      setDocxReport(null)
+      setDocxReportStale(false)
+      setStatusMessage(
+        fillTemplate(tx('workbench.docx_gap.extract_done', '{filename} から赤入れ {count} 件を抽出しました。'), {
+          filename: extraction.filename || file.name,
+          count: extraction.spans.length,
+        }),
+      )
+    } catch (err: unknown) {
+      if (isLatestRequest(requestedDomainId, seq)) {
+        setError(errorText(err, tx('workbench.docx_gap.error_extract', '赤入れの抽出に失敗しました。')))
+      }
+    } finally {
+      if (requestSeqRef.current === seq) setBusy(null)
+    }
+  }
+
+  const handleDocxInput = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    void handleDocxFile(file)
+  }
+
+  const handleDocxDragOver = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    if (!isBusy) setDocxDragOver(true)
+  }
+
+  const handleDocxDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    setDocxDragOver(false)
+    if (isBusy) return
+    void handleDocxFile(event.dataTransfer.files?.[0])
+  }
+
+  const handleSpanSeverityChange = (spanId: string, severity: DocxSpanSeverity) => {
+    setDocxSpans((prev) => prev.map((span) => (span.span_id === spanId ? { ...span, severity } : span)))
+    if (docxReport) setDocxReportStale(true)
+  }
+
+  const handleDocxLayerChange = (includeLlm: boolean) => {
+    setDocxIncludeLlm(includeLlm)
+    if (docxReport) setDocxReportStale(true)
+  }
+
+  const handleRunDocxGap = async () => {
+    if (!docxExtraction || docxSpans.length === 0) return
+    const requestedDomainId = domainId
+    const seq = ++requestSeqRef.current
+    const includeLlm = docxIncludeLlm
+    setBusy('docx_gap')
+    setError(null)
+    setStatusMessage(null)
+    try {
+      const next = await runDocxGapAnalysis({
+        domain_id: requestedDomainId,
+        filename: docxExtraction.filename,
+        original_document: docxExtraction.original_document,
+        spans: docxSpans,
+        include_llm: includeLlm,
+        ...(includeLlm && reviewModel ? { review_model: reviewModel } : {}),
+      })
+      if (isLatestRequest(requestedDomainId, seq)) {
+        setDocxReport(next)
+        setDocxReportStale(false)
+      }
+    } catch (err: unknown) {
+      if (isLatestRequest(requestedDomainId, seq)) {
+        setError(errorText(err, tx('workbench.docx_gap.error_run', 'ギャップ診断に失敗しました。')))
+      }
+    } finally {
+      if (requestSeqRef.current === seq) setBusy(null)
     }
   }
 
@@ -752,9 +911,264 @@ export function WorkbenchBenchmarkPanel({ domainId, packName, t }: WorkbenchBenc
     )
   }
 
+  const spanSeverityLabel = (severity: DocxSpanSeverity) =>
+    tx(`workbench.docx_gap.severity.${severity}`, SPAN_SEVERITY_FALLBACK[severity])
+  const changeTypeLabel = (changeType: DocxChangeType) =>
+    tx(`workbench.docx_gap.change.${changeType}`, CHANGE_TYPE_FALLBACK[changeType] ?? changeType)
+  const backlogRuleTypeLabel = (ruleType: DocxBacklogRuleType) =>
+    tx(`workbench.pack_studio.form.type.${ruleType}`, BACKLOG_RULE_TYPE_FALLBACK[ruleType] ?? ruleType)
+  const lineLabel = (lineNumber: number | null) => (lineNumber == null ? '—' : `L${lineNumber}`)
+  const countValue = (count: number) => fillTemplate(tx('workbench.docx_gap.value_count', '{n} 件'), { n: count })
+
+  const renderSeverityBadge = (raw: string) => {
+    const severity = toSpanSeverity(raw)
+    return (
+      <span className={`inline-flex rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ${SEVERITY_TONE[severity]}`}>
+        {spanSeverityLabel(severity)}
+      </span>
+    )
+  }
+
+  const buildDocxKpiCards = (r: DocxGapAnalysisReport): KpiCard[] => [
+    {
+      key: 'location_recall',
+      label: tx('workbench.docx_gap.kpi_recall', '位置一致再現率'),
+      value: formatPercent(r.location_recall),
+      caption: fillTemplate(tx('workbench.docx_gap.caption_recall', '一致 {matched} / 赤入れ {total}'), {
+        matched: r.matched_layer1_count + r.matched_layer2_count,
+        total: r.total_spans,
+      }),
+    },
+    {
+      key: 'layer1',
+      label: tx('workbench.docx_gap.kpi_layer1', 'Layer 1 確定検出'),
+      value: countValue(r.matched_layer1_count),
+      caption: tx('workbench.docx_gap.caption_layer1', 'Pack ルールで確定検出'),
+    },
+    {
+      key: 'layer2',
+      label: tx('workbench.docx_gap.kpi_layer2', 'Layer 2 AI 候補検出'),
+      value: countValue(r.matched_layer2_count),
+      caption: r.include_llm
+        ? tx('workbench.docx_gap.caption_layer2', 'AI 確認候補で検出')
+        : tx('workbench.docx_gap.caption_layer2_off', '未実行（Layer 1 確定のみ）'),
+    },
+    {
+      key: 'uncovered',
+      label: tx('workbench.docx_gap.kpi_uncovered', '未カバー件数'),
+      value: countValue(r.uncovered_count),
+      caption: tx('workbench.docx_gap.caption_uncovered', 'Pack ルール追加の候補'),
+    },
+    {
+      key: 'high_missed',
+      label: tx('workbench.docx_gap.kpi_high_missed', 'High 重大見逃し件数'),
+      value: countValue(r.high_severity_missed),
+      caption: fillTemplate(
+        tx('workbench.docx_gap.caption_high_missed', 'High {high} 件中・重大度未設定 {unknown} 件は別枠'),
+        { high: r.high_severity_total, unknown: r.unknown_severity_count },
+      ),
+    },
+  ]
+
+  const renderDocxReport = (r: DocxGapAnalysisReport) => {
+    const cards = buildDocxKpiCards(r)
+    return (
+      <section aria-labelledby={ids.docxReportHeading} aria-busy={isBusy} className="space-y-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <h4 id={ids.docxReportHeading} className="text-xs font-semibold text-[var(--text-primary)]">
+            {tx('workbench.docx_gap.report_heading', 'ギャップ診断結果')}
+          </h4>
+          <span className="rounded-full border border-[var(--accent)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--accent)]">
+            {tx('workbench.docx_gap.mode_badge', '実 Word 赤入れギャップ診断')}
+          </span>
+          <span className="rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--text-secondary)]">
+            {r.include_llm
+              ? tx('workbench.docx_gap.layer_both', 'Layer 1 + Layer 2 二層')
+              : tx('workbench.docx_gap.layer1_only', 'Layer 1 確定のみ')}
+          </span>
+          <span className="text-[11px] text-[var(--text-muted)]">
+            {fillTemplate(tx('workbench.docx_gap.report_meta', '{pack} v{version}・{filename}・{ms} ms'), {
+              pack: r.pack_name || packName,
+              version: r.pack_version,
+              filename: r.filename,
+              ms: formatDecimal(r.elapsed_ms, 0),
+            })}
+          </span>
+        </div>
+
+        {docxReportStale && (
+          <p className="text-[11px] text-amber-800 dark:text-amber-200">
+            {tx(
+              'workbench.docx_gap.report_stale',
+              '重大度または評価レイヤーが変更されています。最新の結果を得るには再度ギャップ診断を実行してください。',
+            )}
+          </p>
+        )}
+
+        {(r.llm_status === 'fallback' || r.llm_status === 'partial') && (
+          <p
+            role="note"
+            className="flex items-start gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+          >
+            <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span className="min-w-0 break-words">
+              {r.llm_notice ||
+                r.llm_note ||
+                (r.llm_status === 'partial'
+                  ? tx(
+                      'workbench.docx_gap.llm_partial',
+                      'Layer 2（AI 確認）は原稿の一部範囲だけ実行できました。未確認範囲の赤入れは Layer 1 確定のみで評価しています。',
+                    )
+                  : tx(
+                      'workbench.docx_gap.llm_fallback',
+                      'Layer 2（AI 確認）を実行できなかったため、Layer 1 確定のみの結果です。',
+                    ))}
+            </span>
+          </p>
+        )}
+
+        <div className={`grid grid-cols-2 gap-2 ${KPI_GRID_COLUMNS[cards.length] ?? 'sm:grid-cols-4'}`}>
+          {cards.map((card) => (
+            <div key={card.key} className="rounded-xl border border-[var(--panel-border)] bg-[var(--panel-strong)] px-3 py-2">
+              <div className="text-[11px] text-[var(--text-muted)]">{card.label}</div>
+              <div className="mt-0.5 text-base font-bold tabular-nums text-[var(--text-primary)]">{card.value}</div>
+              {card.caption && <div className="mt-0.5 text-[10px] leading-snug text-[var(--text-muted)]">{card.caption}</div>}
+            </div>
+          ))}
+        </div>
+
+        <div>
+          <h5 id={ids.docxMatchedHeading} className="text-[11px] font-semibold text-[var(--text-secondary)]">
+            {fillTemplate(tx('workbench.docx_gap.matched_heading', '検出済みの赤入れ（{count} 件）'), {
+              count: r.matched_items.length,
+            })}
+          </h5>
+          {r.matched_items.length === 0 ? (
+            <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+              {tx('workbench.docx_gap.matched_empty', '位置が一致した指摘はありません。')}
+            </p>
+          ) : (
+            <div className="mt-1.5 overflow-x-auto rounded-xl border border-[var(--panel-border)]">
+              <table aria-labelledby={ids.docxMatchedHeading} className="w-full min-w-[36rem] text-left text-xs">
+                <thead className="border-b border-[var(--panel-border)] bg-[var(--panel-strong)] text-[11px] text-[var(--text-muted)]">
+                  <tr>
+                    <th scope="col" className="px-3 py-2 font-semibold">
+                      {tx('workbench.docx_gap.col_line', '行')}
+                    </th>
+                    <th scope="col" className="px-3 py-2 font-semibold">
+                      {tx('workbench.docx_gap.col_excerpt', '赤入れ箇所・法務コメント')}
+                    </th>
+                    <th scope="col" className="px-3 py-2 font-semibold">
+                      {tx('workbench.docx_gap.col_tier', '検出層')}
+                    </th>
+                    <th scope="col" className="px-3 py-2 font-semibold">
+                      {tx('workbench.docx_gap.col_rule', '一致したルール')}
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--panel-border)]">
+                  {r.matched_items.map((item) => (
+                    <tr key={item.span_id} className="bg-[var(--panel-bg)] align-top">
+                      <td className="px-3 py-1.5 font-mono text-[11px] text-[var(--text-muted)]">{lineLabel(item.line_number)}</td>
+                      <td className="px-3 py-1.5">
+                        <p className="break-words font-medium text-[var(--text-primary)]">{item.excerpt}</p>
+                        {item.reviewer_comment && (
+                          <p className="mt-0.5 break-words text-[11px] text-[var(--text-secondary)]">{item.reviewer_comment}</p>
+                        )}
+                        <div className="mt-1">{renderSeverityBadge(item.severity)}</div>
+                      </td>
+                      <td className="px-3 py-1.5">
+                        <span
+                          data-matched-tier={item.matched_tier}
+                          className={`inline-flex whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                            item.matched_tier === 'layer1'
+                              ? 'border-emerald-600/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                              : 'border-violet-500/40 bg-violet-500/10 text-violet-800 dark:text-violet-200'
+                          }`}
+                        >
+                          {item.matched_tier === 'layer1'
+                            ? tx('workbench.docx_gap.tier_layer1', 'Layer 1 確定')
+                            : tx('workbench.docx_gap.tier_layer2', 'Layer 2 AI 候補')}
+                        </span>
+                      </td>
+                      <td className="px-3 py-1.5">
+                        <span className="font-mono text-[11px] font-semibold text-[var(--text-primary)]">
+                          {item.matched_rule_id}
+                        </span>
+                        {item.matched_title && (
+                          <p className="mt-0.5 break-words text-[11px] text-[var(--text-secondary)]">{item.matched_title}</p>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        <div
+          role="region"
+          aria-labelledby={ids.docxBacklogHeading}
+          className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2"
+        >
+          <h5
+            id={ids.docxBacklogHeading}
+            className="flex items-center gap-1.5 text-xs font-semibold text-amber-800 dark:text-amber-200"
+          >
+            <TriangleAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>
+              {fillTemplate(
+                tx('workbench.docx_gap.backlog_heading', '未カバーの差し戻し理由（Pack ルール追加バックログ）{count} 件'),
+                { count: r.uncovered_backlog.length },
+              )}
+            </span>
+          </h5>
+          {r.uncovered_backlog.length === 0 ? (
+            <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
+              {tx('workbench.docx_gap.backlog_empty', 'すべての赤入れを現在の Pack で検出できています。')}
+            </p>
+          ) : (
+            <ul className="mt-1.5 space-y-1.5">
+              {r.uncovered_backlog.map((item) => (
+                <li
+                  key={item.span_id}
+                  className="rounded-lg border border-[var(--panel-border)] bg-[var(--panel-bg)] px-2.5 py-1.5 text-[11px]"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-mono text-[var(--text-muted)]">{lineLabel(item.line_number)}</span>
+                    {renderSeverityBadge(item.severity)}
+                    <span
+                      data-suggested-rule-type={item.suggested_rule_type}
+                      className="rounded-full border border-[var(--accent)]/45 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent-strong)]"
+                    >
+                      {fillTemplate(tx('workbench.docx_gap.suggested_rule', '推奨: {type}'), {
+                        type: backlogRuleTypeLabel(item.suggested_rule_type),
+                      })}
+                    </span>
+                  </div>
+                  <p className="mt-1 break-words font-medium text-[var(--text-primary)]">{item.excerpt}</p>
+                  {item.reviewer_comment && (
+                    <p className="mt-0.5 break-words text-[var(--text-secondary)]">{item.reviewer_comment}</p>
+                  )}
+                  {item.suggestion_note && (
+                    <p className="mt-0.5 break-words text-[var(--text-muted)]">{item.suggestion_note}</p>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <p className="text-[11px] text-[var(--text-muted)]">{r.disclaimer}</p>
+      </section>
+    )
+  }
+
   const tabLabels: Record<EvaluationTab, string> = {
     regression: tx('workbench.poc.tab_regression', '内蔵回帰テスト'),
     poc: tx('workbench.poc.tab_customer', '顧客実案件で PoC 評価'),
+    docx_gap: tx('workbench.docx_gap.tab', '実 Word 赤入れギャップ診断'),
   }
 
   return (
@@ -817,7 +1231,7 @@ export function WorkbenchBenchmarkPanel({ domainId, packName, t }: WorkbenchBenc
             </button>
           </div>
         </div>
-      ) : (
+      ) : tab === 'poc' ? (
         <div role="tabpanel" id={ids.panel('poc')} aria-labelledby={ids.tab('poc')} className="mt-3 space-y-3">
           <section
             aria-labelledby={ids.stepA}
@@ -1048,6 +1462,230 @@ export function WorkbenchBenchmarkPanel({ domainId, packName, t }: WorkbenchBenc
             </div>
           </section>
         </div>
+      ) : (
+        <div role="tabpanel" id={ids.panel('docx_gap')} aria-labelledby={ids.tab('docx_gap')} className="mt-3 space-y-3">
+          <p className="flex items-start gap-1.5 rounded-xl border border-[var(--panel-border)] bg-[var(--panel-strong)] px-3 py-2 text-[11px] font-medium text-[var(--text-secondary)]">
+            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>
+              {tx(
+                'workbench.docx_gap.notice',
+                '法務が赤入れした Word（変更履歴・コメント）をそのまま正解として、位置一致で検出力を診断します。顧客 PoC の合否ゲートとは別の診断です。',
+              )}
+            </span>
+          </p>
+
+          <section
+            aria-labelledby={ids.docxStep1}
+            className="rounded-xl border border-[var(--panel-border)] bg-[var(--panel-strong)] px-3 py-3"
+          >
+            <h4 id={ids.docxStep1} className="text-xs font-semibold text-[var(--text-primary)]">
+              {tx('workbench.docx_gap.step1', 'Step 1 — 赤入れ済み Word を取り込み、正解スパンを確認')}
+            </h4>
+            <div
+              onDragOver={handleDocxDragOver}
+              onDragLeave={() => setDocxDragOver(false)}
+              onDrop={handleDocxDrop}
+              className={`mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-dashed px-3 py-3 transition-colors ${
+                docxDragOver ? 'border-[var(--accent)] bg-[var(--accent-soft)]' : 'border-[var(--panel-border)] bg-[var(--panel-bg)]'
+              }`}
+            >
+              <p className="flex min-w-0 items-center gap-2 text-[11px] text-[var(--text-secondary)]">
+                <FileSearch className="h-4 w-4 shrink-0 text-[var(--accent-strong)]" aria-hidden="true" />
+                <span>
+                  {tx(
+                    'workbench.docx_gap.drop_hint',
+                    '変更履歴（削除）やコメントを含む .docx をドロップするか、ファイルを選択してください。',
+                  )}
+                </span>
+              </p>
+              <button
+                type="button"
+                onClick={() => docxInputRef.current?.click()}
+                disabled={isBusy}
+                className={PRIMARY_BUTTON_CLASS}
+              >
+                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>
+                  {busy === 'docx_extract'
+                    ? tx('workbench.docx_gap.extracting', '抽出中…')
+                    : tx('workbench.docx_gap.choose_docx', '赤入れ済み .docx を選択')}
+                </span>
+              </button>
+              <input
+                ref={docxInputRef}
+                type="file"
+                accept={DOCX_ACCEPT}
+                tabIndex={-1}
+                aria-label={tx('workbench.docx_gap.choose_docx', '赤入れ済み .docx を選択')}
+                onChange={handleDocxInput}
+                className="hidden"
+              />
+            </div>
+
+            {docxExtraction && (
+              <div className="mt-3 space-y-2">
+                <p className="text-[11px] text-[var(--text-secondary)]">
+                  {fillTemplate(
+                    tx('workbench.docx_gap.extract_summary', '{filename}・本文 {lines} 行・赤入れ {count} 件'),
+                    {
+                      filename: docxExtraction.filename,
+                      lines: docxExtraction.total_lines,
+                      count: docxSpans.length,
+                    },
+                  )}
+                </p>
+                {docxExtraction.warnings.length > 0 && (
+                  <ul
+                    aria-label={tx('workbench.docx_gap.warnings_label', '抽出時の注意')}
+                    className="space-y-0.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200"
+                  >
+                    {docxExtraction.warnings.map((warning, index) => (
+                      <li key={`${index}-${warning}`} className="break-words">
+                        {warning}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {docxSpans.length === 0 ? (
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    {tx(
+                      'workbench.docx_gap.spans_empty',
+                      '変更履歴（削除）またはコメントが見つかりませんでした。赤入れ済みの .docx か確認してください。',
+                    )}
+                  </p>
+                ) : (
+                  <div className="max-h-80 overflow-auto rounded-xl border border-[var(--panel-border)]">
+                    <table className="w-full min-w-[36rem] text-left text-xs">
+                      <caption id={ids.docxSpans} className="sr-only">
+                        {tx('workbench.docx_gap.spans_caption', '抽出した正解スパン（重大度は補正できます）')}
+                      </caption>
+                      <thead className="sticky top-0 border-b border-[var(--panel-border)] bg-[var(--panel-strong)] text-[11px] text-[var(--text-muted)]">
+                        <tr>
+                          <th scope="col" className="px-3 py-2 font-semibold">
+                            {tx('workbench.docx_gap.col_line', '行')}
+                          </th>
+                          <th scope="col" className="px-3 py-2 font-semibold">
+                            {tx('workbench.docx_gap.col_excerpt', '赤入れ箇所・法務コメント')}
+                          </th>
+                          <th scope="col" className="px-3 py-2 font-semibold">
+                            {tx('workbench.docx_gap.col_change', '種別')}
+                          </th>
+                          <th scope="col" className="px-3 py-2 font-semibold">
+                            {tx('workbench.docx_gap.col_severity', '重大度')}
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--panel-border)]">
+                        {docxSpans.map((span) => (
+                          <tr key={span.span_id} className="bg-[var(--panel-bg)] align-top">
+                            <td className="px-3 py-1.5 font-mono text-[11px] text-[var(--text-muted)]">
+                              {lineLabel(span.line_number)}
+                            </td>
+                            <td className="px-3 py-1.5">
+                              <p className="break-words font-medium text-[var(--text-primary)]">{span.excerpt}</p>
+                              {span.inserted_text && (
+                                <p className="mt-0.5 break-words text-[11px] text-emerald-800 dark:text-emerald-200">
+                                  {fillTemplate(tx('workbench.docx_gap.inserted', '修正案: {text}'), {
+                                    text: span.inserted_text,
+                                  })}
+                                </p>
+                              )}
+                              {span.reviewer_comment && (
+                                <p className="mt-0.5 break-words text-[11px] text-[var(--text-secondary)]">
+                                  {span.reviewer_comment}
+                                </p>
+                              )}
+                              {span.author && (
+                                <p className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+                                  {fillTemplate(tx('workbench.docx_gap.author', '赤入れ: {author}'), { author: span.author })}
+                                </p>
+                              )}
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-1.5 text-[11px] text-[var(--text-secondary)]">
+                              {changeTypeLabel(span.change_type)}
+                            </td>
+                            <td className="px-3 py-1.5">
+                              <select
+                                value={span.severity}
+                                disabled={isBusy}
+                                aria-label={fillTemplate(tx('workbench.docx_gap.severity_label', '{id} の重大度'), {
+                                  id: span.span_id,
+                                })}
+                                onChange={(e) =>
+                                  handleSpanSeverityChange(span.span_id, toSpanSeverity(e.target.value))
+                                }
+                                className={`wb-field-auto-select rounded-lg border px-2 py-1 text-[11px] font-semibold disabled:opacity-50 ${SEVERITY_TONE[span.severity]}`}
+                              >
+                                {SPAN_SEVERITIES.map((severity) => (
+                                  <option key={severity} value={severity}>
+                                    {spanSeverityLabel(severity)}
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
+          <section
+            aria-labelledby={ids.docxStep2}
+            className="rounded-xl border border-[var(--panel-border)] bg-[var(--panel-strong)] px-3 py-3"
+          >
+            <h4 id={ids.docxStep2} className="text-xs font-semibold text-[var(--text-primary)]">
+              {tx('workbench.docx_gap.step2', 'Step 2 — 評価レイヤーを選んでギャップ診断')}
+            </h4>
+            <fieldset className="mt-2 flex flex-wrap gap-x-4 gap-y-1.5">
+              <legend id={ids.docxLayer} className="sr-only">
+                {tx('workbench.docx_gap.layer_label', '評価レイヤー')}
+              </legend>
+              <label className="flex items-center gap-1.5 text-[11px] text-[var(--text-primary)]">
+                <input
+                  type="radio"
+                  name={ids.docxLayer}
+                  checked={!docxIncludeLlm}
+                  disabled={isBusy}
+                  onChange={() => handleDocxLayerChange(false)}
+                />
+                {tx('workbench.docx_gap.layer1_only', 'Layer 1 確定のみ')}
+              </label>
+              <label className="flex items-center gap-1.5 text-[11px] text-[var(--text-primary)]">
+                <input
+                  type="radio"
+                  name={ids.docxLayer}
+                  checked={docxIncludeLlm}
+                  disabled={isBusy}
+                  onChange={() => handleDocxLayerChange(true)}
+                />
+                {tx('workbench.docx_gap.layer_both', 'Layer 1 + Layer 2 二層')}
+              </label>
+            </fieldset>
+            <p className="mt-1 text-[10px] text-[var(--text-muted)]">
+              {tx(
+                'workbench.docx_gap.layer_hint',
+                'Layer 1 は原稿を外部 AI へ送らない決定的評価です。Layer 2 を含めると AI 確認候補の検出力も実測します。',
+              )}
+            </p>
+            <button
+              type="button"
+              onClick={() => void handleRunDocxGap()}
+              disabled={isBusy || !docxExtraction || docxSpans.length === 0}
+              className={`${PRIMARY_BUTTON_CLASS} mt-2`}
+            >
+              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>
+                {busy === 'docx_gap'
+                  ? t('workbench.status.reviewing')
+                  : tx('workbench.docx_gap.run', 'ギャップ診断を実行')}
+              </span>
+            </button>
+          </section>
+        </div>
       )}
 
       {statusMessage && (
@@ -1062,6 +1700,7 @@ export function WorkbenchBenchmarkPanel({ domainId, packName, t }: WorkbenchBenc
       )}
 
       {report && renderReport(report)}
+      {tab === 'docx_gap' && docxReport && <div className="mt-3">{renderDocxReport(docxReport)}</div>}
     </div>
   )
 }

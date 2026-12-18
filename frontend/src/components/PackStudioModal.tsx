@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   BadgeCheck,
+  Building,
   ChevronDown,
   Download,
   FileText,
@@ -9,6 +10,7 @@ import {
   Plus,
   Rocket,
   RotateCcw,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Upload,
@@ -31,22 +33,29 @@ import {
   supportsTopLayerExit,
 } from '../lib/top-layer-dialog'
 import {
-  deleteCustomPack,
+  compilePackStudioRule,
+  deletePackStudioPack,
   exportCustomPackJson,
   generatePackStudioDraft,
-  listCustomPacks,
+  listPackStudioPacks,
   previewPackStudioDraft,
-  saveCustomPack,
+  savePackStudioPack,
   uploadPackStudioDraft,
+  type CompiledStructuredRule,
   type DomainPackSummary,
-  type DraftRequiredItemCandidate,
-  type DraftRuleCandidate,
+  type MasterColumnRuleDraft,
   type PackPreviewResult,
+  type PackRequiredItemDraft,
+  type PackRuleDraft,
+  type PackScope,
   type PackStudioDraft,
+  type PackStudioSavedPack,
   type ReviewModelOption,
-  type SavedCustomPackEntry,
   type SeverityLevel,
+  type StructuredRuleInput,
 } from '../lib/workbench-client'
+import { fillTemplate, shortDateTime } from '../lib/workbench-format'
+import { PackStudioFormRuleBuilder } from './PackStudioFormRuleBuilder'
 
 export interface PackStudioModalProps {
   open: boolean
@@ -54,6 +63,8 @@ export interface PackStudioModalProps {
   reviewModels?: ReviewModelOption[]
   onPackPublished: (pack: DomainPackSummary) => void
   onPackDeleted?: (packId: string) => void
+  /** i18n。未指定または未登録のキーは日本語の既定文言で表示する */
+  t?: (key: string) => string
 }
 
 interface PreviewSnapshot {
@@ -68,9 +79,17 @@ const POLICY_EXTENSIONS = POLICY_ACCEPT.split(',')
 const MAX_POLICY_CHARS = 30_000
 const MAX_SAMPLE_CHARS = 20_000
 const MAX_PATTERN_CHARS = 300
+const MAX_CONTEXT_GUIDELINES = 20
+const MAX_CONTEXT_GUIDELINE_CHARS = 450
+const MAX_MASTER_COLUMN_RULES = 30
+// 旧形式の下書きで規程要約に書かれた観点行（backend の _CONTEXT_GUIDELINE_LINE_RE と揃える）
+const CONTEXT_GUIDELINE_LINE = /^(?:AI 文脈チェック観点|正本突合観点)[:：]/
 const MANUAL_RULE_PREFIX = 'PS-MAN-'
 const DEFERRED_RULE_INDEX = 6
 const NO_REVIEW_MODELS: ReviewModelOption[] = []
+// 組織共有 Pack は org- 付き ID を必須とし、個人 Pack とは ID 名前空間を分ける（backend の PackStudioDraft.id 上限と揃える）
+const ORG_PACK_PREFIX = 'org-'
+const MAX_PACK_ID_CHARS = 40
 
 const SEVERITY_OPTIONS: ReadonlyArray<{ value: SeverityLevel; label: string }> = [
   { value: 'high', label: 'High（重大）' },
@@ -122,7 +141,7 @@ function isAcceptedPolicyFile(name: string): boolean {
   return POLICY_EXTENSIONS.some((ext) => lower.endsWith(ext))
 }
 
-function createManualRule(existing: readonly DraftRuleCandidate[]): DraftRuleCandidate {
+function createManualRule(existing: readonly PackRuleDraft[]): PackRuleDraft {
   const used = new Set(existing.map((rule) => rule.rule_id))
   let sequence = 1
   while (used.has(`${MANUAL_RULE_PREFIX}${String(sequence).padStart(3, '0')}`)) sequence += 1
@@ -163,30 +182,168 @@ function validateDraft(draft: PackStudioDraft): string[] {
     if (seen.has(item.rule_id)) errors.push(`${item.rule_id}: ルール ID が重複しています。`)
     seen.add(item.rule_id)
   }
-  if (!draft.rules.some((rule) => rule.enabled) && !draft.required_items.some((item) => item.enabled)) {
-    errors.push('有効なルールまたは必須確認項目を 1 件以上残してください。')
+  const masterRules = draft.master_column_rules ?? []
+  if (masterRules.length > MAX_MASTER_COLUMN_RULES) {
+    errors.push(`正本列突合ルールは ${MAX_MASTER_COLUMN_RULES} 件までです。`)
+  }
+  for (const rule of masterRules) {
+    if (seen.has(rule.rule_id)) errors.push(`${rule.rule_id}: ルール ID が重複しています。`)
+    seen.add(rule.rule_id)
+    if (!rule.key_column.trim() || !rule.target_column.trim()) {
+      errors.push(`${rule.rule_id}: 正本のキー列名と比較対象の列名を入力してください。`)
+    }
+  }
+  const guidelineEntries = draft.context_guidelines ?? []
+  guidelineEntries.forEach((guideline, index) => {
+    if (!guideline.trim()) {
+      errors.push(`AI 文脈チェック観点 ${index + 1}: 内容を入力するか削除してください。`)
+    }
+  })
+  const guidelines = draftGuidelines(draft)
+  if (guidelines.length > MAX_CONTEXT_GUIDELINES) {
+    errors.push(`AI 文脈チェック観点は ${MAX_CONTEXT_GUIDELINES} 件までです。`)
+  }
+  const enabledRules = draft.rules.filter((rule) => rule.enabled)
+  const enabledRequired = draft.required_items.filter((item) => item.enabled)
+  // AI 文脈チェック観点だけ・正本列突合ルールだけの Pack も公開できる（backend の公開条件と揃える）
+  if (
+    enabledRules.length === 0 &&
+    enabledRequired.length === 0 &&
+    guidelines.length === 0 &&
+    masterRules.length === 0
+  ) {
+    errors.push('有効なルール・必須確認項目・正本列突合ルール・AI 文脈チェック観点のいずれかを 1 件以上残してください。')
   }
   return errors
 }
 
-function upsertSavedPack(list: readonly SavedCustomPackEntry[], entry: SavedCustomPackEntry): SavedCustomPackEntry[] {
+function upsertSavedPack(list: readonly PackStudioSavedPack[], entry: PackStudioSavedPack): PackStudioSavedPack[] {
   const index = list.findIndex((item) => item.summary.id === entry.summary.id)
   if (index === -1) return [entry, ...list]
   return list.map((item, i) => (i === index ? entry : item))
 }
 
+function isOrganizationPackId(id: string): boolean {
+  return id.startsWith(ORG_PACK_PREFIX)
+}
+
+/** 組織共有へ切り替えるときは org- を付ける。上限を超える場合は自動採番の custom_ を外して収める */
+function toOrganizationPackId(id: string): string {
+  if (isOrganizationPackId(id)) return id
+  const prefixed = `${ORG_PACK_PREFIX}${id}`
+  if (prefixed.length <= MAX_PACK_ID_CHARS) return prefixed
+  return `${ORG_PACK_PREFIX}${id.replace(/^custom_/, '')}`.slice(0, MAX_PACK_ID_CHARS)
+}
+
+/** 個人用へ戻すときは org- を外す（個人 Pack では org- 付き ID をサーバーが拒否する） */
+function toPrivatePackId(id: string): string {
+  if (!isOrganizationPackId(id)) return id
+  const base = id.slice(ORG_PACK_PREFIX.length).replace(/^[-_]+/, '')
+  return base.length >= 2 ? base : `custom_${base || 'pack'}`
+}
+
+/** 保存済み Pack の公開範囲。旧 API 応答では pack_tier / org- 付き ID から補う */
+function savedPackScope(entry: PackStudioSavedPack): PackScope {
+  if (entry.scope) return entry.scope
+  if (entry.summary.scope) return entry.summary.scope
+  return entry.summary.pack_tier === 'organization' || isOrganizationPackId(entry.summary.id) ? 'organization' : 'private'
+}
+
+/** フォームで生成したルールの ID が下書き内の既存 ID と重複しないよう連番を付ける */
+function uniqueRuleId(base: string, used: ReadonlySet<string>): string {
+  const seed = base.trim() || 'PS-FORM'
+  if (!used.has(seed)) return seed
+  let sequence = 2
+  while (used.has(`${seed}-${sequence}`)) sequence += 1
+  return `${seed}-${sequence}`
+}
+
+function draftRuleIds(draft: PackStudioDraft): Set<string> {
+  return new Set([
+    ...draft.rules.map((rule) => rule.rule_id),
+    ...draft.required_items.map((item) => item.rule_id),
+    ...(draft.master_column_rules ?? []).map((rule) => rule.rule_id),
+  ])
+}
+
+/** サーバーが返す DomainRule / RequiredItemRule に、下書き候補として必要な既定値（有効・決定的抽出）を補う */
+function normalizeCompiledRule(rule: PackRuleDraft, used: ReadonlySet<string>): PackRuleDraft {
+  return {
+    ...rule,
+    rule_id: uniqueRuleId(rule.rule_id, used),
+    suggested_replacement: rule.suggested_replacement ?? null,
+    source_clause: rule.source_clause ?? '',
+    extraction_method: rule.extraction_method ?? 'deterministic',
+    enabled: rule.enabled ?? true,
+  }
+}
+
+function normalizeCompiledRequiredItem(item: PackRequiredItemDraft, used: ReadonlySet<string>): PackRequiredItemDraft {
+  return {
+    ...item,
+    rule_id: uniqueRuleId(item.rule_id, used),
+    any_keywords: item.any_keywords ?? [],
+    required_groups: item.required_groups ?? {},
+    source_clause: item.source_clause ?? '',
+    extraction_method: item.extraction_method ?? 'deterministic',
+    enabled: item.enabled ?? true,
+  }
+}
+
+function normalizeCompiledMasterRule(rule: MasterColumnRuleDraft, used: ReadonlySet<string>): MasterColumnRuleDraft {
+  return {
+    ...rule,
+    rule_id: uniqueRuleId(rule.rule_id, used),
+    tolerance_percent: rule.tolerance_percent ?? 0,
+    guidance: rule.guidance ?? '',
+  }
+}
+
+/** backend の collect_context_guidelines と同じく、context_guidelines と規程要約内の観点行を重複なく返す */
+function draftGuidelines(draft: PackStudioDraft): string[] {
+  const summaryLines = draft.regulations_summary
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => CONTEXT_GUIDELINE_LINE.test(line))
+  return Array.from(new Set([...(draft.context_guidelines ?? []).map((line) => line.trim()), ...summaryLines])).filter(
+    Boolean,
+  )
+}
+
+/**
+ * 観点の正本を context_guidelines に一本化する。旧形式の下書きで規程要約に書かれた観点行は context_guidelines へ移し、
+ * 要約からは除いて二重に持たない（要約が空になる場合は backend の最小長を満たす既定文にする）
+ */
+function normalizeDraftGuidelines(draft: PackStudioDraft): PackStudioDraft {
+  const lines = draft.regulations_summary.split('\n')
+  const summaryGuidelines = lines.map((line) => line.trim()).filter((line) => CONTEXT_GUIDELINE_LINE.test(line))
+  if (summaryGuidelines.length === 0) return draft
+  const remaining = lines
+    .filter((line) => !CONTEXT_GUIDELINE_LINE.test(line.trim()))
+    .join('\n')
+    .trim()
+  return {
+    ...draft,
+    regulations_summary: remaining || `${draft.name.trim() || 'カスタム Pack'}（社内規程から生成）`,
+    context_guidelines: Array.from(new Set([...(draft.context_guidelines ?? []), ...summaryGuidelines])),
+  }
+}
+
 interface RuleCandidateCardProps {
-  rule: DraftRuleCandidate
+  rule: PackRuleDraft
   idPrefix: string
   deferred: boolean
   matched: boolean | null
-  onChange: (patch: Partial<DraftRuleCandidate>) => void
+  advancedLabel: string
+  onChange: (patch: Partial<PackRuleDraft>) => void
   onRemove: () => void
 }
 
-function RuleCandidateCard({ rule, idPrefix, deferred, matched, onChange, onRemove }: RuleCandidateCardProps) {
+function RuleCandidateCard({ rule, idPrefix, deferred, matched, advancedLabel, onChange, onRemove }: RuleCandidateCardProps) {
   const isManual = rule.rule_id.startsWith(MANUAL_RULE_PREFIX)
   const isAi = rule.extraction_method === 'ai_candidate'
+  // 正規表現は詳細設定に畳む。手動追加でパターン未入力のルールだけは最初から開いて入力できるようにする
+  const [advancedInitiallyOpen] = useState(() => isManual && !rule.pattern)
   const headingId = `${idPrefix}-heading`
   const methodLabel = isManual ? '手動追加' : isAi ? 'AI候補（要人確認）' : '決定的抽出'
   const methodTone = isManual
@@ -252,7 +409,7 @@ function RuleCandidateCard({ rule, idPrefix, deferred, matched, onChange, onRemo
       </div>
 
       <div className="wb-finding-fields mt-2.5">
-        <div className="min-w-0 space-y-1">
+        <div className="col-span-full min-w-0 space-y-1">
           <label htmlFor={`${idPrefix}-title`} className="block text-[11px] font-semibold text-[var(--text-secondary)]">
             ルール名
           </label>
@@ -264,23 +421,6 @@ function RuleCandidateCard({ rule, idPrefix, deferred, matched, onChange, onRemo
             onChange={(event) => onChange({ title: event.target.value })}
             placeholder="例: 「業界No.1」の使用禁止"
             className={COMPACT_INPUT}
-          />
-        </div>
-        <div className="min-w-0 space-y-1">
-          <label htmlFor={`${idPrefix}-pattern`} className="block text-[11px] font-semibold text-[var(--text-secondary)]">
-            検出パターン（正規表現）
-          </label>
-          <input
-            id={`${idPrefix}-pattern`}
-            type="text"
-            value={rule.pattern}
-            maxLength={MAX_PATTERN_CHARS}
-            spellCheck={false}
-            autoCapitalize="off"
-            autoCorrect="off"
-            onChange={(event) => onChange({ pattern: event.target.value })}
-            placeholder="例: 業界(?:No\.?1|一番)"
-            className={`${COMPACT_INPUT} font-mono`}
           />
         </div>
         <div className="min-w-0 space-y-1">
@@ -313,6 +453,39 @@ function RuleCandidateCard({ rule, idPrefix, deferred, matched, onChange, onRemo
         </div>
       </div>
 
+      <details
+        open={advancedInitiallyOpen}
+        className="group mt-2 rounded-xl border border-[var(--panel-border)] bg-[var(--panel-strong)] px-2.5 py-1.5"
+      >
+        <summary className="flex cursor-pointer list-none items-center gap-1.5 text-[11px] font-semibold text-[var(--text-secondary)]">
+          <SlidersHorizontal className="h-3 w-3 shrink-0" aria-hidden="true" />
+          <span className="shrink-0">{advancedLabel}</span>
+          {rule.pattern && (
+            <code className="min-w-0 flex-1 truncate font-mono text-[10px] font-normal text-[var(--text-muted)]">
+              {rule.pattern}
+            </code>
+          )}
+          <ChevronDown className="ms-auto h-3 w-3 shrink-0 transition group-open:rotate-180" aria-hidden="true" />
+        </summary>
+        <div className="mt-1.5 space-y-1">
+          <label htmlFor={`${idPrefix}-pattern`} className="block text-[11px] font-semibold text-[var(--text-secondary)]">
+            検出パターン（正規表現）
+          </label>
+          <input
+            id={`${idPrefix}-pattern`}
+            type="text"
+            value={rule.pattern}
+            maxLength={MAX_PATTERN_CHARS}
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+            onChange={(event) => onChange({ pattern: event.target.value })}
+            placeholder="例: 業界(?:No\.?1|一番)"
+            className={`${COMPACT_INPUT} font-mono`}
+          />
+        </div>
+      </details>
+
       {rule.source_clause && rule.source_clause !== rule.citation && (
         <p className="mt-2 break-words border-s-2 border-[var(--panel-border)] ps-2 text-[11px] leading-relaxed text-[var(--text-muted)]">
           <span className="font-semibold">原文条項:</span> {rule.source_clause}
@@ -334,7 +507,7 @@ function RequiredItemRow({
   idPrefix,
   onToggle,
 }: {
-  item: DraftRequiredItemCandidate
+  item: PackRequiredItemDraft
   idPrefix: string
   onToggle: (enabled: boolean) => void
 }) {
@@ -383,6 +556,52 @@ function RequiredItemRow({
           <p className="mt-1 break-words text-[10px] text-[var(--text-muted)]">確認項目: {groupLabels.join(' / ')}</p>
         )}
       </div>
+    </li>
+  )
+}
+
+function MasterColumnRuleRow({
+  rule,
+  toleranceLabel,
+  removeLabel,
+  removeText,
+  onRemove,
+}: {
+  rule: MasterColumnRuleDraft
+  toleranceLabel: string
+  removeLabel: string
+  removeText: string
+  onRemove: () => void
+}) {
+  return (
+    <li
+      aria-label={rule.title}
+      className="flex min-w-0 items-start gap-2 rounded-xl border border-[var(--panel-border)] bg-[var(--surface)] px-2.5 py-2"
+    >
+      <div className="min-w-0 flex-1">
+        <p className="break-words text-xs font-semibold text-[var(--text-primary)]">{rule.title}</p>
+        <p className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+          {rule.rule_id} · {rule.severity.toUpperCase()}
+        </p>
+        <p className="mt-1 flex flex-wrap items-center gap-1 text-[11px] text-[var(--text-secondary)]">
+          <span className="rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] px-1.5 py-0.5">
+            {rule.key_column}
+          </span>
+          <span aria-hidden="true">→</span>
+          <span className="rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] px-1.5 py-0.5">
+            {rule.target_column}
+          </span>
+          <span className="text-[10px] text-[var(--text-muted)]">{toleranceLabel}</span>
+        </p>
+        {rule.citation && (
+          <p className="mt-1 break-words text-[10px] text-[var(--text-muted)]">根拠: {rule.citation}</p>
+        )}
+        {rule.guidance && <p className="mt-0.5 break-words text-[10px] text-[var(--text-muted)]">{rule.guidance}</p>}
+      </div>
+      <button type="button" onClick={onRemove} aria-label={removeLabel} className={`${DANGER_BUTTON} shrink-0`}>
+        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+        {removeText}
+      </button>
     </li>
   )
 }
@@ -478,6 +697,7 @@ export function PackStudioModal({
   reviewModels = NO_REVIEW_MODELS,
   onPackPublished,
   onPackDeleted,
+  t,
 }: PackStudioModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const headingRef = useRef<HTMLHeadingElement>(null)
@@ -504,8 +724,16 @@ export function PackStudioModal({
   const aiDescId = `${baseId}-ai-desc`
   const aiModelId = `${baseId}-ai-model`
   const sampleId = `${baseId}-sample`
+  const scopeGroupId = `${baseId}-scope`
+  const changelogId = `${baseId}-changelog`
 
-  const [savedPacks, setSavedPacks] = useState<SavedCustomPackEntry[]>([])
+  const tx = (key: string, fallback: string): string => {
+    const value = t?.(key)
+    return value && value !== key ? value : fallback
+  }
+
+  const [savedPacks, setSavedPacks] = useState<PackStudioSavedPack[]>([])
+  const [canManageOrgPacks, setCanManageOrgPacks] = useState(false)
   const [packsLoaded, setPacksLoaded] = useState(false)
   const [ribbonError, setRibbonError] = useState<string | null>(null)
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null)
@@ -537,12 +765,23 @@ export function PackStudioModal({
   const [publishing, setPublishing] = useState(false)
   const [publishError, setPublishError] = useState<string | null>(null)
   const [published, setPublished] = useState<DomainPackSummary | null>(null)
+  const [changelog, setChangelog] = useState('')
 
   const effectiveModel =
     aiModel && reviewModels.some((model) => model.id === aiModel) ? aiModel : pickDefaultReviewModel(reviewModels)
   const previewStale = Boolean(preview && (preview.revision !== draftRevision || preview.sample !== sampleDocument))
   const matchedRuleIds = preview && !previewStale ? new Set(preview.result.matched_rule_ids) : null
   const enabledRuleCount = draft?.rules.filter((rule) => rule.enabled).length ?? 0
+  // 公開範囲は下書き ID の org- 有無で決まる（組織共有は org- 必須・個人用は org- 禁止）
+  const draftScope: PackScope = draft && isOrganizationPackId(draft.id) ? 'organization' : 'private'
+  // 観点の正本は context_guidelines（下書きの読込時に規程要約内の旧形式の観点行もここへ移す）
+  const guidelineList = draft?.context_guidelines ?? []
+  const masterRuleList = draft?.master_column_rules ?? []
+
+  const applyPackList = (list: { packs: PackStudioSavedPack[]; can_manage_org_packs?: boolean }) => {
+    setSavedPacks(list.packs)
+    setCanManageOrgPacks(list.can_manage_org_packs === true)
+  }
 
   useEffect(() => {
     openRef.current = open
@@ -564,10 +803,11 @@ export function PackStudioModal({
   useEffect(() => {
     if (!open) return
     let cancelled = false
-    listCustomPacks()
-      .then((packs) => {
+    listPackStudioPacks()
+      .then((list) => {
         if (cancelled) return
-        setSavedPacks(packs)
+        setSavedPacks(list.packs)
+        setCanManageOrgPacks(list.can_manage_org_packs === true)
         setRibbonError(null)
         setPacksLoaded(true)
       })
@@ -627,7 +867,7 @@ export function PackStudioModal({
 
   const applyDraft = (next: PackStudioDraft, options: { replaceSample: boolean }) => {
     draftEpochRef.current += 1
-    setDraft(next)
+    setDraft(normalizeDraftGuidelines(next))
     setDraftRevision((revision) => revision + 1)
     setPackName(next.name)
     setAudience(next.audience)
@@ -640,6 +880,7 @@ export function PackStudioModal({
     setValidationErrors([])
     setPublishError(null)
     setPublished(null)
+    setChangelog('')
   }
 
   const handlePackNameChange = (value: string) => {
@@ -742,9 +983,10 @@ export function PackStudioModal({
     setValidationErrors([])
     setPublishError(null)
     setPublished(null)
+    setChangelog('')
   }
 
-  const handleRuleChange = (ruleId: string, patch: Partial<DraftRuleCandidate>) => {
+  const handleRuleChange = (ruleId: string, patch: Partial<PackRuleDraft>) => {
     updateDraft((current) => ({
       ...current,
       rules: current.rules.map((rule) => (rule.rule_id === ruleId ? { ...rule, ...patch } : rule)),
@@ -769,8 +1011,136 @@ export function PackStudioModal({
     }))
   }
 
+  /** サーバーがフォーム入力から変換した結果を、表示中の下書きへ追加する。種類に応じた中身が無ければ例外にする */
+  const appendCompiledRule = (compiled: CompiledStructuredRule) => {
+    if (compiled.kind === 'domain_rule' && compiled.domain_rule) {
+      const rule = compiled.domain_rule
+      updateDraft((current) => ({
+        ...current,
+        rules: [...current.rules, normalizeCompiledRule(rule, draftRuleIds(current))],
+      }))
+      return
+    }
+    if (compiled.kind === 'required_item' && compiled.required_item) {
+      const item = compiled.required_item
+      updateDraft((current) => ({
+        ...current,
+        required_items: [...current.required_items, normalizeCompiledRequiredItem(item, draftRuleIds(current))],
+      }))
+      return
+    }
+    // 正本列突合は審査時に添付する正本台帳と突合するため、サンプル原稿の試し当て結果には影響しない
+    if (compiled.kind === 'master_column_rule' && compiled.master_column_rule) {
+      const rule = compiled.master_column_rule
+      const existingMasterRules = draft?.master_column_rules ?? []
+      const duplicate = existingMasterRules.some(
+        (existing) =>
+          existing.key_column.trim() === rule.key_column.trim() &&
+          existing.target_column.trim() === rule.target_column.trim(),
+      )
+      if (duplicate) {
+        throw new Error(
+          fillTemplate(
+            tx('workbench.pack_studio.form.error.master_duplicate', '「{key} → {target}」の正本列突合ルールは追加済みです。'),
+            { key: rule.key_column, target: rule.target_column },
+          ),
+        )
+      }
+      if (existingMasterRules.length >= MAX_MASTER_COLUMN_RULES) {
+        throw new Error(
+          fillTemplate(tx('workbench.pack_studio.form.error.master_limit', '正本列突合ルールは {max} 件までです。'), {
+            max: MAX_MASTER_COLUMN_RULES,
+          }),
+        )
+      }
+      updateDraft(
+        (current) => ({
+          ...current,
+          master_column_rules: [
+            ...(current.master_column_rules ?? []),
+            normalizeCompiledMasterRule(rule, draftRuleIds(current)),
+          ],
+        }),
+        false,
+      )
+      return
+    }
+    const guideline = compiled.kind === 'guideline' ? compiled.guideline_text?.trim() : ''
+    if (!guideline) {
+      throw new Error(tx('workbench.pack_studio.form.error.failed', 'ルールの追加に失敗しました。'))
+    }
+    const existing = draft ? draftGuidelines(draft) : []
+    if (existing.includes(guideline)) return
+    if (existing.length >= MAX_CONTEXT_GUIDELINES) {
+      throw new Error(
+        fillTemplate(tx('workbench.pack_studio.form.error.guideline_limit', 'AI 文脈チェック観点は {max} 件までです。'), {
+          max: MAX_CONTEXT_GUIDELINES,
+        }),
+      )
+    }
+    // 観点は context_guidelines だけに持つ（規程要約へは書かない。公開時に backend が要約の末尾へ併記する）
+    updateDraft(
+      (current) => ({ ...current, context_guidelines: [...(current.context_guidelines ?? []), guideline] }),
+      false,
+    )
+  }
+
+  const handleGuidelineChange = (index: number, value: string) => {
+    updateDraft(
+      (current) => ({
+        ...current,
+        context_guidelines: (current.context_guidelines ?? []).map((guideline, i) => (i === index ? value : guideline)),
+      }),
+      false,
+    )
+  }
+
+  const handleGuidelineRemove = (index: number) => {
+    updateDraft(
+      (current) => ({
+        ...current,
+        context_guidelines: (current.context_guidelines ?? []).filter((_, i) => i !== index),
+      }),
+      false,
+    )
+  }
+
+  const handleMasterRuleRemove = (ruleId: string) => {
+    updateDraft(
+      (current) => ({
+        ...current,
+        master_column_rules: (current.master_column_rules ?? []).filter((rule) => rule.rule_id !== ruleId),
+      }),
+      false,
+    )
+  }
+
+  /** フォーム型ルールをサーバーで安全にコンパイルし、待機中に下書きが差し替わっていなければ追加する */
+  const handleFormRuleSubmit = async (input: StructuredRuleInput): Promise<boolean> => {
+    const epoch = draftEpochRef.current
+    const compiled = await compilePackStudioRule(input)
+    if (epoch !== draftEpochRef.current) return false
+    appendCompiledRule(compiled)
+    return true
+  }
+
+  /** 公開範囲の切替。組織共有では ID に org- を付け、個人用へ戻すと外す（ID が変わると別 Pack として新規公開） */
+  const handleScopeChange = (next: PackScope) => {
+    if (!draft || next === draftScope) return
+    updateDraft(
+      (current) => ({
+        ...current,
+        id: next === 'organization' ? toOrganizationPackId(current.id) : toPrivatePackId(current.id),
+      }),
+      false,
+    )
+    setPublished(null)
+    setPublishError(null)
+  }
+
   const draftForSubmit = (current: PackStudioDraft): PackStudioDraft => ({
     ...current,
+    context_guidelines: draftGuidelines(current),
     sample_document: sampleDocument.slice(0, MAX_SAMPLE_CHARS),
   })
 
@@ -809,23 +1179,38 @@ export function PackStudioModal({
     if (errors.length > 0) return
     const epoch = draftEpochRef.current
     const editSeq = draftEditSeqRef.current
+    const submittedScope = draftScope
+    const submittedChangelog = submittedScope === 'organization' ? changelog.trim() : ''
     setPublishing(true)
     setPublishError(null)
     try {
-      const response = await saveCustomPack(draftForSubmit(draft), {
-        expected_version: loadedSavedPackVersion ?? undefined,
+      // 公開範囲の切替で ID が変わった場合は別 Pack の新規公開となるため、読み込んだ版での CAS 更新はしない
+      const response = await savePackStudioPack(draftForSubmit(draft), {
+        expected_version: editingPackId === draft.id ? (loadedSavedPackVersion ?? undefined) : undefined,
+        ...(canManageOrgPacks ? { scope: submittedScope } : {}),
+        ...(submittedChangelog ? { changelog: submittedChangelog } : {}),
       })
-      setSavedPacks((list) => upsertSavedPack(list, { summary: response.pack, draft: response.draft }))
+      setSavedPacks((list) =>
+        upsertSavedPack(list, {
+          summary: response.pack,
+          draft: response.draft,
+          scope: response.scope ?? response.pack.scope ?? submittedScope,
+          published_by: response.published_by,
+          published_at: response.published_at,
+          changelog: response.changelog ?? (submittedChangelog || undefined),
+        }),
+      )
       onPackPublished(response.pack)
       if (epoch !== draftEpochRef.current) return
       setEditingPackId(response.pack.id)
       // 以降の再公開は今回公開した版を基準に CAS 更新する
       setLoadedSavedPackVersion(response.pack.version)
       setPublished(response.pack)
+      setChangelog('')
       // 保存後の下書き（有効候補のみ）を編集対象にし、以降の再公開が同じ Pack の版上げになるようにする。
       // 公開待ちの間に編集があった場合は、その編集内容を残す
       if (editSeq === draftEditSeqRef.current) {
-        setDraft(response.draft)
+        setDraft(normalizeDraftGuidelines(response.draft))
         setPackName(response.draft.name)
         setAudience(response.draft.audience)
       }
@@ -833,8 +1218,8 @@ export function PackStudioModal({
       if (isVersionConflict(error)) {
         setPublishError(VERSION_CONFLICT_MESSAGE)
         // 再読み込みできるよう、保存済み Pack 一覧を最新の版に更新する
-        listCustomPacks()
-          .then((packs) => setSavedPacks(packs))
+        listPackStudioPacks()
+          .then(applyPackList)
           .catch(() => undefined)
       } else {
         setPublishError(errorMessage(error, '専用 Pack の公開に失敗しました。'))
@@ -859,7 +1244,7 @@ export function PackStudioModal({
     }
   }
 
-  const handleLoadPack = (entry: SavedCustomPackEntry) => {
+  const handleLoadPack = (entry: PackStudioSavedPack) => {
     extractGenerationRef.current += 1
     applyDraft(entry.draft, { replaceSample: true })
     setEditingPackId(entry.summary.id)
@@ -872,11 +1257,12 @@ export function PackStudioModal({
     setPendingDeleteId(null)
   }
 
-  const handleDelete = async (packId: string) => {
+  const handleDelete = async (packId: string, scope: PackScope) => {
     setDeletingId(packId)
     setRibbonError(null)
     try {
-      await deleteCustomPack(packId)
+      if (scope === 'organization') await deletePackStudioPack(packId, scope)
+      else await deletePackStudioPack(packId)
       setSavedPacks((list) => list.filter((entry) => entry.summary.id !== packId))
       if (editingPackId === packId) {
         setEditingPackId(null)
@@ -963,6 +1349,17 @@ export function PackStudioModal({
                   const nameId = `${baseId}-saved-${pack.id}`
                   const isEditing = editingPackId === pack.id
                   const confirming = pendingDeleteId === pack.id
+                  const scope = savedPackScope(entry)
+                  const isOrgPack = scope === 'organization'
+                  // 組織共有 Pack の編集・削除は Pack 管理者だけ（サーバーも 403 で拒否する）
+                  const canModify = !isOrgPack || canManageOrgPacks
+                  const publishedMeta =
+                    isOrgPack && (entry.published_by || entry.published_at)
+                      ? fillTemplate(tx('workbench.pack_studio.saved.published', '公開: {by} · {at}'), {
+                          by: entry.published_by || '—',
+                          at: shortDateTime(entry.published_at) || '—',
+                        })
+                      : ''
                   return (
                     <li
                       key={pack.id}
@@ -981,12 +1378,26 @@ export function PackStudioModal({
                           <p className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">
                             {pack.id} · v{pack.version} · ルール {pack.rule_count} / 必須 {pack.required_item_count}
                           </p>
+                          {publishedMeta && (
+                            <p className="mt-0.5 break-words text-[10px] text-[var(--text-muted)]">{publishedMeta}</p>
+                          )}
+                          {isOrgPack && entry.changelog && (
+                            <p className="mt-0.5 break-words text-[10px] text-[var(--text-secondary)]">{entry.changelog}</p>
+                          )}
                         </div>
-                        {isEditing && (
-                          <span className="shrink-0 rounded-full bg-[var(--accent)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent-ink)]">
-                            編集中
-                          </span>
-                        )}
+                        <div className="flex shrink-0 flex-col items-end gap-1">
+                          {isOrgPack && (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-indigo-500/40 bg-indigo-500/10 px-2 py-0.5 text-[10px] font-semibold text-indigo-800 dark:text-indigo-200">
+                              <Building className="h-3 w-3" aria-hidden="true" />
+                              {tx('workbench.pack_studio.saved.org_badge', '組織共有')}
+                            </span>
+                          )}
+                          {isEditing && (
+                            <span className="rounded-full bg-[var(--accent)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent-ink)]">
+                              編集中
+                            </span>
+                          )}
+                        </div>
                       </div>
                       {confirming ? (
                         <div
@@ -998,7 +1409,7 @@ export function PackStudioModal({
                           <button
                             type="button"
                             disabled={deletingId === pack.id}
-                            onClick={() => void handleDelete(pack.id)}
+                            onClick={() => void handleDelete(pack.id, scope)}
                             className="inline-flex items-center gap-1 rounded-full bg-rose-700 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-rose-800 disabled:opacity-50 dark:bg-rose-400 dark:text-rose-950"
                           >
                             <Trash2 className="h-3 w-3" aria-hidden="true" />
@@ -1015,15 +1426,17 @@ export function PackStudioModal({
                         </div>
                       ) : (
                         <div className="mt-2 flex flex-wrap gap-1.5">
-                          <button
-                            type="button"
-                            aria-describedby={nameId}
-                            onClick={() => handleLoadPack(entry)}
-                            className={SECONDARY_BUTTON}
-                          >
-                            <Pencil className="h-3 w-3" aria-hidden="true" />
-                            編集
-                          </button>
+                          {canModify && (
+                            <button
+                              type="button"
+                              aria-describedby={nameId}
+                              onClick={() => handleLoadPack(entry)}
+                              className={SECONDARY_BUTTON}
+                            >
+                              <Pencil className="h-3 w-3" aria-hidden="true" />
+                              編集
+                            </button>
+                          )}
                           <button
                             type="button"
                             aria-describedby={nameId}
@@ -1034,15 +1447,17 @@ export function PackStudioModal({
                             <Download className="h-3 w-3" aria-hidden="true" />
                             JSON出力
                           </button>
-                          <button
-                            type="button"
-                            aria-describedby={nameId}
-                            onClick={() => setPendingDeleteId(pack.id)}
-                            className={DANGER_BUTTON}
-                          >
-                            <Trash2 className="h-3 w-3" aria-hidden="true" />
-                            削除
-                          </button>
+                          {canModify && (
+                            <button
+                              type="button"
+                              aria-describedby={nameId}
+                              onClick={() => setPendingDeleteId(pack.id)}
+                              className={DANGER_BUTTON}
+                            >
+                              <Trash2 className="h-3 w-3" aria-hidden="true" />
+                              削除
+                            </button>
+                          )}
                         </div>
                       )}
                     </li>
@@ -1299,16 +1714,114 @@ export function PackStudioModal({
                         idPrefix={`${baseId}-rule-${rule.rule_id}`}
                         deferred={index >= DEFERRED_RULE_INDEX}
                         matched={matchedRuleIds ? matchedRuleIds.has(rule.rule_id) : null}
+                        advancedLabel={tx('workbench.pack_studio.rule.advanced', '詳細設定（正規表現を直接編集）')}
                         onChange={(patch) => handleRuleChange(rule.rule_id, patch)}
                         onRemove={() => handleRuleRemove(rule.rule_id)}
                       />
                     ))}
                   </div>
 
+                  <PackStudioFormRuleBuilder
+                    idPrefix={`${baseId}-form-rule`}
+                    tx={tx}
+                    onSubmit={handleFormRuleSubmit}
+                  />
+
                   <button type="button" onClick={handleAddManualRule} className={`${SECONDARY_BUTTON} w-full`}>
                     <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                     ルールを手動追加
                   </button>
+
+                  {masterRuleList.length > 0 && (
+                    <section aria-labelledby={`${baseId}-master-rules`} className="space-y-1.5">
+                      <h3 id={`${baseId}-master-rules`} className="text-xs font-semibold text-[var(--text-primary)]">
+                        {fillTemplate(tx('workbench.pack_studio.master_rules.heading', '正本列突合ルール（{n} 件）'), {
+                          n: masterRuleList.length,
+                        })}
+                      </h3>
+                      <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                        {tx(
+                          'workbench.pack_studio.master_rules.desc',
+                          '正本台帳を添えて審査すると、キー列で行を特定し、対象列の値を原稿の記載と突合します。',
+                        )}
+                      </p>
+                      <ul className="space-y-1.5">
+                        {masterRuleList.map((rule) => (
+                          <MasterColumnRuleRow
+                            key={rule.rule_id}
+                            rule={rule}
+                            toleranceLabel={
+                              rule.tolerance_percent > 0
+                                ? fillTemplate(tx('workbench.pack_studio.master_rules.tolerance', '許容誤差 ±{n}%'), {
+                                    n: rule.tolerance_percent,
+                                  })
+                                : tx('workbench.pack_studio.master_rules.exact', '完全一致')
+                            }
+                            removeLabel={fillTemplate(tx('workbench.pack_studio.remove_label', '{name} を削除'), {
+                              name: rule.rule_id,
+                            })}
+                            removeText={tx('workbench.pack_studio.remove', '削除')}
+                            onRemove={() => handleMasterRuleRemove(rule.rule_id)}
+                          />
+                        ))}
+                      </ul>
+                    </section>
+                  )}
+
+                  {guidelineList.length > 0 && (
+                    <section aria-labelledby={`${baseId}-guidelines`} className="space-y-1.5">
+                      <h3 id={`${baseId}-guidelines`} className="text-xs font-semibold text-[var(--text-primary)]">
+                        {fillTemplate(tx('workbench.pack_studio.guidelines.heading', 'AI 文脈チェック観点（{n} 件）'), {
+                          n: guidelineList.length,
+                        })}
+                      </h3>
+                      <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                        {tx(
+                          'workbench.pack_studio.guidelines.desc',
+                          'Layer 2（AI 確認候補）の審査で、AI が文脈を確認する観点として使われます。',
+                        )}
+                      </p>
+                      <ul className="space-y-1.5">
+                        {guidelineList.map((guideline, index) => {
+                          const itemLabel = fillTemplate(
+                            tx('workbench.pack_studio.guidelines.item_label', 'AI 文脈チェック観点 {n}'),
+                            { n: index + 1 },
+                          )
+                          // 観点は文言を編集できるため、文言ではなく並び順で識別する
+                          const fieldId = `${baseId}-guideline-${index}`
+                          return (
+                            <li
+                              key={fieldId}
+                              className="flex min-w-0 items-start gap-2 rounded-xl border border-[var(--panel-border)] bg-[var(--surface)] px-2.5 py-2"
+                            >
+                              <label htmlFor={fieldId} className="sr-only">
+                                {itemLabel}
+                              </label>
+                              <textarea
+                                id={fieldId}
+                                rows={2}
+                                value={guideline}
+                                maxLength={MAX_CONTEXT_GUIDELINE_CHARS}
+                                onChange={(event) => handleGuidelineChange(index, event.target.value)}
+                                className={`${COMPACT_INPUT} wb-field-auto-textarea min-w-0 flex-1 resize-y leading-relaxed`}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleGuidelineRemove(index)}
+                                aria-label={fillTemplate(tx('workbench.pack_studio.remove_label', '{name} を削除'), {
+                                  name: itemLabel,
+                                })}
+                                className={`${DANGER_BUTTON} shrink-0`}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                {tx('workbench.pack_studio.remove', '削除')}
+                              </button>
+                            </li>
+                          )
+                        })}
+                      </ul>
+                    </section>
+                  )}
 
                   {draft.required_items.length > 0 && (
                     <div className="space-y-1.5">
@@ -1407,6 +1920,58 @@ export function PackStudioModal({
               {preview && <PreviewResults snapshot={preview} stale={previewStale} />}
 
               <div className="space-y-2 border-t border-[var(--panel-border)] pt-3">
+                {canManageOrgPacks && draft && (
+                  <fieldset
+                    aria-describedby={`${scopeGroupId}-hint`}
+                    className="space-y-1.5 rounded-xl border border-indigo-500/30 bg-indigo-500/[0.06] px-3 py-2.5"
+                  >
+                    <legend className="flex items-center gap-1.5 px-1 text-xs font-semibold text-[var(--text-primary)]">
+                      <Building className="h-3.5 w-3.5 text-indigo-700 dark:text-indigo-300" aria-hidden="true" />
+                      {tx('workbench.pack_studio.scope.label', '公開範囲')}
+                    </legend>
+                    {(['private', 'organization'] as const).map((option) => (
+                      <label key={option} className="flex items-center gap-2 text-xs text-[var(--text-primary)]">
+                        <input
+                          type="radio"
+                          name={scopeGroupId}
+                          value={option}
+                          checked={draftScope === option}
+                          disabled={publishing}
+                          onChange={() => handleScopeChange(option)}
+                        />
+                        {option === 'private'
+                          ? tx('workbench.pack_studio.scope.private', '個人用 (private)')
+                          : tx('workbench.pack_studio.scope.organization', '組織共有 (organization · org-)')}
+                      </label>
+                    ))}
+                    <p id={`${scopeGroupId}-hint`} className="text-[10px] leading-relaxed text-[var(--text-muted)]">
+                      {tx(
+                        'workbench.pack_studio.scope.hint',
+                        '組織共有 Pack は Entra ID でサインインした利用者だけに表示され、ID の先頭に org- が付きます。',
+                      )}
+                    </p>
+                    {draftScope === 'organization' && (
+                      <div className="space-y-1 pt-1">
+                        <label htmlFor={changelogId} className={FIELD_LABEL}>
+                          {tx('workbench.pack_studio.scope.changelog', '変更内容メモ（changelog・任意）')}
+                        </label>
+                        <input
+                          id={changelogId}
+                          type="text"
+                          value={changelog}
+                          maxLength={500}
+                          disabled={publishing}
+                          onChange={(event) => setChangelog(event.target.value)}
+                          placeholder={tx(
+                            'workbench.pack_studio.scope.changelog_placeholder',
+                            '例: 二重価格表示のルールを追加',
+                          )}
+                          className={FIELD_INPUT}
+                        />
+                      </div>
+                    )}
+                  </fieldset>
+                )}
                 <button
                   type="button"
                   onClick={() => void handlePublish()}
@@ -1415,7 +1980,11 @@ export function PackStudioModal({
                   className={`${PRIMARY_BUTTON} w-full`}
                 >
                   <Rocket className="h-3.5 w-3.5" aria-hidden="true" />
-                  {publishing ? '公開中…' : '専用 Pack として公開'}
+                  {publishing
+                    ? '公開中…'
+                    : draftScope === 'organization'
+                      ? tx('workbench.pack_studio.scope.publish_org', '組織共有 Pack として公開')
+                      : '専用 Pack として公開'}
                 </button>
                 <p className="text-[10px] leading-relaxed text-[var(--text-muted)]">
                   有効なルール候補だけを含めて保存します。同じ Pack を再公開するとバージョンが上がります。

@@ -46,6 +46,9 @@ def _reset_state(tmp_path, monkeypatch):
         "PUBLIC_APP_BASE_URL",
         "TRUST_AUTH_HEADER_CLAIMS",
         "REQUIRE_AUTHENTICATED_OWNER",
+        # 開発端末の .env の Entra テナントでテスト用トークン（固定 tid）を tenant 不一致として拒否しない
+        "ENTRA_TENANT_ID",
+        "AZURE_TENANT_ID",
     ):
         monkeypatch.delenv(name, raising=False)
     reset_store_backend_cache()

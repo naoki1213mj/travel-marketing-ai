@@ -1,10 +1,11 @@
 """根拠付き審査・差分修正ワークベンチ API ルーター。
 
-- GET  /api/domains                                    : 公開 Domain Pack 一覧
+- GET  /api/domains                                    : 公開 Domain Pack 一覧（組織共有 Pack は Entra ID 認証済みのみ）
 - GET  /api/architecture/summary                       : アーキテクチャ表示用の非機密ランタイム情報
 - GET  /api/workbench/cases                            : 所有者の審査案件一覧
 - POST /api/workbench/cases                            : テキストから新規案件作成（domain_id 固定）
 - POST /api/workbench/cases/upload                     : Office (.docx/.pptx/.xlsx) / PDF / MD / TXT アップロード作成（正本 .xlsx/.csv 任意添付）
+- POST /api/workbench/cases/sample                     : 「サンプルで体験」（同梱 Word 原本・物件台帳を実アップロード経路で取り込み即時審査）
 - GET  /api/workbench/cases/{case_id}                  : 案件詳細取得
 - DELETE /api/workbench/cases/{case_id}                : 案件と保管済み原本・正本・承認版・2 稿目の完全削除
 - POST /api/workbench/cases/{case_id}/review           : 二層審査（決定的 + 正本突合 / 全文チャンク AI 確認候補）実行（修正版の非破壊再検査を含む）
@@ -18,6 +19,10 @@
 - POST /api/workbench/cases/{case_id}/upload-revision  : 2 稿目の取込（未承諾の変更履歴は拒否）と再審査
 - POST /api/workbench/cases/{case_id}/verify-artifact  : 提出ファイルと不変承認版の SHA-256 照合
 - GET  /api/workbench/cases/{case_id}/export           : Office (.xlsx / .docx / Word 変更履歴) / Markdown エクスポート（承認済みの原本は不変承認版）
+- POST /api/workbench/benchmarks/extract-docx-ground-truth : 赤入れ済み .docx から赤入れ前の原本と正解スパンを抽出
+- POST /api/workbench/benchmarks/docx-gap-analysis     : 実 Word 赤入れギャップ診断（位置一致・Layer 1 / Layer 1+2）
+- POST /api/workbench/pack-studio/compile-rule         : フォーム型ルール（禁止表現・必須記載・数値上限・正本突合列・AI 観点）の安全なコンパイル
+- GET/POST/DELETE /api/workbench/pack-studio/packs     : 個人カスタム Pack と Entra ID 限定の組織共有 Pack（org-*・管理者のみ公開/削除）
 """
 
 from __future__ import annotations
@@ -27,8 +32,8 @@ import logging
 import re
 import urllib.parse
 from datetime import datetime, timezone
-from pathlib import PurePath
-from typing import Literal
+from pathlib import Path, PurePath
+from typing import Any, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
@@ -37,6 +42,7 @@ from pydantic import BaseModel, Field
 from src.api.chat import limiter
 from src.config import get_settings, is_production_environment
 from src.domain_packs import DomainPack, get_domain_pack, list_domain_packs
+from src.middleware import check_prompt_shield
 from src.model_deployments import (
     get_workbench_default_review_model,
     get_workbench_review_models,
@@ -46,6 +52,8 @@ from src.model_deployments import (
 from src.pack_studio import (
     PackStudioDraft,
     PackVersionConflictError,
+    StructuredRuleInput,
+    compile_structured_rule,
     draft_to_domain_pack,
     export_pack_json,
     finalize_custom_pack,
@@ -54,10 +62,19 @@ from src.pack_studio import (
     preview_pack_draft,
 )
 from src.pack_studio_store import (
+    MAX_CHANGELOG_CHARS,
+    ORG_PACK_ID_PREFIX,
+    CustomPackRecord,
     delete_custom_pack_sync,
+    delete_org_pack_sync,
     get_custom_pack_sync,
-    list_custom_packs_sync,
+    get_org_pack_record_sync,
+    is_org_pack_id,
+    is_pack_admin,
+    list_custom_pack_records_sync,
+    list_org_pack_records_sync,
     save_custom_pack_sync,
+    save_org_pack_sync,
 )
 from src.request_identity import RequestIdentity, RequestIdentityError, extract_request_identity
 from src.workbench import (
@@ -68,6 +85,7 @@ from src.workbench import (
     FindingDecision,
     ItemTooLargeError,
     OfficePatchAuditSummary,
+    ReviewCase,
     RevisionConflictError,
     StorageUnavailableError,
     WorkbenchCodedError,
@@ -88,6 +106,7 @@ from src.workbench import (
     extract_upload_with_coverage,
     get_review_case,
     list_review_case_summaries,
+    master_key_columns_for_pack,
     redline_mode_for_case,
     resolve_case_pack_sync,
     resolve_pack_for_owner_sync,
@@ -107,12 +126,17 @@ from src.workbench_approval_flow import (
     withdraw_case_approval,
 )
 from src.workbench_benchmark import (
+    MAX_REDLINE_DOCX_BYTES,
+    MAX_REDLINE_SPANS,
     BenchmarkInputCase,
+    GroundTruthSpan,
+    extract_docx_redline_ground_truth,
     generate_benchmark_template_xlsx,
     get_benchmark_run_with_pack,
     parse_benchmark_cases_xlsx,
     register_benchmark_run,
     run_benchmark_for_domain,
+    run_docx_redline_gap_analysis,
 )
 from src.workbench_binary_store import (
     MAX_COSMOS_BINARY_BYTES,
@@ -295,16 +319,44 @@ class PackStudioPreviewRequest(BaseModel):
 
 
 class PackStudioSaveRequest(BaseModel):
-    """カスタム Pack 下書きの検証・所有者保存リクエスト（新規作成時は expected_version=None、更新時は取得済み版を指定）。"""
+    """カスタム Pack 下書きの検証・保存リクエスト（新規作成時は expected_version=None、更新時は取得済み版を指定）。
+
+    `scope="organization"` は Entra ID 認証済みの Pack 管理者だけが `org-` 付き ID で公開でき、`changelog` は変更履歴に残る。
+    """
 
     draft: PackStudioDraft
     expected_version: str | None = Field(default=None, max_length=32)
+    scope: Literal["private", "organization"] = Field(default="private")
+    changelog: str = Field(default="", max_length=MAX_CHANGELOG_CHARS)
+
+
+class CreateSampleCaseRequest(BaseModel):
+    """「サンプルで体験」の 1 クリック案件作成リクエスト（同梱の Word 原本・正本台帳があれば実アップロード経路で取り込む）。"""
+
+    domain_id: str = Field(..., min_length=1, max_length=40)
+    enable_llm_review: bool = Field(default=True)
+    review_model: str | None = Field(default=None, max_length=80)
+
+
+class DocxGapAnalysisRequest(BaseModel):
+    """実 Word 赤入れギャップ診断リクエスト（抽出・補正済みの正解スパンと赤入れ前の原本）。"""
+
+    domain_id: str = Field(..., min_length=1, max_length=40)
+    filename: str = Field(default="", max_length=200)
+    original_document: str = Field(..., min_length=1, max_length=100_000)
+    spans: list[GroundTruthSpan] = Field(default_factory=list, max_length=MAX_REDLINE_SPANS)
+    include_llm: bool = Field(default=False)
+    review_model: str | None = Field(default=None, max_length=80)
+
+
+def _expected_tenant_id() -> str:
+    return str(get_settings().get("entra_tenant_id", "") or "").strip()
 
 
 def _resolve_identity(request: Request) -> RequestIdentity:
-    """既存リクエスト認証・匿名セッション Cookie の仕組みで呼び出し元 identity を解決する。"""
+    """既存リクエスト認証・匿名セッション Cookie の仕組みで呼び出し元 identity を解決する（`ENTRA_TENANT_ID` 構成時は tid / iss も照合）。"""
     try:
-        return extract_request_identity(request, enforce_owner_boundary=True)
+        return extract_request_identity(request, expected_tenant_id=_expected_tenant_id(), enforce_owner_boundary=True)
     except RequestIdentityError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
 
@@ -321,39 +373,98 @@ def _build_content_disposition(stem: str, ext: str) -> str:
     return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_name}"
 
 
-def _try_resolve_owner(request: Request) -> str:
-    """公開一覧など認証任意のエンドポイントで所有者 ID を解決する（未認証時は空文字）。"""
+def _try_resolve_identity(request: Request) -> RequestIdentity | None:
+    """公開一覧など認証任意のエンドポイントで呼び出し元 identity を解決する（解決できない場合は None）。"""
     try:
-        return extract_request_identity(request, enforce_owner_boundary=False)["user_id"]
+        return extract_request_identity(request, expected_tenant_id=_expected_tenant_id(), enforce_owner_boundary=False)
     except RequestIdentityError:
-        return ""
+        return None
 
 
-def _custom_pack_summary(pack: DomainPack) -> dict[str, object]:
-    """所有者専用カスタム Pack の公開メタデータ（内蔵 Pack と ID が重なっても階層は常に custom）。"""
-    return {**pack.public_summary(), "is_custom": True, "pack_tier": "custom"}
+def _is_delegated(identity: RequestIdentity | None) -> bool:
+    """Entra ID 認証済み（組織共有 Pack を閲覧・適用できる）呼び出し元かを返す。"""
+    return identity is not None and identity.get("auth_mode") == "delegated"
+
+
+def _publisher_name(identity: RequestIdentity) -> str:
+    return identity.get("upn") or f"EntraID:{identity.get('oid') or identity.get('user_id', '')}"
+
+
+def _custom_pack_summary(
+    pack: DomainPack,
+    *,
+    scope: Literal["private", "organization"] = "private",
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, object]:
+    """カスタム Pack の公開メタデータ（内蔵 Pack と ID が重なっても階層は custom / organization）。
+
+    組織共有 Pack は公開者・公開日時・変更内容・変更履歴（最新 20 件）を併せて返す。
+    """
+    summary: dict[str, object] = {
+        **pack.public_summary(),
+        "is_custom": True,
+        "scope": scope,
+        "pack_tier": "organization" if scope == "organization" else "custom",
+    }
+    if scope == "organization":
+        meta = metadata or {}
+        summary.update(
+            {
+                "published_by": str(meta.get("published_by", "")),
+                "published_at": str(meta.get("published_at", "")),
+                "changelog": str(meta.get("changelog", "")),
+                "change_history": [item for item in meta.get("change_history", []) if isinstance(item, dict)],
+            }
+        )
+    return summary
+
+
+def _record_summary(record: CustomPackRecord) -> dict[str, object]:
+    return _custom_pack_summary(record.pack, scope=record.scope, metadata=record.metadata)
+
+
+def _record_publish_fields(record: CustomPackRecord) -> dict[str, object]:
+    """保存・一覧応答の各項目に付ける公開範囲と（組織共有 Pack の）公開メタデータ。"""
+    fields: dict[str, object] = {"scope": record.scope}
+    if record.scope == "organization":
+        fields.update(
+            {
+                "published_by": str(record.metadata.get("published_by", "")),
+                "published_at": str(record.metadata.get("published_at", "")),
+                "changelog": str(record.metadata.get("changelog", "")),
+            }
+        )
+    return fields
 
 
 @router.get("/api/domains")
 async def get_domains(request: Request) -> dict[str, object]:
-    """利用可能な Domain Pack（内蔵＋所有者専用カスタム Pack）の公開メタデータ一覧と検証用モデル候補を返す。
+    """利用可能な Domain Pack（内蔵＋組織共有＋所有者専用カスタム Pack）の公開メタデータ一覧と検証用モデル候補を返す。
 
-    各 Pack の `pack_tier` は `primary`（重点パック）/ `template`（業種テンプレート）/ `custom`（利用者作成）。
+    各 Pack の `pack_tier` は `primary`（重点パック）/ `template`（業種テンプレート）/ `organization`（組織共有）/
+    `custom`（利用者作成）。組織共有 Pack（`org-*`）は Entra ID 認証済み利用者だけに返し、匿名 Cookie の利用者には返さない。
     """
     packs = list_domain_packs()
     summaries: list[dict[str, object]] = [{**pack.public_summary(), "is_custom": False} for pack in packs]
-    owner_id = _try_resolve_owner(request)
+    identity = _try_resolve_identity(request)
+    owner_id = identity["user_id"] if identity is not None else ""
+    if _is_delegated(identity):
+        try:
+            org_records = await asyncio.to_thread(list_org_pack_records_sync)
+            summaries.extend(_record_summary(record) for record in org_records)
+        except StorageUnavailableError:
+            pass
     if owner_id:
         try:
-            custom_packs = await asyncio.to_thread(list_custom_packs_sync, owner_id)
-            for cp in custom_packs:
-                summaries.append(_custom_pack_summary(cp))
+            custom_records = await asyncio.to_thread(list_custom_pack_records_sync, owner_id)
+            summaries.extend(_record_summary(record) for record in custom_records if not is_org_pack_id(record.pack.id))
         except StorageUnavailableError:
             pass
     return {
         "domains": summaries,
         "default_domain_id": packs[0].id if packs else "real_estate",
         "review_models": get_workbench_review_models(),
+        "can_manage_org_packs": is_pack_admin(identity),
     }
 
 
@@ -442,13 +553,145 @@ async def create_case(payload: CreateCaseRequest, request: Request) -> dict[str,
 async def _discard_created_case(case_id: str, owner_id: str, created_revision: int) -> None:
     """同じ要求で作成した下書き案件を後続処理の失敗時にベストエフォートで削除する（失敗しても元の例外を優先）。
 
-    削除は作成直後の revision（`created_revision`）の下書きに限る。並行する要求が既に審査・更新した案件（別 revision）は
-    この要求の下書きではないため削除せず、競合として記録するだけにする（他の要求の確定結果を巻き戻さない）。
+    削除は作成直後の revision（`created_revision`）の下書きに限る。並行する要求が既に審査・更新した案件（別 revision）・
+    承認者へ回付中の案件はこの要求の下書きではないため削除せず、競合として記録するだけにする（他の要求の確定結果を巻き戻さない）。
     """
     try:
         await delete_review_case(case_id, owner_id, expected_revision=created_revision)
     except (RevisionConflictError, StorageUnavailableError) as exc:
-        logger.warning("正本添付に失敗した下書き案件 %s の削除を見送りました（並行更新・保管ストア障害）: %s", case_id, exc)
+        logger.warning("後続処理に失敗した下書き案件 %s の削除を見送りました（並行更新・保管ストア障害）: %s", case_id, exc)
+
+
+# キャンセル後も完走させる補償削除タスク（イベントループは弱参照しか持たないため完了まで強参照を保持する）
+_PENDING_DRAFT_CLEANUPS: set[asyncio.Task[None]] = set()
+
+
+def _on_draft_cleanup_done(task: asyncio.Task[None]) -> None:
+    _PENDING_DRAFT_CLEANUPS.discard(task)
+    if not task.cancelled() and task.exception() is not None:
+        logger.warning("下書き案件の補償削除に失敗しました: %s", task.exception())
+
+
+async def _discard_created_case_shielded(case_id: str, owner_id: str, created_revision: int) -> None:
+    """下書きの補償削除を、要求のキャンセル（`asyncio.CancelledError`）に中断されない独立タスクとして実行する。
+
+    削除は `asyncio.shield` で待つため、待機中に要求が再度キャンセルされても削除タスク自体は最後まで実行される。
+    補償削除の失敗・待機の中断は呼び出し側が再送出する元の例外を隠さないよう、記録だけして握りつぶす。
+    """
+    cleanup = asyncio.ensure_future(_discard_created_case(case_id, owner_id, created_revision))
+    _PENDING_DRAFT_CLEANUPS.add(cleanup)
+    cleanup.add_done_callback(_on_draft_cleanup_done)
+    try:
+        await asyncio.shield(cleanup)
+    except BaseException as exc:  # 元の例外（キャンセルを含む）を呼び出し側で再送出するため、ここでは伝播させない
+        logger.warning("下書き案件 %s の補償削除の待機が中断されました（削除はバックグラウンドで継続）: %r", case_id, exc)
+
+
+_CASE_CREATION_ERRORS = (RevisionConflictError, ItemTooLargeError, ValueError, StorageUnavailableError)
+
+
+def _case_creation_http_error(exc: Exception) -> HTTPException:
+    """案件作成・審査の例外（`_CASE_CREATION_ERRORS`）を API の HTTP エラー（409 / 413 / 400 / 503）へ変換する。"""
+    if isinstance(exc, RevisionConflictError):
+        return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, ItemTooLargeError):
+        return HTTPException(status_code=413, detail=str(exc))
+    if isinstance(exc, ValueError):
+        return HTTPException(status_code=400, detail=str(exc))
+    return HTTPException(status_code=503, detail=str(exc))
+
+
+async def _create_case_from_office_bytes(
+    *,
+    owner_id: str,
+    domain_id: str,
+    title: str,
+    custom_regulations: str,
+    filename: str,
+    raw_bytes: bytes,
+    master_bytes: bytes | None = None,
+    master_name: str = "",
+    selected_master_row_index: int | None = None,
+    auto_review: bool = True,
+    enable_llm_review: bool = True,
+    enable_web_iq: bool = False,
+    review_model: str | None = None,
+    discard_on_review_failure: bool = False,
+) -> ReviewCase:
+    """取り込んだファイル（原本・正本）から案件を作成し審査する（アップロード API と 1 クリックサンプルで共通の経路）。
+
+    抽出・正本検証は案件作成前に行い、不正な正本で中途半端な案件を残さない。正本の添付に失敗した場合は、この要求で
+    作成した下書き案件だけを削除する。`discard_on_review_failure=True`（1 クリックサンプル）の場合は、正本添付・審査が
+    どの例外で失敗しても同様に下書きを削除する。HTTP エラーは呼び出し側と同じ規約（400 / 409 / 413 / 503）で送出する。
+    """
+    try:
+        extracted_doc, coverage = await extract_upload_with_coverage(filename or "document.txt", raw_bytes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    if master_bytes is not None:
+        try:
+            # 案件を作る前に正本の保管可否（保管ストアの上限）と内容を検証し、不正な正本で中途半端な案件を残さない
+            ensure_master_binary_storable(len(master_bytes))
+            # Pack の正本列突合ルールのキー列（「管理No」等）も識別キー列として扱う（未登録の Pack は案件作成時に 400）
+            pack = await asyncio.to_thread(resolve_pack_for_owner_sync, domain_id, owner_id)
+            table = await asyncio.to_thread(
+                parse_master_table, master_bytes, master_name, extra_key_columns=master_key_columns_for_pack(pack)
+            )
+            validate_selected_row_index(table, selected_master_row_index or None)
+        except ItemTooLargeError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from None
+        except StorageUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"正本ファイルの読込に失敗: {exc}") from None
+
+    try:
+        case = await create_review_case(
+            owner_id=owner_id,
+            domain_id=domain_id,
+            title=title or filename,
+            document=extracted_doc,
+            custom_regulations=custom_regulations,
+            source_filename=filename,
+            source_binary=raw_bytes,
+            coverage=coverage,
+        )
+        created = case
+        try:
+            if master_bytes is not None:
+                case = await attach_case_master_data(
+                    case_id=created.case_id,
+                    owner_id=owner_id,
+                    raw=master_bytes,
+                    filename=master_name,
+                    selected_master_row_index=selected_master_row_index,
+                    expected_revision=created.revision,
+                    rerun_review=auto_review,
+                    enable_llm_review=enable_llm_review,
+                    enable_web_iq=enable_web_iq,
+                    review_model=review_model,
+                )
+            elif auto_review:
+                case = await run_review_for_case(
+                    case.case_id,
+                    owner_id,
+                    enable_llm_review=enable_llm_review,
+                    enable_web_iq=enable_web_iq,
+                    review_model=review_model,
+                )
+        except BaseException as exc:
+            # 正本の添付に失敗した場合（サンプルでは審査の失敗・要求のキャンセルも）は、この要求で作成した下書き案件
+            # （作成直後の revision）だけを残さない（孤児の下書き防止。キャンセル中も補償削除を中断させない）
+            attach_failed = master_bytes is not None and isinstance(
+                exc, (ValueError, RevisionConflictError, StorageUnavailableError)
+            )
+            if attach_failed or discard_on_review_failure:
+                await _discard_created_case_shielded(created.case_id, owner_id, created.revision)
+            raise
+    except _CASE_CREATION_ERRORS as exc:
+        raise _case_creation_http_error(exc) from None
+    return case
 
 
 @router.post("/api/workbench/cases/upload", status_code=201)
@@ -477,25 +720,12 @@ async def upload_case(
     file_ext = PurePath(file.filename or "").suffix.lower()
     upload_limit = get_max_office_upload_bytes() if file_ext in PRESERVABLE_OFFICE_EXTENSIONS else MAX_UPLOAD_BYTES
     raw_bytes = await _read_upload_bounded(file, max_bytes=upload_limit)
-    try:
-        extracted_doc, coverage = await extract_upload_with_coverage(file.filename or "document.txt", raw_bytes)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from None
 
     master_bytes: bytes | None = None
     master_name = ""
     if master_file is not None and master_file.filename:
         master_bytes = await _read_upload_bounded(master_file, max_bytes=MAX_MASTER_UPLOAD_BYTES)
         master_name = master_file.filename
-        try:
-            # 案件を作る前に正本の保管可否（保管ストアの上限）と内容を検証し、不正な正本で中途半端な案件を残さない
-            ensure_master_binary_storable(len(master_bytes))
-            table = await asyncio.to_thread(parse_master_table, master_bytes, master_name)
-            validate_selected_row_index(table, selected_master_row_index or None)
-        except ItemTooLargeError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from None
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=f"正本ファイルの読込に失敗: {exc}") from None
 
     combined_reg = (custom_regulations or "").strip()
     if regulation_file is not None and regulation_file.filename:
@@ -510,53 +740,106 @@ async def upload_case(
             raise HTTPException(status_code=400, detail=f"規程ファイルの読込に失敗: {exc}") from None
         combined_reg = f"{combined_reg}\n\n{extracted_reg}".strip() if combined_reg else extracted_reg
 
-    try:
-        case = await create_review_case(
-            owner_id=owner_id,
-            domain_id=domain_id,
-            title=title or (file.filename or ""),
-            document=extracted_doc,
-            custom_regulations=combined_reg,
-            source_filename=file.filename or "",
-            source_binary=raw_bytes,
-            coverage=coverage,
-        )
-        if master_bytes is not None:
-            created = case
-            try:
-                case = await attach_case_master_data(
-                    case_id=created.case_id,
-                    owner_id=owner_id,
-                    raw=master_bytes,
-                    filename=master_name,
-                    selected_master_row_index=selected_master_row_index,
-                    expected_revision=created.revision,
-                    rerun_review=auto_review,
-                    enable_llm_review=enable_llm_review,
-                    enable_web_iq=enable_web_iq,
-                    review_model=review_model.strip() or None,
-                )
-            except (ValueError, RevisionConflictError, StorageUnavailableError):
-                # 正本の添付に失敗した場合は、この要求で作成した下書き案件（作成直後の revision）だけを残さない（孤児の下書き防止）
-                await _discard_created_case(created.case_id, owner_id, created.revision)
-                raise
-        elif auto_review:
-            case = await run_review_for_case(
-                case.case_id,
-                owner_id,
-                enable_llm_review=enable_llm_review,
-                enable_web_iq=enable_web_iq,
-                review_model=review_model.strip() or None,
-            )
-    except RevisionConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from None
-    except ItemTooLargeError as exc:
-        raise HTTPException(status_code=413, detail=str(exc)) from None
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from None
-    except StorageUnavailableError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from None
+    case = await _create_case_from_office_bytes(
+        owner_id=owner_id,
+        domain_id=domain_id,
+        title=title,
+        custom_regulations=combined_reg,
+        filename=file.filename or "",
+        raw_bytes=raw_bytes,
+        master_bytes=master_bytes,
+        master_name=master_name,
+        selected_master_row_index=selected_master_row_index,
+        auto_review=auto_review,
+        enable_llm_review=enable_llm_review,
+        enable_web_iq=enable_web_iq,
+        review_model=review_model.strip() or None,
+    )
     return {"case": case.public_dict()}
+
+
+# 「サンプルで体験」で実アップロード経路と同じコードで取り込む同梱 Office サンプル（Domain Pack ID → 原本 .docx, 正本 .xlsx）
+_WORKBENCH_SAMPLES_DIR = Path(__file__).resolve().parents[2] / "data" / "workbench_samples"
+_OFFICE_SAMPLE_BUNDLES: dict[str, tuple[str, str | None]] = {
+    "real_estate": ("sample_brochure_draft.docx", "sample_property_master.xlsx"),
+    "legal_regulatory": ("sample_terms_draft.docx", None),
+}
+
+
+def _load_office_sample_bundle(domain_id: str) -> tuple[str, bytes, str, bytes | None] | None:
+    """許可リストの Domain Pack に同梱した Office サンプル（原本・正本）を読み込む（未同梱・読込失敗は None）。"""
+    bundle = _OFFICE_SAMPLE_BUNDLES.get(domain_id)
+    if bundle is None:
+        return None
+    docx_name, master_name = bundle
+    sample_dir = _WORKBENCH_SAMPLES_DIR / domain_id
+    try:
+        docx_bytes = (sample_dir / docx_name).read_bytes()
+        master_bytes = (sample_dir / master_name).read_bytes() if master_name else None
+    except OSError as exc:
+        logger.warning("同梱 Office サンプル（%s）を読み込めないためテキストサンプルで作成します: %s", domain_id, exc)
+        return None
+    return docx_name, docx_bytes, master_name or "", master_bytes
+
+
+@router.post("/api/workbench/cases/sample", status_code=201)
+@limiter.limit("30/minute")
+async def create_sample_case(payload: CreateSampleCaseRequest, request: Request) -> dict[str, object]:
+    """「サンプルで体験」: Pack 同梱のサンプルで案件を作成して即時審査する。
+
+    重点パック（不動産広告・法令/規程/約款）は同梱の Word 原本（不動産は物件台帳 .xlsx も）をアップロード API と
+    同じ経路で取り込み、原本書式維持・Word 変更履歴出力・正本突合まで 1 回で完走させる。それ以外の Pack は
+    Pack のサンプル原稿・持ち込み規程から作成する。
+    """
+    identity = _resolve_identity(request)
+    owner_id = identity["user_id"]
+    model = (payload.review_model or "").strip() or None
+    if model:
+        try:
+            resolve_model_deployment(model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+    pack = await _resolve_pack_for_request(payload.domain_id, owner_id, include_org_packs=_is_delegated(identity))
+    bundle = _load_office_sample_bundle(pack.id) if get_domain_pack(pack.id) is not None else None
+    if bundle is not None:
+        docx_name, docx_bytes, master_name, master_bytes = bundle
+        case = await _create_case_from_office_bytes(
+            owner_id=owner_id,
+            domain_id=pack.id,
+            title=pack.sample_title,
+            custom_regulations=pack.sample_custom_regulation,
+            filename=docx_name,
+            raw_bytes=docx_bytes,
+            master_bytes=master_bytes,
+            master_name=master_name,
+            enable_llm_review=payload.enable_llm_review,
+            review_model=model,
+            discard_on_review_failure=True,
+        )
+        return {"case": case.public_dict(), "used_office_sample": True, "used_master_sample": master_bytes is not None}
+
+    try:
+        created = await create_review_case(
+            owner_id=owner_id,
+            domain_id=pack.id,
+            title=pack.sample_title,
+            document=pack.sample_document,
+            custom_regulations=pack.sample_custom_regulation,
+        )
+        try:
+            case = await run_review_for_case(
+                created.case_id,
+                owner_id,
+                enable_llm_review=payload.enable_llm_review,
+                review_model=model,
+            )
+        except BaseException:
+            # 審査に失敗した・要求がキャンセルされたサンプル案件（作成直後の revision の下書き）は残さない
+            await _discard_created_case_shielded(created.case_id, owner_id, created.revision)
+            raise
+    except _CASE_CREATION_ERRORS as exc:
+        raise _case_creation_http_error(exc) from None
+    return {"case": case.public_dict(), "used_office_sample": False, "used_master_sample": False}
 
 
 @router.get("/api/workbench/cases/{case_id}")
@@ -1088,10 +1371,18 @@ async def verify_artifact_endpoint(case_id: str, request: Request, file: UploadF
     return verify_case_artifact(case, raw)
 
 
-async def _resolve_pack_for_request(domain_id: str, owner_id: str) -> DomainPack:
-    """内蔵または所有者所有のカスタム Domain Pack を解決し、存在しなければ 400 を送出する。"""
+async def _resolve_pack_for_request(domain_id: str, owner_id: str, *, include_org_packs: bool = False) -> DomainPack:
+    """内蔵・組織共有（Entra ID 認証済みのみ）・所有者所有のカスタム Domain Pack を解決し、存在しなければ 400 を送出する。
+
+    `org-` ID は組織共有ストアだけの予約名前空間のため、Entra ID 認証済みでない呼び出し元には内蔵・overlay・個人 Pack を
+    探さずに 400 を返す。
+    """
+    if is_org_pack_id(domain_id) and not include_org_packs:
+        raise HTTPException(status_code=400, detail=f"未登録の Domain Pack です: {domain_id}")
     try:
-        pack = await asyncio.to_thread(resolve_pack_for_owner_sync, domain_id, owner_id)
+        pack = await asyncio.to_thread(
+            resolve_pack_for_owner_sync, domain_id, owner_id, include_org_packs=include_org_packs
+        )
     except StorageUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
     if pack is None:
@@ -1103,8 +1394,9 @@ async def _resolve_pack_for_request(domain_id: str, owner_id: str) -> DomainPack
 @limiter.limit("20/minute")
 async def run_benchmark_endpoint(payload: BenchmarkRequest, request: Request) -> dict[str, object]:
     """過去審査案件（ゴールデンまたはカスタム）に対する再現率・適合率・誤指摘率を計測する。"""
-    owner_id = _resolve_owner(request)
-    pack = await _resolve_pack_for_request(payload.domain_id, owner_id)
+    identity = _resolve_identity(request)
+    owner_id = identity["user_id"]
+    pack = await _resolve_pack_for_request(payload.domain_id, owner_id, include_org_packs=_is_delegated(identity))
     pack_override = None if get_domain_pack(payload.domain_id) is not None else pack
     try:
         report = await asyncio.to_thread(
@@ -1126,8 +1418,8 @@ async def download_benchmark_template_endpoint(
     domain_id: str = Query(..., min_length=1, max_length=40),
 ) -> Response:
     """顧客の過去審査案件を一括入力するための PoC 評価 Excel テンプレートを返す。"""
-    owner_id = _resolve_owner(request)
-    pack = await _resolve_pack_for_request(domain_id, owner_id)
+    identity = _resolve_identity(request)
+    pack = await _resolve_pack_for_request(domain_id, identity["user_id"], include_org_packs=_is_delegated(identity))
     xlsx_bytes = await asyncio.to_thread(generate_benchmark_template_xlsx, pack)
     return Response(
         content=xlsx_bytes,
@@ -1144,8 +1436,9 @@ async def import_benchmark_xlsx_endpoint(
     file: UploadFile = File(...),
 ) -> dict[str, object]:
     """Excel (.xlsx) の顧客過去案件一覧を取り込み、即時ベンチマーク結果を返す。"""
-    owner_id = _resolve_owner(request)
-    pack = await _resolve_pack_for_request(domain_id, owner_id)
+    identity = _resolve_identity(request)
+    owner_id = identity["user_id"]
+    pack = await _resolve_pack_for_request(domain_id, owner_id, include_org_packs=_is_delegated(identity))
     pack_override = None if get_domain_pack(domain_id) is not None else pack
     raw_bytes = await _read_upload_bounded(file)
     try:
@@ -1170,7 +1463,9 @@ async def import_benchmark_xlsx_endpoint(
 @limiter.limit("20/minute")
 async def export_benchmark_report_endpoint(payload: BenchmarkReportRequest, request: Request) -> Response:
     """PoC 評価結果から稟議・経営報告用の PowerPoint (.pptx) または Word (.docx) レポートを生成する。"""
-    owner_id = _resolve_owner(request)
+    identity = _resolve_identity(request)
+    owner_id = identity["user_id"]
+    include_org = _is_delegated(identity)
     run_id = (payload.evaluation_run_id or "").strip()
     if run_id:
         # 評価後にカスタム Pack が削除・改版されても、有効なスナップショットは評価時点の Pack で出力できる
@@ -1188,12 +1483,14 @@ async def export_benchmark_report_endpoint(payload: BenchmarkReportRequest, requ
             )
         pack_for_report = snapshot_pack
         if pack_for_report is None:
-            live_pack = await asyncio.to_thread(resolve_pack_for_owner_sync, payload.domain_id, owner_id)
+            live_pack = await asyncio.to_thread(
+                resolve_pack_for_owner_sync, payload.domain_id, owner_id, include_org_packs=include_org
+            )
             if live_pack is not None and live_pack.version == report.pack_version:
                 pack_for_report = live_pack
         stem = f"poc-report-{report.domain_id}"
     else:
-        pack = await _resolve_pack_for_request(payload.domain_id, owner_id)
+        pack = await _resolve_pack_for_request(payload.domain_id, owner_id, include_org_packs=include_org)
         pack_override = None if get_domain_pack(payload.domain_id) is not None else pack
         try:
             report = await asyncio.to_thread(
@@ -1233,6 +1530,52 @@ async def export_benchmark_report_endpoint(payload: BenchmarkReportRequest, requ
         media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
         headers={"Content-Disposition": _build_content_disposition(stem, "pptx")},
     )
+
+
+# ---------------------------------------------------------------------------
+# 実 Word 赤入れギャップ診断（docx_redline_gap: customer_poc の PoC 合否ゲートとは独立）
+# ---------------------------------------------------------------------------
+
+
+@router.post("/api/workbench/benchmarks/extract-docx-ground-truth")
+@limiter.limit("20/minute")
+async def extract_docx_ground_truth_endpoint(request: Request, file: UploadFile = File(...)) -> dict[str, object]:
+    """法務の赤入れ済み .docx（変更履歴・コメント）から赤入れ前の原本と正解スパン候補を抽出する（保存はしない）。"""
+    _resolve_owner(request)
+    raw = await _read_upload_bounded(file, max_bytes=MAX_REDLINE_DOCX_BYTES)
+    try:
+        result = await asyncio.to_thread(extract_docx_redline_ground_truth, raw, file.filename or "")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return result.model_dump()
+
+
+@router.post("/api/workbench/benchmarks/docx-gap-analysis")
+@limiter.limit("20/minute")
+async def docx_gap_analysis_endpoint(payload: DocxGapAnalysisRequest, request: Request) -> dict[str, object]:
+    """正解スパンと審査指摘（Layer 1、`include_llm=true` で Layer 2 も）を位置一致で突合したギャップ診断を返す。"""
+    identity = _resolve_identity(request)
+    model = (payload.review_model or "").strip() or None
+    if model:
+        try:
+            resolve_model_deployment(model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+    pack = await _resolve_pack_for_request(payload.domain_id, identity["user_id"], include_org_packs=_is_delegated(identity))
+    pack_override = None if get_domain_pack(pack.id) is not None else pack
+    try:
+        report = await run_docx_redline_gap_analysis(
+            pack.id,
+            payload.original_document,
+            payload.spans,
+            filename=payload.filename,
+            include_llm=payload.include_llm,
+            review_model=model,
+            pack_override=pack_override,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return report.model_dump()
 
 
 # ---------------------------------------------------------------------------
@@ -1316,44 +1659,102 @@ async def preview_pack_studio_draft_endpoint(payload: PackStudioPreviewRequest, 
     return {"preview": preview.model_dump()}
 
 
+@router.post("/api/workbench/pack-studio/compile-rule")
+@limiter.limit("120/minute")
+async def compile_pack_studio_rule_endpoint(payload: StructuredRuleInput, request: Request) -> dict[str, object]:
+    """業務フォームの入力（禁止表現・必須記載・数値上限・正本突合列・AI 文脈観点）を ReDoS 安全なルールへ決定的に変換する。"""
+    _resolve_owner(request)
+    free_text = "\n".join(
+        part for part in (payload.guideline_text, payload.guidance, payload.master_key_column, payload.master_target_column) if part
+    )
+    if free_text and not (await check_prompt_shield(free_text)).is_safe:
+        raise HTTPException(
+            status_code=400,
+            detail="入力に AI への指示上書きと判定される表現が含まれるためルールを作成できません。判断観点を業務の言葉で記載してください。",
+        )
+    try:
+        return compile_structured_rule(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
 @router.get("/api/workbench/pack-studio/packs")
 @limiter.limit("120/minute")
 async def list_custom_packs_endpoint(request: Request) -> dict[str, object]:
-    """現在の利用者が作成したカスタム Domain Pack 一覧（編集用ドラフト付き）を返す。"""
-    owner_id = _resolve_owner(request)
+    """現在の利用者の個人カスタム Pack と（Entra ID 認証済みの場合）組織共有 Pack を編集用ドラフト付きで返す。"""
+    identity = _resolve_identity(request)
     try:
-        packs = await asyncio.to_thread(list_custom_packs_sync, owner_id)
+        records = list(await asyncio.to_thread(list_custom_pack_records_sync, identity["user_id"]))
+        if _is_delegated(identity):
+            records = [*await asyncio.to_thread(list_org_pack_records_sync), *records]
     except StorageUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
     return {
         "packs": [
             {
-                "summary": _custom_pack_summary(pack),
-                "draft": pack_to_draft(pack).model_dump(),
+                "summary": _record_summary(record),
+                "draft": pack_to_draft(record.pack).model_dump(),
+                **_record_publish_fields(record),
             }
-            for pack in packs
-        ]
+            for record in records
+            if record.scope == "organization" or not is_org_pack_id(record.pack.id)
+        ],
+        "can_manage_org_packs": is_pack_admin(identity),
     }
+
+
+def _org_admin_required() -> HTTPException:
+    return HTTPException(
+        status_code=403,
+        detail="ORG_PACK_ADMIN_REQUIRED: 組織共有 Pack の公開・更新・削除は Entra ID で認証した Pack 管理者だけが実行できます。",
+    )
 
 
 @router.post("/api/workbench/pack-studio/packs", status_code=201)
 @limiter.limit("30/minute")
 async def save_custom_pack_endpoint(payload: PackStudioSaveRequest, request: Request) -> dict[str, object]:
-    """検証済みカスタム Domain Pack を所有者分離ストアへ原子的に公開保存する（更新は expected_version 必須）。"""
-    owner_id = _resolve_owner(request)
+    """検証済みカスタム Domain Pack を原子的に公開保存する（更新は expected_version 必須）。
+
+    - `scope="private"`（既定）: 呼び出し元の所有者分離ストアへ保存（`org-` 付き ID は 400）
+    - `scope="organization"`: Entra ID 認証済み Pack 管理者だけが `org-` 付き ID で組織共有 Pack として公開（他は 403 / 400）
+    """
+    identity = _resolve_identity(request)
+    owner_id = identity["user_id"]
+    organization = payload.scope == "organization"
+    if organization and not is_pack_admin(identity):
+        raise _org_admin_required()
+    if organization and not is_org_pack_id(payload.draft.id):
+        raise HTTPException(
+            status_code=400, detail=f"組織共有 Pack の ID は「{ORG_PACK_ID_PREFIX}」で始めてください（例: org-real-estate-2026）。"
+        )
+    if not organization and is_org_pack_id(payload.draft.id):
+        raise HTTPException(
+            status_code=400,
+            detail=f"「{ORG_PACK_ID_PREFIX}」で始まる Pack ID は組織共有 Pack 専用です。個人 Pack には別の ID を指定してください。",
+        )
     try:
-        existing = await asyncio.to_thread(get_custom_pack_sync, owner_id, payload.draft.id)
-        pack = finalize_custom_pack(
-            payload.draft,
-            existing_pack=existing,
-            expected_version=payload.expected_version,
-        )
-        saved = await asyncio.to_thread(
-            save_custom_pack_sync,
-            owner_id,
-            pack,
-            expected_version=payload.expected_version,
-        )
+        if organization:
+            existing_record = await asyncio.to_thread(get_org_pack_record_sync, payload.draft.id)
+            pack = finalize_custom_pack(
+                payload.draft,
+                existing_pack=existing_record.pack if existing_record is not None else None,
+                expected_version=payload.expected_version,
+            )
+            record = await asyncio.to_thread(
+                lambda: save_org_pack_sync(
+                    pack,
+                    expected_version=payload.expected_version,
+                    published_by=_publisher_name(identity),
+                    changelog=payload.changelog,
+                )
+            )
+        else:
+            existing = await asyncio.to_thread(get_custom_pack_sync, owner_id, payload.draft.id)
+            pack = finalize_custom_pack(payload.draft, existing_pack=existing, expected_version=payload.expected_version)
+            saved = await asyncio.to_thread(
+                lambda: save_custom_pack_sync(owner_id, pack, expected_version=payload.expected_version)
+            )
+            record = CustomPackRecord(pack=saved, scope="private")
     except PackVersionConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
     except ValueError as exc:
@@ -1361,18 +1762,23 @@ async def save_custom_pack_endpoint(payload: PackStudioSaveRequest, request: Req
     except StorageUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
     return {
-        "pack": _custom_pack_summary(saved),
-        "draft": pack_to_draft(saved).model_dump(),
+        "pack": _record_summary(record),
+        "draft": pack_to_draft(record.pack).model_dump(),
+        **_record_publish_fields(record),
     }
 
 
 @router.get("/api/workbench/pack-studio/packs/{pack_id}/export")
 @limiter.limit("60/minute")
 async def export_custom_pack_json_endpoint(pack_id: str, request: Request) -> Response:
-    """所有するカスタム Pack を DOMAIN_PACKS_PATH overlay 互換 JSON としてダウンロードする。"""
-    owner_id = _resolve_owner(request)
+    """所有するカスタム Pack（Entra ID 認証済みなら組織共有 Pack も）を DOMAIN_PACKS_PATH overlay 互換 JSON で返す。"""
+    identity = _resolve_identity(request)
     try:
-        pack = await asyncio.to_thread(get_custom_pack_sync, owner_id, pack_id)
+        if is_org_pack_id(pack_id):
+            record = await asyncio.to_thread(get_org_pack_record_sync, pack_id) if _is_delegated(identity) else None
+            pack = record.pack if record is not None else None
+        else:
+            pack = await asyncio.to_thread(get_custom_pack_sync, identity["user_id"], pack_id)
     except StorageUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
     if pack is None:
@@ -1387,16 +1793,37 @@ async def export_custom_pack_json_endpoint(pack_id: str, request: Request) -> Re
 
 @router.delete("/api/workbench/pack-studio/packs/{pack_id}")
 @limiter.limit("30/minute")
-async def delete_custom_pack_endpoint(pack_id: str, request: Request) -> dict[str, object]:
-    """所有するカスタム Domain Pack を完全削除する。"""
-    owner_id = _resolve_owner(request)
+async def delete_custom_pack_endpoint(
+    pack_id: str,
+    request: Request,
+    scope: Literal["private", "organization"] | None = Query(default=None),
+) -> dict[str, object]:
+    """所有するカスタム Domain Pack を完全削除する（`org-` 付き組織共有 Pack は Entra ID 認証済み Pack 管理者のみ）。
+
+    `scope` を明示した場合は ID の名前空間と一致しなければ 400（`scope=private` の `org-*`・`scope=organization` の非 `org-*`）。
+    """
+    identity = _resolve_identity(request)
+    org_id = is_org_pack_id(pack_id)
+    if scope == "private" and org_id:
+        raise HTTPException(
+            status_code=400,
+            detail=f"「{ORG_PACK_ID_PREFIX}」で始まる Pack ID は組織共有 Pack 専用です（scope=private とは両立しません）。",
+        )
+    if scope == "organization" and not org_id:
+        raise HTTPException(status_code=400, detail=f"組織共有 Pack の ID は「{ORG_PACK_ID_PREFIX}」で始まります。")
+    organization = org_id
+    if organization and not is_pack_admin(identity):
+        raise _org_admin_required()
     try:
-        deleted = await asyncio.to_thread(delete_custom_pack_sync, owner_id, pack_id)
+        if organization:
+            deleted = await asyncio.to_thread(delete_org_pack_sync, pack_id)
+        else:
+            deleted = await asyncio.to_thread(delete_custom_pack_sync, identity["user_id"], pack_id)
     except StorageUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
     if not deleted:
         raise HTTPException(status_code=404, detail="指定されたカスタム Pack が見つかりません。")
-    return {"deleted": True, "pack_id": pack_id}
+    return {"deleted": True, "pack_id": pack_id, "scope": "organization" if organization else "private"}
 
 
 _REVISION_HEADER = "X-Workbench-Case-Revision"

@@ -63,34 +63,37 @@ class TestPhase3PackRegistry:
         assert [p.id for p in list_domain_packs()] == _EXPECTED_ORDER
 
     @pytest.mark.parametrize(
-        ("domain_id", "rule_ids", "required_ids", "accent"),
+        ("domain_id", "version", "rule_ids", "required_ids", "accent"),
         [
             (
                 "insurance_fin",
+                "1.0.1",
                 ["INS-001", "INS-002", "INS-003", "INS-004", "INS-005"],
                 ["INS-REQ-001", "INS-REQ-002", "INS-REQ-003"],
                 "#7c3aed",
             ),
             (
                 "real_estate",
-                ["RE-001", "RE-002", "RE-003", "RE-004"],
-                ["RE-REQ-001", "RE-REQ-002", "RE-REQ-003"],
+                "2.0.0",
+                [f"RE-{i:03d}" for i in range(1, 21)],
+                [f"RE-REQ-{i:03d}" for i in range(1, 7)],
                 "#047857",
             ),
             (
                 "legal_regulatory",
-                ["LEG-001", "LEG-002", "LEG-003", "LEG-004", "LEG-005", "LEG-006", "LEG-007"],
-                ["LEG-REQ-001", "LEG-REQ-002", "LEG-REQ-003"],
+                "2.0.0",
+                [f"LEG-{i:03d}" for i in range(1, 16)],
+                [f"LEG-REQ-{i:03d}" for i in range(1, 6)],
                 "#4f46e5",
             ),
         ],
     )
     def test_new_pack_rule_catalog(
-        self, domain_id: str, rule_ids: list[str], required_ids: list[str], accent: str
+        self, domain_id: str, version: str, rule_ids: list[str], required_ids: list[str], accent: str
     ) -> None:
         pack = get_domain_pack(domain_id)
         assert pack is not None
-        assert pack.version == "1.0.0"
+        assert pack.version == version
         assert pack.accent_color == accent
         assert pack.knowledge_base_name == "regulations-kb"
         assert [r.rule_id for r in pack.rules] == rule_ids
@@ -118,7 +121,10 @@ class TestPhase3PackRegistry:
             "RE-001",
             "RE-002",
             "RE-004",
+            "RE-011",
             "RE-REQ-003",
+            "RE-REQ-005",
+            "RE-REQ-006",
             "RE-CALC-WALK",
             "RE-CALC-AREA",
         }
@@ -138,9 +144,13 @@ class TestPhase3PackRegistry:
             "LEG-005",
             "LEG-006",
             "LEG-007",
+            "LEG-010",
+            "LEG-014",
             "LEG-REQ-001",
             "LEG-REQ-002",
             "LEG-REQ-003",
+            "LEG-REQ-004",
+            "LEG-REQ-005",
         }
         with_byod = _detected_rule_ids(pack.id, pack.sample_document, pack.sample_custom_regulation)
         assert {"BYOD-PROHIBITED", "BYOD-REQUIRED-TERM"} <= with_byod
@@ -235,6 +245,14 @@ class TestLegalRegulatoryPrecision:
             "LEG-005": [],
             "LEG-006": [("412AC0000000061", "10")],
             "LEG-007": [("415AC0000000057", "27")],
+            "LEG-008": [("412AC0000000061", "8_2")],
+            "LEG-009": [("412AC0000000061", "9")],
+            "LEG-010": [("415AC0000000057", "28")],
+            "LEG-011": [("412AC0000000061", "10")],
+            "LEG-012": [],
+            "LEG-013": [("323AC0000000025", None)],
+            "LEG-014": [("351AC0000000057", "12_6"), ("412AC0000000061", "10")],
+            "LEG-015": [("412AC0000000061", "10")],
         }
         leg005 = next(r for r in pack.rules if r.rule_id == "LEG-005")
         assert "公益通報者保護法" not in leg005.citation and "不正競争防止法" not in leg005.citation
@@ -393,21 +411,25 @@ class TestCalculatorDispatch:
 
 
 class TestGoldenCases:
-    def test_golden_cases_cover_seven_domains_with_five_cases_each(self) -> None:
+    def test_golden_cases_cover_seven_domains_with_violation_and_clean_controls(self) -> None:
         raw = json.loads(_GOLDEN_PATH.read_text(encoding="utf-8"))
         assert set(raw) == set(_EXPECTED_ORDER)
-        assert sum(len(cases) for cases in raw.values()) == 35
         for domain_id, cases in raw.items():
-            assert len(cases) == 5, domain_id
-            assert sum(1 for c in cases if c["is_clean_control"]) == 1, domain_id
+            assert len(cases) >= 5, domain_id
+            assert sum(1 for c in cases if c["is_clean_control"]) >= 1, domain_id
+            assert len({c["case_id"] for c in cases}) == len(cases), domain_id
             assert all(c["expected_rule_ids"] == [] for c in cases if c["is_clean_control"])
+        # v2.0.0 の重点パックと誤検知修正したテンプレートは、否定形・条件付き表記の正常対照を複数持つ
+        for domain_id in ("real_estate", "legal_regulatory", "insurance_fin", "travel", "proposal_review"):
+            assert sum(1 for c in raw[domain_id] if c["is_clean_control"]) >= 2, domain_id
 
-    def test_legal_golden_cases_cover_every_rule_and_required_item(self) -> None:
+    @pytest.mark.parametrize("domain_id", ["real_estate", "legal_regulatory"])
+    def test_primary_golden_cases_cover_every_rule_and_required_item(self, domain_id: str) -> None:
         raw = json.loads(_GOLDEN_PATH.read_text(encoding="utf-8"))
-        pack = get_domain_pack("legal_regulatory")
+        pack = get_domain_pack(domain_id)
         assert pack is not None
-        covered = {rule_id for case in raw["legal_regulatory"] for rule_id in case["expected_rule_ids"]}
-        assert covered == {r.rule_id for r in pack.rules} | {r.rule_id for r in pack.required_items}
+        covered = {rule_id for case in raw[domain_id] for rule_id in case["expected_rule_ids"]}
+        assert {r.rule_id for r in pack.rules} | {r.rule_id for r in pack.required_items} <= covered
 
     @pytest.mark.parametrize("domain_id", ["insurance_fin", "real_estate", "legal_regulatory"])
     def test_new_golden_cases_match_deterministic_and_calculated_findings(self, domain_id: str) -> None:
@@ -578,10 +600,10 @@ class TestContextualRequiredFields:
 
 @pytest.mark.parametrize("domain_id", _EXPECTED_ORDER)
 def test_golden_benchmark_is_perfect_for_every_pack(domain_id: str) -> None:
-    from src.workbench_benchmark import run_benchmark_for_domain
+    from src.workbench_benchmark import load_golden_benchmark_cases, run_benchmark_for_domain
 
     report = run_benchmark_for_domain(domain_id)
-    assert report.total_cases == 5
+    assert report.total_cases == len(load_golden_benchmark_cases(domain_id)) >= 5
     assert report.recall == 1.0
     assert report.precision == 1.0
     assert report.false_positive_rate == 0.0

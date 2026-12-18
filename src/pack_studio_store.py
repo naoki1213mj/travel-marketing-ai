@@ -18,29 +18,98 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import sqlite3
 from contextlib import closing
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import ValidationError
 
 from src import workbench_store
-from src.domain_packs import DomainPack
+from src.config import get_settings
+from src.domain_packs import ORG_PACK_ID_PREFIX, DomainPack
 from src.pack_studio import BUILTIN_PACK_IDS, PackVersionConflictError, ensure_pack_regexes_safe, pack_version_conflict
+from src.request_identity import RequestIdentity
 from src.workbench_store import ItemTooLargeError, StorageUnavailableError, StoreConflictError
 
 logger = logging.getLogger(__name__)
 
 MAX_CUSTOM_PACKS_PER_OWNER = 20
+MAX_ORG_PACKS = 50
+MAX_PACK_CHANGE_HISTORY = 20
+MAX_CHANGELOG_CHARS = 500
+# 組織共有 Pack の保管用の固定所有者 ID（利用者の所有者 ID は user- / anon- 接頭辞のため衝突しない）
+ORG_SHARED_OWNER_ID = "__org__"
+PACK_ADMIN_ROLE = "Workbench.PackAdmin"
+_PACK_ADMIN_OIDS_ENV = "WORKBENCH_PACK_ADMIN_OIDS"
 _COSMOS_DOC_TYPE = "workbench_custom_pack"
 _COSMOS_ID_PREFIX = "wb-pack-"
 _PACK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,39}$")
 
+PackScope = Literal["private", "organization"]
+
 
 class CustomPackLimitError(ValueError):
     """所有者ごとのカスタム Pack 保存上限を超えたときのエラー。"""
+
+
+@dataclass(frozen=True, slots=True)
+class CustomPackRecord:
+    """保存済みカスタム Pack と公開範囲・公開メタデータ（組織共有 Pack の公開者・公開日時・変更履歴）。"""
+
+    pack: DomainPack
+    scope: PackScope
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+def is_org_pack_id(pack_id: str) -> bool:
+    """組織共有 Pack の ID 名前空間（`org-` 接頭辞）かを返す。"""
+    return (pack_id or "").strip().lower().startswith(ORG_PACK_ID_PREFIX)
+
+
+def _audience_matches_app(audience: str, client_id: str) -> bool:
+    """アクセストークンの `aud` がこのアプリ（`ENTRA_CLIENT_ID`）宛てかを返す。"""
+    normalized = (audience or "").strip().lower()
+    expected = client_id.strip().lower()
+    return bool(normalized) and normalized in {expected, f"api://{expected}"}
+
+
+def is_pack_admin(identity: RequestIdentity | None) -> bool:
+    """組織共有 Pack を公開・更新・削除できる Entra ID 認証済みの管理者かを返す（前提が構成・検証できない場合は拒否）。
+
+    次のすべてを満たす場合だけ True（匿名・信頼境界外のトークン・不正/期限切れの `exp` は identity 解決時点で匿名扱い）。
+
+    1. Entra ID 認証済み（`auth_mode == "delegated"`）で `oid` / `tid` があり、`exp` claim が有効（`exp_valid`）。
+       `exp` のないトークンでは管理者にしない
+    2. `ENTRA_TENANT_ID` が構成済みで `tid` がそのテナントと一致する（未構成なら誰も管理者にしない）。`iss` claim がある場合は
+       Microsoft Entra ID の正規発行者 URL と完全一致する（`iss_valid`）
+    3. `oid` が `WORKBENCH_PACK_ADMIN_OIDS`（カンマ区切り）に含まれる、またはアプリロール `Workbench.PackAdmin` を持つ。
+       アプリロールは `ENTRA_CLIENT_ID` が構成済みで、トークンの `aud` がこのアプリ（`<client_id>` / `api://<client_id>`）宛ての
+       場合だけ信頼する（別アプリ宛てトークンの同名ロールで管理者権限を得る audience 混同を防ぐ）
+    """
+    if not identity or identity.get("auth_mode") != "delegated":
+        return False
+    oid = (identity.get("oid") or "").strip().lower()
+    tid = (identity.get("tid") or "").strip().lower()
+    if not oid or not tid or identity.get("exp_valid") is not True:
+        return False
+    settings = get_settings()
+    expected_tenant = str(settings.get("entra_tenant_id", "") or "").strip().lower()
+    if not expected_tenant or tid != expected_tenant:
+        return False
+    if identity.get("iss") and identity.get("iss_valid") is not True:
+        return False
+    admin_oids = {item.strip().lower() for item in os.environ.get(_PACK_ADMIN_OIDS_ENV, "").split(",") if item.strip()}
+    if oid in admin_oids:
+        return True
+    roles = identity.get("roles")
+    if not isinstance(roles, list) or not all(isinstance(role, str) for role in roles) or PACK_ADMIN_ROLE not in roles:
+        return False
+    client_id = str(settings.get("entra_client_id", "") or "").strip()
+    return bool(client_id) and _audience_matches_app(str(identity.get("aud") or ""), client_id)
 
 
 def _require_owner(owner_id: str) -> str:
@@ -58,10 +127,28 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _limit_error() -> CustomPackLimitError:
+def _limit_for_owner(owner: str) -> int:
+    return MAX_ORG_PACKS if owner == ORG_SHARED_OWNER_ID else MAX_CUSTOM_PACKS_PER_OWNER
+
+
+def _limit_error(owner: str = "") -> CustomPackLimitError:
+    if owner == ORG_SHARED_OWNER_ID:
+        return CustomPackLimitError(f"組織共有 Pack は {MAX_ORG_PACKS} 件まで保存できます。不要な組織共有 Pack を削除してください。")
     return CustomPackLimitError(
         f"カスタム Pack は 1 ユーザーあたり {MAX_CUSTOM_PACKS_PER_OWNER} 件まで保存できます。不要な Pack を削除してください。"
     )
+
+
+def _parse_meta(raw: object) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def _parse_pack(raw_json: object, *, source: str) -> DomainPack | None:
@@ -91,17 +178,33 @@ def _connect_sqlite() -> sqlite3.Connection:
             version TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             payload_json TEXT NOT NULL,
+            meta_json TEXT NOT NULL DEFAULT '{}',
             PRIMARY KEY (owner_id, pack_id)
         )
         """
     )
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(workbench_custom_packs)").fetchall()}
+    if "meta_json" not in columns:
+        # Phase 7C 以前に作成したテーブルへ公開メタデータ列を追加する（並行接続の重複追加は無視）
+        try:
+            conn.execute("ALTER TABLE workbench_custom_packs ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_wb_custom_packs_owner_updated ON workbench_custom_packs (owner_id, updated_at DESC)"
     )
     return conn
 
 
-def _save_sqlite(owner: str, pack: DomainPack, payload: str, updated_at: str, expected_version: str | None) -> None:
+def _save_sqlite(
+    owner: str,
+    pack: DomainPack,
+    payload: str,
+    updated_at: str,
+    expected_version: str | None,
+    meta_json: str = "{}",
+) -> None:
     """BEGIN IMMEDIATE 内で保存済み版を照合してから新規作成 / 更新する（上限判定も同一トランザクション）。"""
     with closing(_connect_sqlite()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -117,14 +220,14 @@ def _save_sqlite(owner: str, pack: DomainPack, payload: str, updated_at: str, ex
                 "SELECT COUNT(*) FROM workbench_custom_packs WHERE owner_id = ?",
                 (owner,),
             ).fetchone()
-            if count >= MAX_CUSTOM_PACKS_PER_OWNER:
-                raise _limit_error()
+            if count >= _limit_for_owner(owner):
+                raise _limit_error(owner)
             conn.execute(
                 """
-                INSERT INTO workbench_custom_packs (owner_id, pack_id, version, updated_at, payload_json)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO workbench_custom_packs (owner_id, pack_id, version, updated_at, payload_json, meta_json)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (owner, pack.id, pack.version, updated_at, payload),
+                (owner, pack.id, pack.version, updated_at, payload, meta_json),
             )
             return
         if stored_version != expected_version:
@@ -132,10 +235,10 @@ def _save_sqlite(owner: str, pack: DomainPack, payload: str, updated_at: str, ex
         cur = conn.execute(
             """
             UPDATE workbench_custom_packs
-               SET version = ?, updated_at = ?, payload_json = ?
+               SET version = ?, updated_at = ?, payload_json = ?, meta_json = ?
              WHERE owner_id = ? AND pack_id = ? AND version = ?
             """,
-            (pack.version, updated_at, payload, owner, pack.id, expected_version),
+            (pack.version, updated_at, payload, meta_json, owner, pack.id, expected_version),
         )
         if cur.rowcount != 1:
             raise pack_version_conflict(pack.id, expected_version, stored_version)
@@ -215,7 +318,14 @@ def _cosmos_pack_write_error(exc: Exception, pack_id: str, expected_version: str
     return StorageUnavailableError("カスタム Pack の保存に失敗しました（Cosmos DB 障害）。")
 
 
-def _save_cosmos(owner: str, pack: DomainPack, payload: str, updated_at: str, expected_version: str | None) -> None:
+def _save_cosmos(
+    owner: str,
+    pack: DomainPack,
+    payload: str,
+    updated_at: str,
+    expected_version: str | None,
+    meta: dict[str, Any] | None = None,
+) -> None:
     container = workbench_store._get_cosmos_container()
     item_id = _cosmos_item_id(pack.id)
     doc: dict[str, object] = {
@@ -228,6 +338,7 @@ def _save_cosmos(owner: str, pack: DomainPack, payload: str, updated_at: str, ex
         "rule_count": len(pack.rules),
         "required_item_count": len(pack.required_items),
         "pack_json": payload,
+        "meta": meta or {},
         "updated_at": updated_at,
         "ttl": -1,
     }
@@ -246,8 +357,8 @@ def _save_cosmos(owner: str, pack: DomainPack, payload: str, updated_at: str, ex
             "SELECT VALUE COUNT(1) FROM c WHERE c.user_id = @owner AND c.doc_type = @dtype",
             owner,
         )
-        if int(counts[0] if counts else 0) >= MAX_CUSTOM_PACKS_PER_OWNER:
-            raise _limit_error()
+        if int(counts[0] if counts else 0) >= _limit_for_owner(owner):
+            raise _limit_error(owner)
         try:
             container.create_item(body=doc)
         except Exception as exc:  # azure-cosmos の例外型を直接依存せず status_code で 409 / 413 / 障害を判別する
@@ -276,12 +387,34 @@ def _save_cosmos(owner: str, pack: DomainPack, payload: str, updated_at: str, ex
 # ---------------------------------------------------------------------------
 
 
-def save_custom_pack_sync(owner_id: str, pack: DomainPack, *, expected_version: str | None = None) -> DomainPack:
+def _enforce_pack_namespace(owner: str, pack_id: str) -> None:
+    """組織共有 Pack（`org-` 必須）と個人 Pack（`org-` 禁止）の ID 名前空間を分離する。"""
+    if owner == ORG_SHARED_OWNER_ID:
+        if not is_org_pack_id(pack_id):
+            raise ValueError(f"組織共有 Pack の ID は「{ORG_PACK_ID_PREFIX}」で始めてください（指定: {pack_id}）。")
+    elif is_org_pack_id(pack_id):
+        raise ValueError(
+            f"「{ORG_PACK_ID_PREFIX}」で始まる Pack ID は組織共有 Pack 専用です。個人 Pack には別の ID を指定してください。"
+        )
+
+
+def _scope_for_owner(owner: str) -> PackScope:
+    return "organization" if owner == ORG_SHARED_OWNER_ID else "private"
+
+
+def save_custom_pack_sync(
+    owner_id: str,
+    pack: DomainPack,
+    *,
+    expected_version: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> DomainPack:
     """所有者のカスタム Pack を原子的な compare-and-swap で新規作成または更新する。
 
     - `expected_version=None`: 新規作成。同じ ID が既に存在すれば PackVersionConflictError（上書きしない）
     - `expected_version=<保存済み版>`: 更新。未登録・保存済み版と不一致なら PackVersionConflictError
-    - 所有者あたり上限件数（新規作成時のみ）・正規表現の安全性・内蔵 Pack ID 衝突を強制する
+    - 所有者あたり上限件数（新規作成時のみ）・正規表現の安全性・内蔵 Pack ID 衝突・`org-` 名前空間を強制する
+    - `metadata` は公開メタデータ（組織共有 Pack の公開者・公開日時・変更履歴）として Pack 本体と同じ項目に保存する
 
     SQLite は BEGIN IMMEDIATE で版照合・上限判定・書込を原子化する。Cosmos は新規作成を create_item（409）、
     更新を ETag 条件付き replace_item（412）で原子化する（件数照会と作成の間の並行新規作成時のみ上限をわずかに超え得る）。
@@ -290,46 +423,46 @@ def save_custom_pack_sync(owner_id: str, pack: DomainPack, *, expected_version: 
     validated = DomainPack.model_validate(pack.model_dump())
     if validated.id in BUILTIN_PACK_IDS:
         raise ValueError(f"Pack ID '{validated.id}' は内蔵 Pack と衝突するため保存できません。")
+    _enforce_pack_namespace(owner, validated.id)
     ensure_pack_regexes_safe(validated)
     payload = validated.model_dump_json()
     updated_at = _utc_now()
+    meta = dict(metadata or {})
     if workbench_store._is_cosmos_configured():
-        _save_cosmos(owner, validated, payload, updated_at, expected_version)
+        _save_cosmos(owner, validated, payload, updated_at, expected_version, meta)
     else:
-        _save_sqlite(owner, validated, payload, updated_at, expected_version)
+        _save_sqlite(owner, validated, payload, updated_at, expected_version, json.dumps(meta, ensure_ascii=False))
     return validated
 
 
-def list_custom_packs_sync(owner_id: str) -> list[DomainPack]:
-    """所有者のカスタム Pack を更新が新しい順に返す。"""
-    owner = _require_owner(owner_id)
+def _list_records(owner: str) -> list[CustomPackRecord]:
+    scope = _scope_for_owner(owner)
     if workbench_store._is_cosmos_configured():
         container = workbench_store._get_cosmos_container()
         items = _query_cosmos(
             container,
-            "SELECT c.pack_id, c.pack_json, c.updated_at FROM c "
+            "SELECT c.pack_id, c.pack_json, c.meta, c.updated_at FROM c "
             "WHERE c.user_id = @owner AND c.doc_type = @dtype ORDER BY c.updated_at DESC",
             owner,
         )
-        packs = [
-            _parse_pack(item.get("pack_json"), source=str(item.get("pack_id", "")))
-            for item in items
-            if isinstance(item, dict)
+        rows: list[tuple[str, object, object]] = [
+            (str(item.get("pack_id", "")), item.get("pack_json"), item.get("meta")) for item in items if isinstance(item, dict)
         ]
-        return [pack for pack in packs if pack is not None]
+    else:
+        with closing(_connect_sqlite()) as conn:
+            rows = conn.execute(
+                "SELECT pack_id, payload_json, meta_json FROM workbench_custom_packs WHERE owner_id = ? ORDER BY updated_at DESC",
+                (owner,),
+            ).fetchall()
+    records: list[CustomPackRecord] = []
+    for pack_id, raw_json, raw_meta in rows:
+        pack = _parse_pack(raw_json, source=pack_id)
+        if pack is not None:
+            records.append(CustomPackRecord(pack=pack, scope=scope, metadata=_parse_meta(raw_meta)))
+    return records
 
-    with closing(_connect_sqlite()) as conn:
-        rows = conn.execute(
-            "SELECT pack_id, payload_json FROM workbench_custom_packs WHERE owner_id = ? ORDER BY updated_at DESC",
-            (owner,),
-        ).fetchall()
-    packs = [_parse_pack(raw_json, source=pack_id) for pack_id, raw_json in rows]
-    return [pack for pack in packs if pack is not None]
 
-
-def get_custom_pack_sync(owner_id: str, pack_id: str) -> DomainPack | None:
-    """所有者一致のカスタム Pack を返す（他所有者の Pack・未登録は None）。"""
-    owner = _require_owner(owner_id)
+def _get_record(owner: str, pack_id: str) -> CustomPackRecord | None:
     if not _is_valid_pack_id(pack_id):
         return None
     if workbench_store._is_cosmos_configured():
@@ -337,14 +470,100 @@ def get_custom_pack_sync(owner_id: str, pack_id: str) -> DomainPack | None:
         item = _read_cosmos_item(container, _cosmos_item_id(pack_id), owner)
         if item is None or not _is_owned_pack_doc(item, owner, pack_id):
             return None
-        return _parse_pack(item.get("pack_json"), source=pack_id)
+        raw_json: object = item.get("pack_json")
+        raw_meta: object = item.get("meta")
+    else:
+        with closing(_connect_sqlite()) as conn:
+            row = conn.execute(
+                "SELECT payload_json, meta_json FROM workbench_custom_packs WHERE owner_id = ? AND pack_id = ?",
+                (owner, pack_id),
+            ).fetchone()
+        if row is None:
+            return None
+        raw_json, raw_meta = row
+    pack = _parse_pack(raw_json, source=pack_id)
+    if pack is None:
+        return None
+    return CustomPackRecord(pack=pack, scope=_scope_for_owner(owner), metadata=_parse_meta(raw_meta))
 
-    with closing(_connect_sqlite()) as conn:
-        row = conn.execute(
-            "SELECT payload_json FROM workbench_custom_packs WHERE owner_id = ? AND pack_id = ?",
-            (owner, pack_id),
-        ).fetchone()
-    return _parse_pack(row[0], source=pack_id) if row else None
+
+def list_custom_pack_records_sync(owner_id: str) -> list[CustomPackRecord]:
+    """所有者のカスタム Pack を公開メタデータ付きで更新が新しい順に返す。"""
+    return _list_records(_require_owner(owner_id))
+
+
+def list_custom_packs_sync(owner_id: str) -> list[DomainPack]:
+    """所有者のカスタム Pack を更新が新しい順に返す。"""
+    return [record.pack for record in list_custom_pack_records_sync(owner_id)]
+
+
+def get_custom_pack_record_sync(owner_id: str, pack_id: str) -> CustomPackRecord | None:
+    """所有者一致のカスタム Pack を公開メタデータ付きで返す（他所有者の Pack・未登録は None）。"""
+    return _get_record(_require_owner(owner_id), pack_id)
+
+
+def get_custom_pack_sync(owner_id: str, pack_id: str) -> DomainPack | None:
+    """所有者一致のカスタム Pack を返す（他所有者の Pack・未登録は None）。"""
+    record = get_custom_pack_record_sync(owner_id, pack_id)
+    return record.pack if record is not None else None
+
+
+# ---------------------------------------------------------------------------
+# 組織共有 Pack（owner_id = "__org__"・ID は org- 必須・Entra ID 認証済み利用者だけに API 層で返却）
+# ---------------------------------------------------------------------------
+
+
+def list_org_pack_records_sync() -> list[CustomPackRecord]:
+    """組織共有 Pack を公開メタデータ付きで返す（呼び出し側で Entra ID 認証済みであることを確認すること）。"""
+    return _list_records(ORG_SHARED_OWNER_ID)
+
+
+def get_org_pack_record_sync(pack_id: str) -> CustomPackRecord | None:
+    """組織共有 Pack を返す（`org-` 以外の ID は常に None）。"""
+    if not is_org_pack_id(pack_id):
+        return None
+    return _get_record(ORG_SHARED_OWNER_ID, pack_id)
+
+
+def get_org_pack_sync(pack_id: str) -> DomainPack | None:
+    record = get_org_pack_record_sync(pack_id)
+    return record.pack if record is not None else None
+
+
+def save_org_pack_sync(
+    pack: DomainPack,
+    *,
+    expected_version: str | None,
+    published_by: str,
+    changelog: str = "",
+) -> CustomPackRecord:
+    """組織共有 Pack を公開者・公開日時・変更履歴（最新 20 件）付きで CAS 保存する（管理者判定は呼び出し側）。"""
+    if not is_org_pack_id(pack.id):
+        raise ValueError(f"組織共有 Pack の ID は「{ORG_PACK_ID_PREFIX}」で始めてください（指定: {pack.id}）。")
+    existing = get_org_pack_record_sync(pack.id) if expected_version is not None else None
+    history = existing.metadata.get("change_history", []) if existing is not None else []
+    published_at = _utc_now()
+    entry = {
+        "version": pack.version,
+        "published_by": (published_by or "").strip()[:200],
+        "published_at": published_at,
+        "changelog": re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", changelog or "").strip()[:MAX_CHANGELOG_CHARS],
+    }
+    metadata: dict[str, Any] = {
+        "published_by": entry["published_by"],
+        "published_at": published_at,
+        "changelog": entry["changelog"],
+        "change_history": [entry, *[item for item in history if isinstance(item, dict)]][:MAX_PACK_CHANGE_HISTORY],
+    }
+    saved = save_custom_pack_sync(ORG_SHARED_OWNER_ID, pack, expected_version=expected_version, metadata=metadata)
+    return CustomPackRecord(pack=saved, scope="organization", metadata=metadata)
+
+
+def delete_org_pack_sync(pack_id: str) -> bool:
+    """組織共有 Pack を削除する（管理者判定は呼び出し側）。"""
+    if not is_org_pack_id(pack_id):
+        return False
+    return delete_custom_pack_sync(ORG_SHARED_OWNER_ID, pack_id)
 
 
 def delete_custom_pack_sync(owner_id: str, pack_id: str) -> bool:

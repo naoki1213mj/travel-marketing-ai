@@ -768,13 +768,16 @@ class TestWorkbenchApiEndToEnd:
         assert changed["approval_chain_valid"] is True
 
     def test_benchmark_endpoint_runs_for_all_four_builtin_packs(self) -> None:
+        from src.workbench_benchmark import load_golden_benchmark_cases
+
         client = TestClient(app)
         for domain_id in ("proposal_review", "retail_cpg", "manufacturing", "travel"):
             resp = client.post("/api/workbench/benchmark", json={"domain_id": domain_id})
             assert resp.status_code == 200
             report = resp.json()["report"]
-            assert report["total_cases"] == 5
-            assert report["clean_control_cases"] == 1
+            golden = load_golden_benchmark_cases(domain_id)
+            assert report["total_cases"] == len(golden) >= 5
+            assert report["clean_control_cases"] == sum(1 for c in golden if c.is_clean_control) >= 1
             assert report["recall"] == 1.0
             assert report["precision"] == 1.0
             assert report["false_positive_rate"] == 0.0
@@ -1753,11 +1756,13 @@ class TestWorkbenchApiEndToEnd:
         assert applied["apply_audit"]["unchanged_lines"] == 2
 
         # 6 Pack すべてのベンチマークが 100% 再現率 / 0% 誤指摘
+        from src.workbench_benchmark import load_golden_benchmark_cases
+
         for dom in ("insurance_fin", "real_estate"):
             b = client.post("/api/workbench/benchmark", json={"domain_id": dom})
             assert b.status_code == 200
             rep = b.json()["report"]
-            assert rep["total_cases"] == 5
+            assert rep["total_cases"] == len(load_golden_benchmark_cases(dom)) >= 5
             assert rep["recall"] == 1.0
             assert rep["precision"] == 1.0
             assert rep["false_positive_rate"] == 0.0

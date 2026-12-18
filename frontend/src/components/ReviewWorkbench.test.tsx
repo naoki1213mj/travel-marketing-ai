@@ -126,6 +126,11 @@ const PHASE3_DOMAINS = {
   ],
 }
 
+// 案件一覧 (GET /api/workbench/cases)・手入力の審査 (POST /api/workbench/cases)・「サンプルで体験」(POST /api/workbench/cases/sample)
+const SAMPLE_CASE_URL = '/api/workbench/cases/sample'
+const isCasesEndpoint = (url: string) =>
+  url.endsWith('/api/workbench/cases') || url.endsWith(SAMPLE_CASE_URL)
+
 type FetchHandler = (url: string, init?: RequestInit) => Response | undefined
 
 const mockWorkbenchApi = (domains: unknown, handler?: FetchHandler) => {
@@ -136,7 +141,7 @@ const mockWorkbenchApi = (domains: unknown, handler?: FetchHandler) => {
     if (url.endsWith('/api/domains')) {
       return new Response(JSON.stringify(domains), { status: 200 })
     }
-    if (url.endsWith('/api/workbench/cases') && init?.method !== 'POST') {
+    if (isCasesEndpoint(url) && init?.method !== 'POST') {
       return new Response(JSON.stringify({ cases: [] }), { status: 200 })
     }
     return new Response('{}', { status: 200 })
@@ -204,7 +209,7 @@ describe('ReviewWorkbench', () => {
       if (url.endsWith('/api/domains')) {
         return new Response(JSON.stringify(SAMPLE_DOMAINS), { status: 200 })
       }
-      if (url.endsWith('/api/workbench/cases')) {
+      if (isCasesEndpoint(url)) {
         return new Response(JSON.stringify({ cases: [], case: SAMPLE_CASE }), { status: 201 })
       }
       if (url.includes('/findings/REV-001')) {
@@ -301,7 +306,7 @@ describe('ReviewWorkbench', () => {
       if (url.endsWith('/api/domains')) {
         return new Response(JSON.stringify(SAMPLE_DOMAINS), { status: 200 })
       }
-      if (url.endsWith('/api/workbench/cases')) {
+      if (isCasesEndpoint(url)) {
         return new Response(JSON.stringify({ cases: [], case: mixedCase }), { status: 201 })
       }
       if (url.endsWith('/findings/bulk-decision')) {
@@ -379,7 +384,7 @@ describe('ReviewWorkbench', () => {
       if (url.endsWith('/api/workbench/cases/upload')) {
         return new Response(JSON.stringify({ case: SAMPLE_CASE }), { status: 201 })
       }
-      if (url.endsWith('/api/workbench/cases')) {
+      if (isCasesEndpoint(url)) {
         return new Response(JSON.stringify({ cases: [] }), { status: 200 })
       }
       return new Response('{}', { status: 200 })
@@ -416,7 +421,7 @@ describe('ReviewWorkbench', () => {
 
   it('renders all six Domain Packs and switches between them cleanly', async () => {
     mockWorkbenchApi(PHASE3_DOMAINS, (url, init) =>
-      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+      isCasesEndpoint(url) && init?.method === 'POST'
         ? new Response(JSON.stringify({ case: { ...SAMPLE_CASE, domain_id: 'real_estate' } }), { status: 201 })
         : undefined,
     )
@@ -444,7 +449,7 @@ describe('ReviewWorkbench', () => {
 
     // 最後に選んだ Pack (real_estate) で審査が送信されること
     loadSample()
-    await waitFor(() => expect(findJsonBody('/api/workbench/cases')?.domain_id).toBe('real_estate'))
+    await waitFor(() => expect(findJsonBody(SAMPLE_CASE_URL)?.domain_id).toBe('real_estate'))
   })
 
   it('offers format-preserving original export only for preserved Office binaries and summarizes X-Workbench headers', async () => {
@@ -474,7 +479,7 @@ describe('ReviewWorkbench', () => {
       })
 
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
-      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+      if (isCasesEndpoint(url) && init?.method === 'POST') {
         return new Response(JSON.stringify({ case: preservedCase }), { status: 201 })
       }
       if (url.includes('/export?format=original')) {
@@ -535,7 +540,7 @@ describe('ReviewWorkbench', () => {
   it('hides original export and explains why when the source binary was not preserved', async () => {
     const note = 'Cosmos モードでは 1.2 MB を超える原本 Office は保管されません'
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) =>
-      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+      isCasesEndpoint(url) && init?.method === 'POST'
         ? new Response(
             JSON.stringify({
               case: { ...SAMPLE_CASE, has_preserved_source_binary: false, source_binary_ext: '', source_binary_note: note },
@@ -559,9 +564,9 @@ describe('ReviewWorkbench', () => {
     expect(screen.getByText(note)).toBeInTheDocument()
   })
 
-  it('never offers a Web IQ toggle or cross-border notice, even in admin mode, and always sends enable_web_iq=false', async () => {
+  it('never offers a Web IQ toggle or cross-border notice, even in admin mode, and never requests Web IQ', async () => {
     mockWorkbenchApi(PHASE3_DOMAINS, (url, init) =>
-      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+      isCasesEndpoint(url) && init?.method === 'POST'
         ? new Response(JSON.stringify({ case: SAMPLE_CASE }), { status: 201 })
         : undefined,
     )
@@ -577,12 +582,14 @@ describe('ReviewWorkbench', () => {
     expect(screen.queryByRole('switch', { name: /webiq/i })).not.toBeInTheDocument()
 
     loadSample()
-    await waitFor(() => expect(findJsonBody('/api/workbench/cases')).toBeTruthy())
-    const body = findJsonBody('/api/workbench/cases')
-    expect(body?.enable_web_iq).toBe(false)
-    // 二層審査（AI確認候補）は既定 ON。管理・提案モードでは AI 詳細設定の検証モデル（既定）も送る
-    expect(body?.enable_llm_review).toBe(true)
-    expect(body?.review_model).toBe('gpt-5-4-mini')
+    await waitFor(() => expect(findJsonBody(SAMPLE_CASE_URL)).toBeTruthy())
+    // 「サンプルで体験」は Web IQ を指定する項目自体を送らない。二層審査（AI確認候補）は既定 ON で、
+    // 管理・提案モードでは AI 詳細設定の検証モデル（既定）も送る
+    expect(findJsonBody(SAMPLE_CASE_URL)).toEqual({
+      domain_id: 'real_estate',
+      enable_llm_review: true,
+      review_model: 'gpt-5-4-mini',
+    })
   })
 
   it('shows the verification model selector with AI context assist and passes the chosen review_model', async () => {
@@ -590,7 +597,7 @@ describe('ReviewWorkbench', () => {
       if (url.endsWith('/api/workbench/cases/upload')) {
         return new Response(JSON.stringify({ case: SAMPLE_CASE }), { status: 201 })
       }
-      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+      if (isCasesEndpoint(url) && init?.method === 'POST') {
         return new Response(JSON.stringify({ case: SAMPLE_CASE }), { status: 201 })
       }
       return undefined
@@ -615,11 +622,11 @@ describe('ReviewWorkbench', () => {
     fireEvent.change(modelSelect, { target: { value: 'Microsoft-Decision-1.1' } })
     loadSample()
 
-    await waitFor(() => expect(findJsonBody('/api/workbench/cases')).toBeTruthy())
-    const body = findJsonBody('/api/workbench/cases')
+    await waitFor(() => expect(findJsonBody(SAMPLE_CASE_URL)).toBeTruthy())
+    const body = findJsonBody(SAMPLE_CASE_URL)
     expect(body?.review_model).toBe('Microsoft-Decision-1.1')
     expect(body?.enable_llm_review).toBe(true)
-    expect(body?.enable_web_iq).toBe(false)
+    expect(body).not.toHaveProperty('enable_web_iq')
 
     // ファイル取込経路でも同じモデル選択が FormData に載り、Web IQ は常に OFF で送ること
     await waitFor(() => expect(getFindingId('REV-001')).toBeInTheDocument())
@@ -721,10 +728,10 @@ describe('ReviewWorkbench Phase 3 hardening', () => {
     mockFetch.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.endsWith('/api/domains')) return new Response(JSON.stringify(SAMPLE_DOMAINS), { status: 200 })
-      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+      if (isCasesEndpoint(url) && init?.method === 'POST') {
         return new Response(JSON.stringify({ case: PRESERVED_PPTX_CASE }), { status: 201 })
       }
-      if (url.endsWith('/api/workbench/cases')) return new Response(JSON.stringify({ cases: [] }), { status: 200 })
+      if (isCasesEndpoint(url)) return new Response(JSON.stringify({ cases: [] }), { status: 200 })
       if (url.includes('/findings/REV-001')) {
         await new Promise<void>((resolve) => {
           releasePatch = resolve
@@ -798,7 +805,7 @@ describe('ReviewWorkbench Phase 3 hardening', () => {
       },
     }
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
-      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+      if (isCasesEndpoint(url) && init?.method === 'POST') {
         return new Response(JSON.stringify({ case: auditedCase }), { status: 201 })
       }
       if (url.endsWith('/approve')) {
@@ -854,7 +861,7 @@ describe('ReviewWorkbench Phase 3 hardening', () => {
       findings: [{ ...SAMPLE_CASE.findings[0], evidence_source: 'web_iq', evidence_state: 'grounded' }],
     }
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) =>
-      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+      isCasesEndpoint(url) && init?.method === 'POST'
         ? new Response(JSON.stringify({ case: groundedCase }), { status: 201 })
         : undefined,
     )
@@ -918,7 +925,7 @@ describe('ReviewWorkbench Phase 3 hardening', () => {
       ],
     }
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) =>
-      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+      isCasesEndpoint(url) && init?.method === 'POST'
         ? new Response(JSON.stringify({ case: statuteCase }), { status: 201 })
         : undefined,
     )
@@ -1032,7 +1039,7 @@ describe('ReviewWorkbench Phase 3 hardening', () => {
       ],
     }
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) =>
-      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+      isCasesEndpoint(url) && init?.method === 'POST'
         ? new Response(JSON.stringify({ case: statuteCase }), { status: 201 })
         : undefined,
     )
@@ -1106,7 +1113,7 @@ describe('ReviewWorkbench Phase 3 hardening', () => {
     const originalScrollIntoView = Element.prototype.scrollIntoView
     Element.prototype.scrollIntoView = scrollSpy
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) =>
-      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+      isCasesEndpoint(url) && init?.method === 'POST'
         ? new Response(JSON.stringify({ case: twoFindingCase }), { status: 201 })
         : undefined,
     )
@@ -1239,7 +1246,7 @@ describe('ReviewWorkbench Phase 3.5 practitioner upgrades', () => {
         downloads.push(this.download)
       })
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
-      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+      if (isCasesEndpoint(url) && init?.method === 'POST') {
         return new Response(JSON.stringify({ case: SAMPLE_CASE }), { status: 201 })
       }
       if (url.includes('/export?format=docx_redline')) {
@@ -1316,7 +1323,7 @@ describe('ReviewWorkbench Phase 3.5 practitioner upgrades', () => {
     }
     const templatedT = (key: string) => templates[key] ?? key
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) =>
-      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+      isCasesEndpoint(url) && init?.method === 'POST'
         ? new Response(JSON.stringify({ case: coveredCase }), { status: 201 })
         : undefined,
     )
@@ -1379,7 +1386,7 @@ describe('ReviewWorkbench Phase 3.5 practitioner upgrades', () => {
     }
     const templatedT = (key: string) => templates[key] ?? key
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
-      if (url.endsWith('/api/workbench/cases') && init?.method !== 'POST') {
+      if (isCasesEndpoint(url) && init?.method !== 'POST') {
         return new Response(JSON.stringify({ cases: [CASE_LIST_ITEM] }), { status: 200 })
       }
       if (url.endsWith('/api/workbench/cases/case-123') && !init?.method) {
@@ -1430,7 +1437,7 @@ describe('ReviewWorkbench Phase 3.5 practitioner upgrades', () => {
     const onActiveCaseChange = vi.fn()
     const onOpenArchitecture = vi.fn()
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
-      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+      if (isCasesEndpoint(url) && init?.method === 'POST') {
         return new Response(JSON.stringify({ case: PRESERVED_PPTX_CASE }), { status: 201 })
       }
       if (url.endsWith('/api/workbench/cases/case-123') && init?.method === 'DELETE') {
@@ -1592,7 +1599,7 @@ describe('ReviewWorkbench Phase 4 UI', () => {
           findings: [{ ...SAMPLE_CASE.findings[0], decision: 'accepted', custom_replacement: drafted }],
     }
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
-          if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+          if (isCasesEndpoint(url) && init?.method === 'POST') {
             return new Response(JSON.stringify({ case: SAMPLE_CASE }), { status: 201 })
           }
           if (url.includes('/findings/REV-001')) {
@@ -1631,7 +1638,7 @@ describe('ReviewWorkbench Phase 4 UI', () => {
   it('marks a resumed case whose custom Pack was deleted as read-only instead of showing another Pack as active', async () => {
     const orphanCase = { ...SAMPLE_CASE, case_id: 'case-orphan', domain_id: 'custom-deleted-pack' }
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
-          if (url.endsWith('/api/workbench/cases') && !init?.method) {
+          if (isCasesEndpoint(url) && !init?.method) {
             return new Response(
               JSON.stringify({
                 cases: [{ ...CASE_LIST_ITEM, case_id: 'case-orphan', domain_id: 'custom-deleted-pack', title: '削除済み Pack の案件' }],
@@ -1694,7 +1701,7 @@ describe('ReviewWorkbench Phase 4 UI', () => {
 
 const createCaseCalls = () =>
   mockFetch.mock.calls.filter(
-    (c) => String(c[0]).endsWith('/api/workbench/cases') && (c[1] as RequestInit | undefined)?.method === 'POST',
+    (c) => isCasesEndpoint(String(c[0])) && (c[1] as RequestInit | undefined)?.method === 'POST',
   )
 
 describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
@@ -1732,7 +1739,7 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
     }
     const templatedT = (key: string) => templates[key] ?? key
     mockWorkbenchApi(PHASE3_DOMAINS, (url, init) =>
-      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+      isCasesEndpoint(url) && init?.method === 'POST'
         ? new Response(JSON.stringify({ case: coveredCase }), { status: 201 })
         : undefined,
     )
@@ -1773,7 +1780,7 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
     fireEvent.change(docField, { target: { value: '' } })
     loadSample()
     await findFindingId('REV-001')
-    expect(findJsonBody('/api/workbench/cases')?.domain_id).toBe('travel')
+    expect(findJsonBody(SAMPLE_CASE_URL)?.domain_id).toBe('travel')
 
     // 審査後の主操作は再審査。削除は「新規案件」の隣に置かない
     expect(screen.getByRole('button', { name: 'workbench.action.rerun_review' })).toBeInTheDocument()
@@ -1925,8 +1932,8 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
     mockFetch.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.endsWith('/api/domains')) return new Response(JSON.stringify(PHASE3_DOMAINS), { status: 200 })
-      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
-        const body = JSON.parse(String(init.body)) as { domain_id: string; title: string }
+      if (isCasesEndpoint(url) && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { domain_id: string }
         const gate: { domainId: string; release: () => void; response?: Response } = {
           domainId: body.domain_id,
           release: () => undefined,
@@ -1937,13 +1944,15 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
         })
         gate.response = new Response(
           JSON.stringify({
-            case: { ...SAMPLE_CASE, case_id: `case-${body.domain_id}`, domain_id: body.domain_id, title: body.title },
+            case: { ...SAMPLE_CASE, case_id: `case-${body.domain_id}`, domain_id: body.domain_id },
+            used_office_sample: false,
+            used_master_sample: false,
           }),
           { status: 201 },
         )
         return gate.response
       }
-      if (url.endsWith('/api/workbench/cases')) return new Response(JSON.stringify({ cases: [] }), { status: 200 })
+      if (isCasesEndpoint(url)) return new Response(JSON.stringify({ cases: [] }), { status: 200 })
       return new Response('{}', { status: 200 })
     })
     const onActiveCaseChange = vi.fn()
@@ -1952,17 +1961,10 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
     const packSelect = await screen.findByRole('combobox', { name: 'workbench.domains.label' })
     await waitFor(() => expect(packSelect).toHaveValue('real_estate'))
 
-    // 「サンプルで体験」だけで審査 API まで進む（「審査を実行」は押さない）
+    // 「サンプルで体験」だけで審査 API まで進む（「審査を実行」は押さない）。原稿はサーバー同梱のサンプルを使う
     loadSample()
     await waitFor(() => expect(gates).toHaveLength(1))
-    expect(findJsonBody('/api/workbench/cases')).toMatchObject({
-      domain_id: 'real_estate',
-      title: '不動産広告 サンプル',
-      document: '不動産広告 の審査対象原稿',
-      auto_review: true,
-      enable_llm_review: true,
-      enable_web_iq: false,
-    })
+    expect(findJsonBody(SAMPLE_CASE_URL)).toEqual({ domain_id: 'real_estate', enable_llm_review: true })
     // 入力欄は審査 API の応答が確定するまで書き換えず、応答待ちの間は編集もロックする
     expect(screen.getByLabelText('workbench.document.label')).toHaveValue('')
     expect(screen.getByLabelText('workbench.document.label')).toBeDisabled()
@@ -2007,7 +2009,7 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
     mockFetch.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.endsWith('/api/domains')) return new Response(JSON.stringify(domains), { status: 200 })
-      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+      if (isCasesEndpoint(url) && init?.method === 'POST') {
         await new Promise<void>((resolve) => {
           gate.release = resolve
         })
@@ -2024,7 +2026,7 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
         )
         return gate.response
       }
-      if (url.endsWith('/api/workbench/cases')) return new Response(JSON.stringify({ cases: [] }), { status: 200 })
+      if (isCasesEndpoint(url)) return new Response(JSON.stringify({ cases: [] }), { status: 200 })
       return new Response('{}', { status: 200 })
     })
     const onActiveCaseChange = vi.fn()
@@ -2036,13 +2038,10 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
     const documentInput = screen.getByLabelText('workbench.document.label')
     const customRegInput = screen.getByLabelText('workbench.custom_reg.label')
 
-    // 不動産のサンプル審査は、独自規程を含めて審査 API へ送るが、応答が確定するまで入力欄には反映しない
+    // 不動産のサンプル審査はサーバー同梱の原稿・独自規程で行い、応答が確定するまで入力欄には反映しない
     loadSample()
     await waitFor(() => expect(createCaseCalls()).toHaveLength(1))
-    expect(findJsonBody('/api/workbench/cases')).toMatchObject({
-      domain_id: 'real_estate',
-      custom_regulations: realEstateRegulation,
-    })
+    expect(findJsonBody(SAMPLE_CASE_URL)).toEqual({ domain_id: 'real_estate', enable_llm_review: true })
     expect(documentInput).toHaveValue('')
     expect(customRegInput).toHaveValue('')
     expect(documentInput).toBeDisabled()
@@ -2098,13 +2097,13 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
       if (url.endsWith('/api/workbench/pack-studio/packs')) {
         return new Response(JSON.stringify({ packs: [] }), { status: 200 })
       }
-      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+      if (isCasesEndpoint(url) && init?.method === 'POST') {
         return new Response(
           JSON.stringify({ case: { ...SAMPLE_CASE, case_id: 'case-real_estate', domain_id: 'real_estate' } }),
           { status: 201 },
         )
       }
-      if (url.endsWith('/api/workbench/cases')) return new Response(JSON.stringify({ cases: [] }), { status: 200 })
+      if (isCasesEndpoint(url)) return new Response(JSON.stringify({ cases: [] }), { status: 200 })
       return new Response('{}', { status: 200 })
     })
     const onActiveCaseChange = vi.fn()
@@ -2156,7 +2155,7 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
       ],
     }
     mockWorkbenchApi(domains, (url, init) =>
-      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+      isCasesEndpoint(url) && init?.method === 'POST'
         ? new Response(
             JSON.stringify({
               case: {
@@ -2229,13 +2228,13 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
       if (url.endsWith('/api/workbench/pack-studio/packs')) {
         return new Response(JSON.stringify({ packs: [] }), { status: 200 })
       }
-      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+      if (isCasesEndpoint(url) && init?.method === 'POST') {
         return new Response(
           JSON.stringify({ case: { ...SAMPLE_CASE, case_id: 'case-real_estate', domain_id: 'real_estate' } }),
           { status: 201 },
         )
       }
-      if (url.endsWith('/api/workbench/cases')) return new Response(JSON.stringify({ cases: [] }), { status: 200 })
+      if (isCasesEndpoint(url)) return new Response(JSON.stringify({ cases: [] }), { status: 200 })
       return new Response('{}', { status: 200 })
     })
     const onActiveCaseChange = vi.fn()
@@ -2295,13 +2294,13 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
       if (url.endsWith('/api/workbench/pack-studio/packs')) {
         return new Response(JSON.stringify({ packs: [] }), { status: 200 })
       }
-      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+      if (isCasesEndpoint(url) && init?.method === 'POST') {
         return new Response(
           JSON.stringify({ case: { ...SAMPLE_CASE, case_id: 'case-real_estate', domain_id: 'real_estate' } }),
           { status: 201 },
         )
       }
-      if (url.endsWith('/api/workbench/cases')) return new Response(JSON.stringify({ cases: [] }), { status: 200 })
+      if (isCasesEndpoint(url)) return new Response(JSON.stringify({ cases: [] }), { status: 200 })
       return new Response('{}', { status: 200 })
     })
     const onActiveCaseChange = vi.fn()
@@ -2338,7 +2337,7 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
 
   it('defaults two-tier review ON, and resets the admin AI setting to ON (without a review_model) when leaving admin mode', async () => {
     mockWorkbenchApi(PHASE3_DOMAINS, (url, init) =>
-      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+      isCasesEndpoint(url) && init?.method === 'POST'
         ? new Response(JSON.stringify({ case: SAMPLE_CASE }), { status: 201 })
         : undefined,
     )
@@ -2355,8 +2354,8 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
     // 日常ビューは常に既定の二層審査で送り、検証モデルは指定しない
     loadSample()
     await findFindingId('REV-001')
-    const dailyBody = findJsonBody('/api/workbench/cases')
-    expect(dailyBody).toMatchObject({ enable_llm_review: true, enable_web_iq: false })
+    const dailyBody = findJsonBody(SAMPLE_CASE_URL)
+    expect(dailyBody).toMatchObject({ enable_llm_review: true })
     expect(dailyBody?.review_model).toBeUndefined()
 
     // 管理・提案モードへ戻すと、前回 OFF にした AI 詳細設定は既定の ON に戻っている
@@ -2388,7 +2387,7 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
       },
     }
     mockWorkbenchApi(PHASE3_DOMAINS, (url, init) =>
-      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+      isCasesEndpoint(url) && init?.method === 'POST'
         ? new Response(JSON.stringify({ case: docxCase }), { status: 201 })
         : undefined,
     )
@@ -2497,7 +2496,7 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
 
   it('shows 確定 / 正本不一致 (with the master cell citation) / AI確認候補 tier badges, filters by tier, and never bulk-accepts AI candidates', async () => {
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
-      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+      if (isCasesEndpoint(url) && init?.method === 'POST') {
         return new Response(JSON.stringify({ case: TIERED_CASE }), { status: 201 })
       }
       if (url.endsWith('/findings/bulk-decision')) {
@@ -2570,7 +2569,7 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
       ],
     }
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) =>
-      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+      isCasesEndpoint(url) && init?.method === 'POST'
         ? new Response(JSON.stringify({ case: fallbackCase }), { status: 201 })
         : undefined,
     )
@@ -2583,7 +2582,7 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
     const mode = screen.getByText('workbench.review_mode.deterministic_only').closest('[data-review-mode]')
     expect(mode).toHaveAttribute('data-review-mode', 'deterministic_only')
     expect(mode).toHaveAttribute('title', '未接続のため決定的ルール審査のみ')
-    expect(findJsonBody('/api/workbench/cases')?.enable_llm_review).toBe(true)
+    expect(findJsonBody(SAMPLE_CASE_URL)?.enable_llm_review).toBe(true)
   })
 
   it('sends the master data file with the draft, re-reviews with the chosen row when ambiguous, and attaches master data to an open case', async () => {
@@ -2699,7 +2698,7 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
     const writeText = vi.fn(async () => undefined)
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
-      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+      if (isCasesEndpoint(url) && init?.method === 'POST') {
         return new Response(JSON.stringify({ case: APPLIED_CASE }), { status: 201 })
       }
       if (url.endsWith('/api/workbench/cases/case-123/request-approval')) {
@@ -2815,7 +2814,7 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
     }
     let revisionAttempts = 0
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
-      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+      if (isCasesEndpoint(url) && init?.method === 'POST') {
         return new Response(JSON.stringify({ case: returnedCase }), { status: 201 })
       }
       if (url.endsWith('/api/workbench/cases/case-123/upload-revision')) {
@@ -2891,7 +2890,7 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
     }
     let verifyCalls = 0
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
-      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+      if (isCasesEndpoint(url) && init?.method === 'POST') {
         return new Response(JSON.stringify({ case: approvedCase }), { status: 201 })
       }
       if (url.endsWith('/api/workbench/cases/case-123/verify-artifact')) {
@@ -2956,7 +2955,7 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
       })
     let exportCalls = 0
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
-      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+      if (isCasesEndpoint(url) && init?.method === 'POST') {
         return new Response(JSON.stringify({ case: textApprovedCase }), { status: 201 })
       }
       if (url.includes('/export?format=original')) {
@@ -3051,7 +3050,7 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
     ]
     let verifyCalls = 0
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
-      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+      if (isCasesEndpoint(url) && init?.method === 'POST') {
         return new Response(JSON.stringify({ case: approvedCase }), { status: 201 })
       }
       if (url.endsWith('/api/workbench/cases/case-123/verify-artifact')) {
@@ -3113,7 +3112,7 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
       },
     }
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
-      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+      if (isCasesEndpoint(url) && init?.method === 'POST') {
         return new Response(JSON.stringify({ case: manualCase }), { status: 201 })
       }
       if (url.endsWith('/api/workbench/cases/case-123/review') && init?.method === 'POST') {
@@ -3159,7 +3158,7 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
   it('carries the admin AI opt-out and review model into master attach and 2nd-draft upload (N5)', async () => {
     const returnedCase = { ...APPLIED_CASE, status: 'returned', review_request: null }
     mockWorkbenchApi(PHASE3_DOMAINS, (url, init) => {
-      if (url.endsWith('/api/workbench/cases') && init?.method === 'POST') {
+      if (isCasesEndpoint(url) && init?.method === 'POST') {
         return new Response(JSON.stringify({ case: returnedCase }), { status: 201 })
       }
       if (url.endsWith('/case-123/master-data') || url.endsWith('/case-123/upload-revision')) {
@@ -3199,7 +3198,7 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
 
   it('starts every newly opened case with an empty reviewer email and request note (N12)', async () => {
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) =>
-      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+      isCasesEndpoint(url) && init?.method === 'POST'
         ? new Response(JSON.stringify({ case: APPLIED_CASE }), { status: 201 })
         : undefined,
     )
@@ -3228,5 +3227,156 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
     const nextDialog = screen.getByRole('dialog', { name: 'workbench.dual.dialog_heading' })
     expect(within(nextDialog).getByLabelText('workbench.dual.reviewer_email_label')).toHaveValue('')
     expect(within(nextDialog).getByLabelText('workbench.dual.request_comment_label')).toHaveValue('')
+  })
+})
+
+const OFFICE_SAMPLE_CASE = {
+  ...SAMPLE_CASE,
+  case_id: 'case-office-sample',
+  domain_id: 'real_estate',
+  title: '販売図面ドラフト（Word 原本）',
+  source_filename: 'sample_brochure_draft.docx',
+  original_document: 'グランドメゾン 駅徒歩5分\n販売価格 4,980万円',
+  revised_document: 'グランドメゾン 駅徒歩5分\n販売価格 4,980万円',
+  has_preserved_source_binary: true,
+  source_binary_ext: 'docx',
+  source_binary_sha256: 'f'.repeat(64),
+  source_binary_note: '',
+  master_dataset: {
+    filename: 'sample_property_master.xlsx',
+    sheet_name: '物件台帳',
+    headers: ['物件ID', '物件名', '販売価格'],
+    row_count: 5,
+    matched_row_index: 0,
+    matched_record_key: 'P-001',
+    match_status: 'matched',
+    candidate_rows: [],
+    matched_row_values: { 物件ID: 'P-001', 物件名: 'グランドメゾン', 販売価格: '5,280万円' },
+  },
+}
+
+describe('ReviewWorkbench Phase 7C real-file sample and organization packs', () => {
+  beforeEach(() => {
+    mockFetch.mockReset()
+  })
+
+  it('imports the bundled Word original and property master in one click through the sample API', async () => {
+    mockWorkbenchApi(PHASE3_DOMAINS, (url, init) =>
+      url.endsWith(SAMPLE_CASE_URL) && init?.method === 'POST'
+        ? new Response(
+            JSON.stringify({ case: OFFICE_SAMPLE_CASE, used_office_sample: true, used_master_sample: true }),
+            { status: 201 },
+          )
+        : undefined,
+    )
+
+    render(<ReviewWorkbench t={t7b} />)
+    const packSelect = await screen.findByRole('combobox', { name: 'workbench.domains.label' })
+    await waitFor(() => expect(packSelect).toHaveValue('real_estate'))
+    loadSample()
+    await findFindingId('REV-001')
+
+    // 原稿・正本はブラウザから送らず、サーバー同梱の Word 原本と物件台帳を実アップロード経路で取り込ませる
+    expect(findJsonBody(SAMPLE_CASE_URL)).toEqual({ domain_id: 'real_estate', enable_llm_review: true })
+    expect(createCaseCalls()).toHaveLength(1)
+    expect(mockFetch.mock.calls.some((c) => String(c[0]).endsWith('/api/workbench/cases/upload'))).toBe(false)
+    expect(screen.getByRole('status')).toHaveTextContent('Word 原本・正本台帳サンプルを取り込んで審査しました。')
+    expect(docTabButton('visual')).toHaveAttribute('aria-pressed', 'true')
+
+    // 正本台帳とセル単位で突合済みで、取込済みの Word 原本は書式維持で出力できる
+    expect(screen.getByRole('group', { name: 'workbench.master.status_label' })).toHaveTextContent(
+      '正本突合済: sample_property_master.xlsx (P-001)',
+    )
+    openMoreExports()
+    expect(screen.getByRole('button', { name: /workbench\.export\.original_button/ })).toBeInTheDocument()
+    openMoreExports()
+
+    // 再編集では Word から抽出した本文と案件名を入力欄へ戻す
+    openCaseMenu()
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.action.edit_original' }))
+    expect(screen.getByLabelText('workbench.document.label')).toHaveValue(OFFICE_SAMPLE_CASE.original_document)
+    expect(screen.getByLabelText('workbench.title.label')).toHaveValue(OFFICE_SAMPLE_CASE.title)
+  })
+
+  it('announces a master-only sample intake and keeps a user-selected master file on the upload path', async () => {
+    mockWorkbenchApi(PHASE3_DOMAINS, (url, init) => {
+      if (url.endsWith(SAMPLE_CASE_URL) && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({ case: OFFICE_SAMPLE_CASE, used_office_sample: false, used_master_sample: true }),
+          { status: 201 },
+        )
+      }
+      if (url.endsWith('/api/workbench/cases/upload')) {
+        return new Response(JSON.stringify({ case: { ...OFFICE_SAMPLE_CASE, case_id: 'case-own-master' } }), {
+          status: 201,
+        })
+      }
+      return undefined
+    })
+
+    render(<ReviewWorkbench t={t7b} />)
+    const packSelect = await screen.findByRole('combobox', { name: 'workbench.domains.label' })
+    await waitFor(() => expect(packSelect).toHaveValue('real_estate'))
+    loadSample()
+    await findFindingId('REV-001')
+    expect(screen.getByRole('status')).toHaveTextContent('正本台帳サンプルを突合して審査しました。')
+    // Word 原本を使わないテキストのサンプルでも、再編集ではキャッシュ済みの Pack 原稿ではなく、サーバーが審査した案件の本文に戻す
+    openCaseMenu()
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.action.edit_original' }))
+    expect(screen.getByLabelText('workbench.document.label')).toHaveValue(OFFICE_SAMPLE_CASE.original_document)
+    expect(screen.getByLabelText('workbench.title.label')).toHaveValue(OFFICE_SAMPLE_CASE.title)
+    expect(screen.getByLabelText('workbench.document.label')).not.toHaveValue('不動産広告 の審査対象原稿')
+
+    // 利用者が手元の正本を選んだ場合は、その正本と突合するためファイル取込経路で送る
+    fireEvent.change(screen.getByLabelText('workbench.master.intake_label'), {
+      target: { files: [new File(['xlsx-bytes'], '自社物件台帳.xlsx')] },
+    })
+    loadSample()
+    await waitFor(() =>
+      expect(mockFetch.mock.calls.some((c) => String(c[0]).endsWith('/api/workbench/cases/upload'))).toBe(true),
+    )
+    expect(createCaseCalls()).toHaveLength(1)
+  })
+
+  it('groups organization-shared packs right after the primary packs and badges them in the admin tabs', async () => {
+    const orgPack = {
+      ...makePack('org-real-estate-2026', '全社 不動産広告基準', '広告審査部'),
+      is_custom: true,
+      pack_tier: 'organization',
+      scope: 'organization',
+    }
+    const domains = {
+      ...PHASE3_DOMAINS,
+      can_manage_org_packs: false,
+      domains: [
+        ...PHASE3_DOMAINS.domains,
+        { ...makePack('custom-ad', '自社広告基準', '広告審査'), is_custom: true, pack_tier: 'custom' },
+        orgPack,
+      ],
+    }
+    mockWorkbenchApi(domains)
+
+    const { unmount } = render(<ReviewWorkbench t={t} />)
+    const packSelect = await screen.findByRole('combobox', { name: 'workbench.domains.label' })
+    await waitFor(() => expect(packSelect).toHaveValue('real_estate'))
+    const groups = within(packSelect).getAllByRole('group')
+    expect(groups.map((group) => group.getAttribute('label'))).toEqual([
+      'workbench.domains.group.primary',
+      'workbench.domains.group.organization',
+      'workbench.domains.group.template',
+      'workbench.domains.group.custom',
+    ])
+    expect(within(groups[1]).getAllByRole('option').map((option) => option.getAttribute('value'))).toEqual([
+      'org-real-estate-2026',
+    ])
+    unmount()
+
+    render(<ReviewWorkbench t={t} presenterMode />)
+    const orgTab = await screen.findByRole('tab', { name: /全社 不動産広告基準/ })
+    expect(orgTab).toHaveAttribute('data-pack-tier', 'organization')
+    expect(orgTab).toHaveAccessibleDescription('workbench.domains.group.organization')
+    expect(within(orgTab).getByText('workbench.domains.org_badge')).toBeInTheDocument()
+    expect(within(orgTab).queryByText('Custom')).not.toBeInTheDocument()
+    expect(within(screen.getByRole('tab', { name: /自社広告基準/ })).getByText('Custom')).toBeInTheDocument()
   })
 })
