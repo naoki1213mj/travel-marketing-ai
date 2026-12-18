@@ -9,6 +9,7 @@
   `道路距離m`）の両方を解釈し、単位を除いた名前で列の種類を判定したうえで単位（坪 → ㎡ 換算等）を保持する。
 - レコード同定は「原稿中に識別キーが一意に一致する 1 行」だけを対象にし、複数行一致（曖昧）・0 行一致の場合は
   確認専用の指摘（置換案なし）を出して手動選択（`selected_row_index`）を求める。金額が近いだけの推測突合は行わない。
+  Pack の正本列突合ルール（`MasterColumnRule`）のキー列も識別キー列（ID）として同定に使う。
   英数字 ID・数字のみの ID とも前後に英数字・`_`・`.`・`-` が隣接する出現には一致させず（`A01` は `A01-2` / `A01.2` /
   `A010` に、`123456` は `123456-2` に一致しない）、数字のみの ID は金額・面積等の単位が続く数値には一致させない。
 - 突合範囲（対象セクション）は厳格に決め、対象外の記載・別物件の見出し区間にしかない記載・手動選択した行のキーが
@@ -36,12 +37,15 @@ import io
 import math
 import re
 import unicodedata
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
+from dataclasses import replace as dataclass_replace
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import PurePath
 from typing import Literal
 
+from src.domain_packs import MasterColumnRule
 from src.workbench import (
     MasterCellCitation,
     MasterDatasetSummary,
@@ -127,7 +131,7 @@ _UNIT_PAREN_RE = re.compile(r"[(（\[［]([^)）\]］]*)[)）\]］]")
 _ASCII_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9\-_./]*$")
 
 _AMOUNT_PATTERN = (
-    r"(?:(?P<oku>\d{1,4})億(?:(?P<oku_man>\d{1,3}(?:,\d{3})*|\d{1,4})万)?円"
+    r"(?:(?P<oku>\d{1,4}(?:\.\d+)?)億(?:(?P<oku_man>\d{1,3}(?:,\d{3})*|\d{1,4})万)?円"
     r"|(?P<man>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)万円"
     r"|¥\s*(?P<yen_symbol>\d{1,3}(?:,\d{3})+|\d+)"
     r"|(?P<yen>\d{1,3}(?:,\d{3})+|\d+)円)"
@@ -152,7 +156,7 @@ _PRICE_TAIL = (
     r"\s*(?:\((?P<tax_a>" + _TAX_WORD + r")\))?\s*[:：]?\s*"
     r"(?:\((?P<tax_b>" + _TAX_WORD + r")\)|(?P<tax_c>税込み?|税抜き?|税別))?"
     r"\s*(?:約\s*)?(?P<val>" + _AMOUNT_PATTERN + ")"
-    r"(?:\s*\(\s*(?P<tax_d>" + _TAX_WORD + r")\s*\)|\s*(?P<tax_e>" + _TAX_WORD + r")(?![価額]))?"
+    r"(?:\s*\(\s*(?P<tax_d>" + _TAX_WORD + r")\s*\)|\s*(?P<tax_e>" + _TAX_WORD + r")(?![価額]|金額))?"
 )
 _TAX_EXCL_RE = re.compile(r"税抜|税別|本体|\+税")
 # 価格の記載と同じ句（区切り記号・次の金額の手前まで）にある税区分の表記。次の金額の直前に付いた税区分
@@ -160,9 +164,9 @@ _TAX_EXCL_RE = re.compile(r"税抜|税別|本体|\+税")
 _PRICE_CLAUSE_SEPARATORS = "/|、。;"
 _CLAUSE_TAX_INCL_RE = re.compile(r"税込")
 _CLAUSE_TAX_EXCL_RE = re.compile(r"税抜|税別|\+税|本体価格")
-_TAX_WORD_BEFORE_AMOUNT_RE = re.compile(r"(?:税込み?|税抜き?|税別|本体(?:価格)?|\+税)\s*[:：]?\s*(?:約\s*)?$")
+_TAX_WORD_BEFORE_AMOUNT_RE = re.compile(r"(?:税込み?|税抜き?|税別|本体|\+税)(?:価格|金額)?\s*[:：]?\s*(?:約\s*)?$")
 _TAX_WORD_AFTER_PREV_AMOUNT_RE = re.compile(
-    r"^\s*(?:\(\s*(?:税込み?|税抜き?|税別|\+税)\s*\)|(?:税込み?|税抜き?|税別|\+税))"
+    r"^\s*(?:\(\s*(?:税込み?|税抜き?|税別|\+税)\s*\)|(?:税込み?|税抜き?|税別|\+税)(?![価額]|金額))"
 )
 # 列名末尾の単位（専有面積㎡ → NFKC「m2」・専有面積坪・道路距離m・価格万円・割引上限% 等）。英字の m / km は英単語の
 # 末尾（item 等）と区別するため直前が英字でない場合だけ単位とみなす
@@ -345,14 +349,19 @@ def _build_master_table(
     sheet_name: str,
     raw_rows: list[tuple[int, list[str]]],
     ref_fn,
+    extra_key_columns: tuple[str, ...] = (),
 ) -> ParsedMasterTable | None:
-    """生の行（行番号, セル文字列）からヘッダー行を特定して正本表を組み立てる（データ行がなければ None）。"""
+    """生の行（行番号, セル文字列）からヘッダー行を特定して正本表を組み立てる（データ行がなければ None）。
+
+    `extra_key_columns`（Pack の正本列突合ルールのキー列名）と一致する列名もヘッダー行の判定・識別キー列（ID）に使う。
+    """
     nonempty = [(row_no, cells) for row_no, cells in raw_rows if any(cell for cell in cells)]
     if not nonempty:
         return None
+    extra_keys = {key for key in (_header_lookup_key(name) for name in extra_key_columns) if key}
     header_pos = 0
     for pos, (_, cells) in enumerate(nonempty[:_HEADER_SCAN_ROWS]):
-        if any(_classify_header(cell) in _KEY_KINDS for cell in cells if cell):
+        if any(_classify_header(cell) in _KEY_KINDS or _header_lookup_key(cell) in extra_keys for cell in cells if cell):
             header_pos = pos
             break
     header_row_no, header_cells = nonempty[header_pos]
@@ -376,13 +385,14 @@ def _build_master_table(
         )
     if not rows or header_row_no < 1:
         return None
-    return ParsedMasterTable(
+    table = ParsedMasterTable(
         filename=filename,
         sheet_name=sheet_name,
         headers=headers,
         rows=tuple(rows),
         columns=_classify_headers(headers),
     )
+    return with_extra_key_columns(table, extra_key_columns)
 
 
 def _excel_percent_format(number_format: str) -> bool:
@@ -405,7 +415,7 @@ def _xlsx_cell_text(cell: object) -> str:
     return _cell_text(value)
 
 
-def _parse_master_xlsx(raw: bytes, filename: str) -> ParsedMasterTable:
+def _parse_master_xlsx(raw: bytes, filename: str, extra_key_columns: tuple[str, ...] = ()) -> ParsedMasterTable:
     from openpyxl import load_workbook
     from openpyxl.utils import get_column_letter
 
@@ -438,6 +448,7 @@ def _parse_master_xlsx(raw: bytes, filename: str) -> ParsedMasterTable:
                 sanitize_xml_text(sheet_name)[:60],
                 raw_rows,
                 lambda row_no, col: f"{get_column_letter(col)}{row_no}",
+                extra_key_columns,
             )
             if table is None:
                 continue
@@ -460,7 +471,7 @@ def _decode_master_csv(raw: bytes) -> str:
     raise ValueError("正本 CSV の文字コードを判別できません（UTF-8 または Shift_JIS で保存してください）。")
 
 
-def _parse_master_csv(raw: bytes, filename: str) -> ParsedMasterTable:
+def _parse_master_csv(raw: bytes, filename: str, extra_key_columns: tuple[str, ...] = ()) -> ParsedMasterTable:
     text = _decode_master_csv(raw)
     raw_rows: list[tuple[int, list[str]]] = []
     try:
@@ -474,15 +485,26 @@ def _parse_master_csv(raw: bytes, filename: str) -> ParsedMasterTable:
             raw_rows.append((row_no, [_cell_text(cell) for cell in row]))
     except csv.Error as exc:
         raise ValueError(f"正本 CSV を解析できません: {exc}") from exc
-    table = _build_master_table(filename, "CSV", raw_rows, lambda row_no, col: f"Row {row_no} / Col {col}")
+    table = _build_master_table(
+        filename, "CSV", raw_rows, lambda row_no, col: f"Row {row_no} / Col {col}", extra_key_columns
+    )
     if table is None:
         raise ValueError("正本ファイルにデータ行が見つかりません（1 行目に列名、2 行目以降にデータを入力してください）。")
     return table
 
 
-def parse_master_table(raw: bytes, filename: str) -> ParsedMasterTable:
+def parse_master_table(
+    raw: bytes,
+    filename: str,
+    *,
+    extra_key_columns: Collection[str] | None = None,
+) -> ParsedMasterTable:
     """正本ファイル（.xlsx / .csv）を解析する（5MB・2,000 データ行上限、識別キー列が必須）。
 
+    `extra_key_columns`（案件の Pack の正本列突合ルールのキー列名）と列名が一致する列（大文字小文字・空白・全角半角を
+    区別しない完全一致）は、エイリアス辞書にない列名（「管理No」等）でも識別キー列（ID）として扱う。キー列が
+    これらの列だけの正本（`管理No,販売価格(万円)`）も受け付ける。審査時も `reconcile_document_with_master` が
+    `with_extra_key_columns` で同じ列を識別キー列へ加えて対象レコードの同定に使う。
     ブロッキング処理のため、非同期コンテキストからは asyncio.to_thread で呼び出すこと。
     """
     safe_name = sanitize_xml_text(re.split(r"[\\/]", filename or "")[-1]).strip()[:120] or "master"
@@ -493,8 +515,11 @@ def parse_master_table(raw: bytes, filename: str) -> ParsedMasterTable:
         raise ValueError("正本ファイルが空です。")
     if len(raw) > MAX_MASTER_UPLOAD_BYTES:
         raise ValueError(f"正本ファイルが上限（{MAX_MASTER_UPLOAD_BYTES // (1024 * 1024)}MB）を超えています。")
+    extra = tuple(dict.fromkeys(name for name in (extra_key_columns or ()) if isinstance(name, str) and name.strip()))
     try:
-        table = _parse_master_xlsx(raw, safe_name) if ext == ".xlsx" else _parse_master_csv(raw, safe_name)
+        table = (
+            _parse_master_xlsx(raw, safe_name, extra) if ext == ".xlsx" else _parse_master_csv(raw, safe_name, extra)
+        )
     except ValueError:
         raise
     except Exception as exc:
@@ -505,6 +530,36 @@ def parse_master_table(raw: bytes, filename: str) -> ParsedMasterTable:
             "列名を確認してアップロードしてください。"
         )
     return table
+
+
+def with_extra_key_columns(table: ParsedMasterTable, column_names: tuple[str, ...] | list[str]) -> ParsedMasterTable:
+    """列名が一致する列（大文字小文字・空白・全角半角を区別しない完全一致）を識別キー列（ID）に加えた表を返す。
+
+    カスタム列ルールの `key_column` を対象レコードの同定に実際に使うため、エイリアス辞書で識別キー列と認識しない列名
+    （「管理No」「社内コード」等）も ID 列として扱う。ID 列の一致は名称列の一致より優先される。
+    """
+    extra: list[int] = []
+    key_cols = {col for kind in _KEY_KINDS for col in table.column_indexes(kind)}
+    for name in column_names:
+        index = _find_header_index(table, name)
+        if index is not None and index not in key_cols and index not in extra:
+            extra.append(index)
+    if not extra:
+        return table
+    columns = dict(table.columns)
+    columns["key_id"] = tuple(sorted({*columns.get("key_id", ()), *extra}))
+    return dataclass_replace(table, columns=columns)
+
+
+def _without_builtin_columns(table: ParsedMasterTable, cols: set[int]) -> ParsedMasterTable:
+    """組み込みの突合（価格・面積・徒歩・属性・鮮度）の対象から指定列を除いた表を返す（識別キー列は除かない）。"""
+    if not cols:
+        return table
+    columns = {
+        kind: indexes if kind in _KEY_KINDS else tuple(index for index in indexes if index not in cols)
+        for kind, indexes in table.columns.items()
+    }
+    return dataclass_replace(table, columns=columns)
 
 
 def validate_selected_row_index(table: ParsedMasterTable, selected_row_index: int | None) -> None:
@@ -534,8 +589,11 @@ def _to_decimal(text: str) -> Decimal | None:
 def _amount_from_match(match: re.Match[str]) -> tuple[int, str] | None:
     """金額表記の一致から (円単位の金額, 表記スタイル) を返す。"""
     if match.group("oku"):
+        oku_value = _to_decimal(match.group("oku"))
+        if oku_value is None:
+            return None
         man = _to_int(match.group("oku_man")) if match.group("oku_man") else 0
-        return int(match.group("oku")) * 100_000_000 + man * 10_000, "oku"
+        return int((oku_value * Decimal("100000000")).quantize(Decimal("1"))) + man * 10_000, "oku"
     if match.group("man"):
         value = _to_decimal(match.group("man"))
         return (int(value * 10_000), "man") if value is not None else None
@@ -1453,11 +1511,17 @@ def _check_price(ctx: _CheckContext, row: MasterRow) -> None:
       （税込列の値と一致する記載は総額表示として指摘しない）
     - 候補の列が複数あり特定できない記載は、いずれの正本値とも一致しない場合に確認専用の指摘を出す
     突合する列を 1 つに特定して比較した記載の範囲だけを `ctx.price_spans` に記録する（自由記述規程の BYOD-PRICE の重複排除用）。
+    カスタム列ルールが比較列にした価格列は、ルールが突合した記載をルールの指摘に任せ、ルールのラベルで拾えない記載
+    （「価格: …」「税込価格: …」等）だけをルールの許容誤差（Decimal・円単位）で突合する。
     """
     columns = _price_columns(ctx.table, row)
     if not columns:
         return
     ctx.price_evaluated = True
+
+    def _price_match(col: int, amount: int, expected: int) -> bool:
+        return ctx.within_column_tolerance(col, Decimal(amount), Decimal(expected))
+
     all_labels = {label for labels in _PRICE_FAMILY_LABELS.values() for label in labels} | {c.label for c in columns if c.label}
     labels_re = _label_alternation(sorted(all_labels))
     pattern = re.compile(rf"(?P<label>{labels_re}){_PRICE_TAIL}")
@@ -1495,21 +1559,30 @@ def _check_price(ctx: _CheckContext, row: MasterRow) -> None:
             label=_price_column_label(column), severity="high", expected_display=_format_yen(column.expected, "man"),
         )
         ctx.record_price_spans(scoped_candidates)
+        other_match = False
+        if column.col in ctx.custom_tolerances:
+            covered = [c for c in scoped_candidates if ctx.covered_by_custom_rule(column.col, c)]
+            other_match = any(_price_match(column.col, c.value.amount, column.expected) for c in covered)
+            scoped_candidates = [c for c in scoped_candidates if not ctx.covered_by_custom_rule(column.col, c)]
+            unassigned_candidates = [c for c in unassigned_candidates if not ctx.covered_by_custom_rule(column.col, c)]
         _emit_field_findings(
             ctx.builder,
             spec,
             scoped_candidates,
             unassigned_candidates,
-            lambda c, exp=column.expected: c.value.amount == exp,
+            lambda c, col=column.col, exp=column.expected: _price_match(col, c.value.amount, exp),
             lambda c, exp=column.expected: _format_yen(exp, c.style),
             issue_suffix="価格の誤表示は不当表示（おとり広告・二重価格表示）のおそれがあります。",
+            other_match_in_scope=other_match,
         )
 
     for candidate, pool, tax_ambiguous in unresolved:
         observation = candidate.value
+        if any(c.col in ctx.custom_tolerances and ctx.covered_by_custom_rule(c.col, candidate) for c in pool):
+            continue
         listing = " / ".join(f"{_price_column_label(c)}: {_format_yen(c.expected, 'man')}" for c in pool)[:160]
         if tax_ambiguous:
-            if any(c.tax == "incl" and c.expected == observation.amount for c in pool):
+            if any(c.tax == "incl" and _price_match(c.col, observation.amount, c.expected) for c in pool):
                 continue
             ctx.builder.add(
                 rule_id="MASTER-PRICE-MISMATCH",
@@ -1525,7 +1598,7 @@ def _check_price(ctx: _CheckContext, row: MasterRow) -> None:
                 replacement=None,
             )
             continue
-        if any(c.expected == observation.amount for c in pool):
+        if any(_price_match(c.col, observation.amount, c.expected) for c in pool):
             continue
         ctx.builder.add(
             rule_id="MASTER-PRICE-MISMATCH",
@@ -1600,14 +1673,29 @@ def _check_area(ctx: _CheckContext, row: MasterRow) -> None:
         )
         in_scope, unassigned = ctx.collect(pattern, _area_value)
         ctx.area_lines.update(c.line_idx + 1 for c in in_scope)
+        scoped_eval, unassigned_eval, other_match = in_scope, unassigned, False
+        is_area_match = _area_match
+        tolerance = ctx.custom_tolerances.get(col)
+        if tolerance is not None:
+            # カスタム列ルールが比較列にした面積列: ルールが突合した記載はルールの指摘に任せ、残りをルールの許容誤差でも一致とみなす
+            def _area_match_with_tolerance(
+                c: _Candidate, base=_area_match, exp: Decimal = expected, tol: float = tolerance
+            ) -> bool:
+                return base(c) or _within_tolerance(Decimal(c.value), exp, tol)
+
+            is_area_match = _area_match_with_tolerance
+            other_match = any(is_area_match(c) for c in in_scope if ctx.covered_by_custom_rule(col, c))
+            scoped_eval = [c for c in in_scope if not ctx.covered_by_custom_rule(col, c)]
+            unassigned_eval = [c for c in unassigned if not ctx.covered_by_custom_rule(col, c)]
         _emit_field_findings(
             ctx.builder,
             spec,
-            in_scope,
-            unassigned,
-            _area_match,
+            scoped_eval,
+            unassigned_eval,
+            is_area_match,
             lambda c, exp=expected: f"{_format_number(exp)}㎡",
             issue_suffix="面積の誤表示は物件の内容について誤認させる不当表示のおそれがあります。",
+            other_match_in_scope=other_match,
         )
         # 正本の面積から算出した坪数と、同じ記載に併記された坪数の検算（3% 超の乖離）
         tsubo_spec = _FieldSpec(
@@ -2027,6 +2115,23 @@ class _CheckContext:
     area_spans: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
     price_spans: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
     price_evaluated: bool = False
+    # カスタム列ルールが比較列にした組み込みの価格・面積列 → ルールの許容誤差（%）と、ルールが突合した記載の範囲
+    custom_tolerances: dict[int, float] = field(default_factory=dict)
+    custom_spans: dict[int, list[tuple[int, int, int]]] = field(default_factory=dict)
+
+    def covered_by_custom_rule(self, col: int, candidate: _Candidate) -> bool:
+        """記載が列 `col` を比較列にしたカスタム列ルールで既に突合した記載（同じ行の重なる範囲）かを返す。"""
+        return any(
+            line_idx == candidate.line_idx and start < candidate.end and candidate.start < end
+            for line_idx, start, end in self.custom_spans.get(col, ())
+        )
+
+    def within_column_tolerance(self, col: int, observed: Decimal, expected: Decimal) -> bool:
+        """列 `col` を比較列にしたカスタム列ルールの許容誤差（なければ完全一致）で、Decimal の値が一致するかを返す。"""
+        tolerance = self.custom_tolerances.get(col)
+        if tolerance is None:
+            return observed == expected
+        return _within_tolerance(observed, expected, tolerance)
 
     def record_price_spans(self, candidates: list[_Candidate]) -> None:
         """正本の価格列で実際に突合した価格の記載範囲（1 始まり行番号 → 原文の文字範囲）を記録する。"""
@@ -2040,12 +2145,16 @@ class _CheckContext:
         pattern: re.Pattern[str],
         value_fn,
         *,
-        group: str | None = "val",
+        group: str | tuple[str, ...] | None = "val",
         span_to_end: bool = False,
         span_to_percent: bool = False,
         accept=None,
     ) -> tuple[list[_Candidate], list[_Candidate]]:
-        """範囲内・帰属不能範囲それぞれのラベル付き記載を返す（`accept(line, match)` が False の一致は除外）。"""
+        """範囲内・帰属不能範囲それぞれのラベル付き記載を返す（`accept(line, match)` が False の一致は除外）。
+
+        `group` に複数のグループ名を渡した場合は、一致に参加した最初のグループの範囲を記載の範囲とする。
+        """
+        group_names = (group,) if isinstance(group, str) else group
 
         def _collect(lines: set[int]) -> list[_Candidate]:
             candidates: list[_Candidate] = []
@@ -2054,10 +2163,13 @@ class _CheckContext:
                 for found in pattern.finditer(line.norm):
                     if accept is not None and not accept(line, found):
                         continue
-                    if group is None:
+                    if group_names is None:
                         norm_start, norm_end = found.span()
                     else:
-                        norm_start, norm_end = found.span(group)
+                        name = next((name for name in group_names if found.span(name) != (-1, -1)), None)
+                        if name is None:
+                            continue
+                        norm_start, norm_end = found.span(name)
                         if span_to_end:
                             norm_end = found.end()
                     if span_to_percent:
@@ -2075,6 +2187,326 @@ class _CheckContext:
             return candidates
 
         return _collect(self.scope), _collect(self.unassigned)
+
+
+# ---------------------------------------------------------------------------
+# カスタム列ルール（Pack の MasterColumnRule: 任意の正本列と原稿の「列ラベル: 値」の決定的突合）
+# ---------------------------------------------------------------------------
+
+_CUSTOM_NUMBER_VALUE = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
+_CUSTOM_CELL_NUMBER_RE = re.compile(r"(?P<num>\d+(?:\.\d+)?)\s*(?P<unit>[^\d\s.,]{0,6})")
+# 数値の単位 → (種類, 基準単位への倍率)。同じ種類の単位どうしだけ基準単位へ換算して比較する（万円 ↔ 円、坪 ↔ ㎡ 等）
+_CUSTOM_UNIT_FACTORS: dict[str, tuple[str, Decimal]] = {
+    "億円": ("yen", Decimal(100_000_000)),
+    "億": ("yen", Decimal(100_000_000)),
+    "万円": ("yen", Decimal(10_000)),
+    "万": ("yen", Decimal(10_000)),
+    "千円": ("yen", Decimal(1_000)),
+    "円": ("yen", Decimal(1)),
+    "平方メートル": ("area", Decimal(1)),
+    "平方m": ("area", Decimal(1)),
+    "平米": ("area", Decimal(1)),
+    "sqm": ("area", Decimal(1)),
+    "m2": ("area", Decimal(1)),
+    "坪": ("area", Decimal(str(_SQM_PER_TSUBO))),
+    "%": ("percent", Decimal(1)),
+    "km": ("length", Decimal(1_000)),
+    "メートル": ("length", Decimal(1)),
+    "m": ("length", Decimal(1)),
+}
+_CUSTOM_UNIT_TOKENS = tuple(sorted(_CUSTOM_UNIT_FACTORS, key=len, reverse=True))
+# 列ラベルの直前に許す区切り（行頭・空白・記号・箇条書き記号）。「総階数」の「階数」のような語の一部には一致させない
+_CUSTOM_LABEL_BOUNDARY = r"(?<![^\s|/、,。・()「」『』【】\[\]<>*#:;■□●○◆◇★☆※\-])"
+# 列ラベルと値の区切りの間に許す括弧書きの補足（「販売価格（税込）: 9,500万円」の「（税込）」）
+_CUSTOM_LABEL_QUALIFIER = r"(?:\s*[（(](?P<qual>[^）)\n]{1,12})[）)])?"
+# 原稿の数値の記載: 億・万の金額表記（1億2,800万円）・¥ 表記・単位付き（任意）の数値。数値の途中・金額表記の途中で切らない
+_CUSTOM_NUMERIC_TAIL = (
+    r"\s*[:：]?\s*(?:約\s*)?"
+    r"(?:(?P<oku_val>(?P<oku>\d{1,4})\s*億\s*(?:(?P<oku_man>\d{1,3}(?:,\d{3})+|\d{1,4})\s*万)?(?:\s*円)?)"
+    r"|(?P<yen_val>¥\s*(?P<yen_symbol>\d{1,3}(?:,\d{3})+|\d+))"
+    r"|(?P<val>" + _CUSTOM_NUMBER_VALUE + r")\s*"
+    r"(?P<unit>億円|億|万円|万|千円|円|平方メートル|平方m|平米|m2(?!\d)|坪|%|km(?![a-z])|メートル|m(?![a-z0-9]))?)"
+    r"(?![\d,.億万千])"
+)
+# 文字列値の記載を区切る記号（NFKC 後: ／ → /・｜ → |・（ → (）。値に含まれない場合だけ空白・読点（,）・中黒も区切りとする
+_CUSTOM_TEXT_STRONG_STOPS = "\n。、/|("
+_CUSTOM_TEXT_WEAK_STOPS = ",・"
+
+
+@dataclass(frozen=True, slots=True)
+class _CustomNumber:
+    """原稿の数値の記載（`value` は記載の単位での値。億・万・¥ の金額表記は円）と、原稿の単位へ換算した正本の値。"""
+
+    value: Decimal
+    unit: str
+    text: str
+    style: str
+    expected: Decimal
+
+
+def _header_lookup_key(text: str) -> str:
+    """列名の完全一致照合用キー（NFKC・空白除去・小文字化）。"""
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or "")).lower()
+
+
+def _find_header_index(table: ParsedMasterTable, column: str) -> int | None:
+    target = _header_lookup_key(column)
+    if not target:
+        return None
+    return next((index for index, header in enumerate(table.headers) if _header_lookup_key(header) == target), None)
+
+
+def _master_cell_number(value: str) -> Decimal | None:
+    """正本セル値が数値（末尾に 6 文字以内の単位を許容: 15 / 15階 / 66.0㎡）なら Decimal を返す。"""
+    norm = unicodedata.normalize("NFKC", value or "").replace(",", "").strip()
+    match = _CUSTOM_CELL_NUMBER_RE.fullmatch(norm)
+    return _to_decimal(match.group("num")) if match else None
+
+
+def _unit_token(text: str) -> str:
+    """文字列に含まれる既知の単位（最長一致）を返す（なければ ""）。"""
+    norm = unicodedata.normalize("NFKC", text or "").lower()
+    return next((token for token in _CUSTOM_UNIT_TOKENS if token in norm), "")
+
+
+def _master_cell_unit(value: str, header: str) -> str:
+    """正本の数値の単位（セル値の末尾の単位を優先し、なければ列名の単位: 販売価格(万円) → 万円）を返す。"""
+    norm = unicodedata.normalize("NFKC", value or "").replace(",", "").strip()
+    match = _CUSTOM_CELL_NUMBER_RE.fullmatch(norm)
+    suffix = match.group("unit").lower() if match else ""
+    if suffix in _CUSTOM_UNIT_FACTORS:
+        return suffix
+    return _unit_token(_header_units(header))
+
+
+def _expected_in_observed_unit(expected: Decimal, master_unit: str, observed_unit: str, observed_text: str) -> Decimal | None:
+    """正本の数値を原稿の記載の単位へ換算する。
+
+    どちらかの単位が不明・同じ単位の場合は換算しない。種類の異なる単位（金額と面積等）は比較できないため None を返す。
+    金額（億円・万円・千円・円）は 10 のべき乗の換算で割り切れるため丸めずに Decimal で厳密に比較する（`0.9億円` を
+    `8,980万円` と一致扱いにしない）。坪 → ㎡ 等の割り切れない換算は原稿の表記の小数桁へ丸めて表示精度で比較する。
+    """
+    if not master_unit or not observed_unit or master_unit == observed_unit:
+        return expected
+    master_kind, master_factor = _CUSTOM_UNIT_FACTORS[master_unit]
+    observed_kind, observed_factor = _CUSTOM_UNIT_FACTORS[observed_unit]
+    if master_kind != observed_kind:
+        return None
+    converted = expected * master_factor / observed_factor
+    if master_kind == "yen":
+        return converted
+    decimals = len(observed_text.partition(".")[2])
+    return converted.quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_UP)
+
+
+def _custom_number(found: re.Match[str], expected: Decimal, master_unit: str) -> _CustomNumber | None:
+    """原稿の数値の記載を読み、正本の値を記載の単位へ換算した観測値を返す（比較できない単位の記載は None）。"""
+    if found.group("oku_val"):
+        man = _to_int(found.group("oku_man")) if found.group("oku_man") else 0
+        value, unit, text, style = Decimal(int(found.group("oku")) * 100_000_000 + man * 10_000), "円", "", "oku"
+    elif found.group("yen_val"):
+        text = found.group("yen_symbol")
+        value, unit, style = Decimal(_to_int(text)), "円", "yen_symbol"
+    else:
+        text = found.group("val")
+        parsed = _to_decimal(text)
+        if parsed is None:
+            return None
+        value, unit, style = parsed, found.group("unit") or "", ""
+    converted = _expected_in_observed_unit(expected, master_unit, unit, text)
+    if converted is None:
+        return None
+    return _CustomNumber(value=value, unit=unit, text=text, style=style, expected=converted)
+
+
+def _custom_number_replacement(observed: _CustomNumber) -> str:
+    """正本の値を原稿の記載の単位・表記（億・万の金額表記 / ¥ 表記 / 3 桁区切り）で整形する。"""
+    if observed.style in ("oku", "yen_symbol"):
+        return _format_yen(int(observed.expected), observed.style)
+    return _format_number_like(observed.expected, observed.text)
+
+
+def _custom_text_value_pattern(expected: str) -> str:
+    """文字列値の記載を、値の区切り記号（正本の値に含まれる空白・読点・中黒は区切りにしない）の手前まで捕捉するパターン。
+
+    正本の値が空白を含む（`Alpha Realty`）場合は空白で途切れさせず、同じ行の次の「ラベル:」の手前までを値とする。
+    """
+    norm = unicodedata.normalize("NFKC", expected or "")
+    stops = _CUSTOM_TEXT_STRONG_STOPS + "".join(ch for ch in _CUSTOM_TEXT_WEAK_STOPS if ch not in norm)
+    if not re.search(r"\s", norm):
+        stops += r"\s"
+    return (
+        rf"(?P<val>[^{stops}\s][^{stops}]*?)"
+        rf"(?=\s*(?:$|[{stops}]|\s[^\s:：{stops}]{{1,20}}[:：]))"
+    )
+
+
+def _within_tolerance(observed: Decimal, expected: Decimal, tolerance_percent: float) -> bool:
+    if observed == expected:
+        return True
+    if expected == 0:
+        return False
+    return abs(observed - expected) / abs(expected) * 100 <= Decimal(str(tolerance_percent))
+
+
+def _format_number_like(value: Decimal, observed: str) -> str:
+    """正本の数値を原稿の表記（3 桁区切りの有無）に合わせて整形する。"""
+    text = _format_number(value)
+    if "," not in observed:
+        return text
+    integer, _, fraction = text.partition(".")
+    grouped = f"{int(integer):,}"
+    return f"{grouped}.{fraction}" if fraction else grouped
+
+
+def _check_custom_columns(ctx: _CheckContext, row: MasterRow, rules: list[MasterColumnRule]) -> None:
+    """Pack のカスタム列ルールを対象レコードの正本セル値と原稿の「列ラベル: 値」の記載で決定的に突合する。
+
+    数値セルは `tolerance_percent`（%）以内の差を一致とみなし、文字列セルは正規化後の完全一致で判定する。
+    正本にキー列・比較列がない場合は、ルールを実行できなかったことを確認専用の指摘で明示する（黙って省略しない）。
+    """
+    table = ctx.table
+    for rule in rules:
+        key_col = _find_header_index(table, rule.key_column)
+        col = _find_header_index(table, rule.target_column)
+        start = len(ctx.builder.findings)
+        if key_col is None or col is None:
+            missing = " / ".join(
+                f"「{name}」" for name, index in ((rule.key_column, key_col), (rule.target_column, col)) if index is None
+            )
+            ctx.builder.add(
+                rule_id=rule.rule_id,
+                category=rule.category,
+                severity="low",
+                title=f"正本列突合ルール「{rule.title}」の列 {missing} が正本にありません",
+                issue=(
+                    f"正本「{table.filename}」（{table.sheet_name}）に列 {missing} が見つからないため、"
+                    f"正本列突合ルール「{rule.title}」を実行できませんでした。"
+                ),
+                guidance="Pack の正本列突合ルールの列名を正本の見出しと完全一致させるか、対応する正本を添付して再審査してください。",
+            )
+        else:
+            _check_custom_column(ctx, row, rule, col)
+        for finding in ctx.builder.findings[start:]:
+            if finding.rule_id == rule.rule_id:
+                finding.evidence_citation = rule.citation
+                if rule.guidance:
+                    finding.suggested_guidance = rule.guidance[:380]
+
+
+def _column_labels(header: str, fallback: str) -> list[str]:
+    """正本列名から原稿の記載と照合するラベル候補（括弧書きを除いた列名・末尾の単位も除いた列名）を返す。
+
+    末尾の単位を除くと 1 文字になる列名（「区分」→「区」等）は単位ではなく語の一部のため、除いた候補を使わない。
+    """
+    norm = unicodedata.normalize("NFKC", header or "")
+    base = re.sub(r"\s+", "", _UNIT_PAREN_RE.sub("", norm)).strip()
+    stripped = _strip_header_unit(base)[0]
+    labels = [label for label in dict.fromkeys((base, stripped)) if len(label) >= 2]
+    return labels or [unicodedata.normalize("NFKC", fallback).strip()]
+
+
+@dataclass(frozen=True, slots=True)
+class _CustomColumnMatcher:
+    """カスタム列ルール 1 件の記載の捕捉パターン・値の読み取り・一致判定・置換案。"""
+
+    spec: _FieldSpec
+    pattern: re.Pattern[str]
+    value_fn: Callable[[re.Match[str]], object]
+    group: tuple[str, ...]
+    accept: Callable[[_MatchLine, re.Match[str]], bool]
+    is_match: Callable[[_Candidate], bool]
+    replacement: Callable[[_Candidate], str]
+
+    def collect(self, ctx: _CheckContext) -> tuple[list[_Candidate], list[_Candidate]]:
+        return ctx.collect(self.pattern, self.value_fn, group=self.group, accept=self.accept)
+
+
+def _custom_qualifier_accepted(
+    header: str, *, is_currency: bool = False
+) -> Callable[[_MatchLine, re.Match[str]], bool]:
+    """列ラベル直後の括弧書きや金額直後の税区分（税込 / 税抜・税別）が正本列の税区分と両立する記載だけを受け付ける。
+
+    税区分の明記がない正本列は税込・区分なしの記載とだけ、税抜（税別）の正本列は税抜の記載とだけ突合する（組み込みの
+    価格突合と同じ基準）。金額以外の列では同じ行の他項目の税表記を拾わない。
+    """
+    header_tax = _tax_kind(unicodedata.normalize("NFKC", header or ""))
+
+    def _accept(line: _MatchLine, found: re.Match[str]) -> bool:
+        observed_tax = _tax_kind(found.group("qual") or "")
+        if not observed_tax:
+            groups = found.groupdict()
+            matched_unit = (groups.get("unit") or "").lower()
+            currency_match = (
+                is_currency
+                or bool(header_tax)
+                or bool(groups.get("oku_val") or groups.get("yen_val"))
+                or _CUSTOM_UNIT_FACTORS.get(matched_unit, ("", Decimal(0)))[0] == "yen"
+            )
+            if currency_match:
+                trailing = _TAX_WORD_AFTER_PREV_AMOUNT_RE.match(line.norm[found.end() :])
+                observed_tax = (
+                    _tax_kind(trailing.group(0))
+                    if trailing
+                    else _price_clause_tax(line.norm, found.start(), found.end())
+                )
+        if not observed_tax:
+            return True
+        return header_tax == "excl" if observed_tax == "excl" else header_tax != "excl"
+
+    return _accept
+
+
+def _custom_column_matcher(
+    table: ParsedMasterTable, row: MasterRow, rule: MasterColumnRule, col: int
+) -> _CustomColumnMatcher | None:
+    """カスタム列ルール 1 件の突合条件を、対象レコードの正本セル値から組み立てる（セルが空なら None）。
+
+    記載は語の一部ではない列ラベル（「総階数」の「階数」は対象外）と、任意の括弧書きの補足（「販売価格（税込）」）の直後を読む。
+    数値セルは正本（セル値の単位、なければ列名の単位: 販売価格(万円)）と原稿の記載の単位（万円・円・億円・坪・㎡ 等）を
+    同じ種類どうしで換算して `tolerance_percent` 以内の差を一致とみなし（金額は Decimal で厳密に比較）、置換案は原稿の
+    単位・表記で示す。文字列セルは値の区切り記号の手前までの記載全体（「Alpha Realty」）を正規化後の完全一致で判定する。
+    """
+    expected = row.values[col].strip()
+    if not expected:
+        return None
+    header = table.headers[col]
+    labels = _column_labels(header, rule.target_column)
+    spec = _field_spec(
+        table, row, col, rule_id=rule.rule_id, category=rule.category, label=min(labels, key=len), severity=rule.severity
+    )
+    escaped = _CUSTOM_LABEL_BOUNDARY + _label_alternation(labels) + _CUSTOM_LABEL_QUALIFIER
+    expected_number = _master_cell_number(expected)
+    if expected_number is not None:
+        master_unit = _master_cell_unit(expected, header)
+        is_currency = _CUSTOM_UNIT_FACTORS.get(master_unit, ("", Decimal(0)))[0] == "yen"
+        return _CustomColumnMatcher(
+            spec=spec,
+            pattern=re.compile(escaped + _CUSTOM_NUMERIC_TAIL),
+            value_fn=lambda found: _custom_number(found, expected_number, master_unit),
+            group=("oku_val", "yen_val", "val"),
+            accept=_custom_qualifier_accepted(header, is_currency=is_currency),
+            is_match=lambda c: _within_tolerance(c.value.value, c.value.expected, rule.tolerance_percent),
+            replacement=lambda c: _custom_number_replacement(c.value),
+        )
+    return _CustomColumnMatcher(
+        spec=spec,
+        pattern=re.compile(escaped + r"(?:\s*[:：]\s*|\s+)" + _custom_text_value_pattern(expected)),
+        value_fn=lambda found: found.group("val"),
+        group=("val",),
+        accept=_custom_qualifier_accepted(header, is_currency=False),
+        is_match=lambda c: _norm_compact(str(c.value)) == _norm_compact(expected),
+        replacement=lambda _c: expected,
+    )
+
+
+def _check_custom_column(ctx: _CheckContext, row: MasterRow, rule: MasterColumnRule, col: int) -> None:
+    """カスタム列ルール 1 件を、対象レコードの正本セル値と原稿の「列ラベル: 値」の記載で突合する（`_custom_column_matcher`）。"""
+    matcher = _custom_column_matcher(ctx.table, row, rule, col)
+    if matcher is None:
+        return
+    in_scope, unassigned = matcher.collect(ctx)
+    _emit_field_findings(ctx.builder, matcher.spec, in_scope, unassigned, matcher.is_match, matcher.replacement)
 
 
 def _summary_values(master: ParsedMasterTable, row: MasterRow, header_chars: int, value_chars: int, max_cols: int) -> dict[str, str]:
@@ -2146,8 +2578,15 @@ def reconcile_document_with_master(
     *,
     selected_row_index: int | None = None,
     today: date | None = None,
+    custom_column_rules: list[MasterColumnRule] | None = None,
 ) -> MasterReconcileResult:
     """原稿と正本を決定的に突合し、案件へ保存するサマリと正本突合指摘（セル座標付き）を返す。
+
+    `custom_column_rules`（Pack の正本列突合ルール）は、組み込みの価格・面積・徒歩・属性・鮮度の突合に続けて
+    対象レコードの指定列と原稿の「列ラベル: 値」の記載を同じ突合範囲で決定的に突合する。ルールの `key_column` は
+    対象レコードの同定（識別キー列・ID）に使う。実行できるルールの比較列は、徒歩・属性・鮮度の組み込みの突合からは除き、
+    価格・面積の組み込みの突合ではルールが突合した記載を除いた残りの記載（ルールのラベルで拾えない記載）をルールの
+    許容誤差で突合する。
 
     突合範囲（対象セクション）は次のとおり厳格に決める（範囲外の記載は自動置換しない）。
 
@@ -2161,6 +2600,9 @@ def reconcile_document_with_master(
     - どのキーも原稿にない手動選択: 複数の物件・商品を並べた原稿なら突合範囲なし、それ以外は原稿全体
     """
     validate_selected_row_index(master, selected_row_index)
+    rules = list(custom_column_rules or [])
+    # カスタム列ルールのキー列は、列名のエイリアス辞書にない列名でも識別キー列（ID）として対象レコードの同定に使う
+    master = with_extra_key_columns(master, [rule.key_column for rule in rules])
     today = today or datetime.now(_JST).date()
     doc_lines = document.splitlines()
     match_lines = [_MatchLine.of(line) for line in doc_lines]
@@ -2268,19 +2710,44 @@ def reconcile_document_with_master(
         scope -= _declared_elsewhere_lines(total, explicit_target, foreign_declared_lines, content_lines)
     unassigned = everything - scope - foreign
 
+    # カスタム列ルールが実行できる（キー列・比較列とも正本にある）比較列は、組み込みの徒歩・属性・鮮度の突合（許容誤差なし）の
+    # 対象から除く（同じ列を矛盾する基準で二重に判定しない）。組み込みの価格・面積の列は除かず、ルールが突合した記載は
+    # ルールの指摘に任せ、ルールのラベルで拾えない記載（「価格: …」「税込価格: …」等）だけをルールの許容誤差で突合する
+    custom_rules_by_col: dict[int, list[MasterColumnRule]] = {}
+    for rule in rules:
+        target_col = _find_header_index(master, rule.target_column)
+        if target_col is not None and _find_header_index(master, rule.key_column) is not None:
+            custom_rules_by_col.setdefault(target_col, []).append(rule)
+    price_area_cols = {*master.column_indexes("price"), *master.column_indexes("area")}
+    custom_tolerances = {
+        col: min(rule.tolerance_percent for rule in col_rules)
+        for col, col_rules in custom_rules_by_col.items()
+        if col in price_area_cols
+    }
     ctx = _CheckContext(
-        table=master,
+        table=_without_builtin_columns(master, set(custom_rules_by_col) - set(custom_tolerances)),
         doc_lines=doc_lines,
         match_lines=match_lines,
         scope=scope,
         unassigned=unassigned,
         builder=builder,
+        custom_tolerances=custom_tolerances,
     )
+    for col in custom_tolerances:
+        for rule in custom_rules_by_col[col]:
+            matcher = _custom_column_matcher(master, matched_row, rule, col)
+            if matcher is None:
+                continue
+            rule_scoped, rule_unassigned = matcher.collect(ctx)
+            ctx.custom_spans.setdefault(col, []).extend((c.line_idx, c.start, c.end) for c in (*rule_scoped, *rule_unassigned))
     _check_price(ctx, matched_row)
     _check_area(ctx, matched_row)
     _check_walk(ctx, matched_row)
     _check_attributes(ctx, matched_row)
     _check_staleness(ctx, matched_row, today)
+    if rules:
+        ctx.table = master
+        _check_custom_columns(ctx, matched_row, rules)
     if identifier_mismatch:
         _downgrade_for_identifier_mismatch(builder, foreign_declared)
         # 別物件・別商品の可能性がある原稿では、正本との一致を根拠に計算チェック・BYOD-PRICE を置き換えない
@@ -2307,4 +2774,5 @@ __all__ = [
     "parse_master_table",
     "reconcile_document_with_master",
     "validate_selected_row_index",
+    "with_extra_key_columns",
 ]

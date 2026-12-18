@@ -13,13 +13,15 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from src.domain_packs._schema import PRIMARY_DOMAIN_PACK_IDS, DomainPack
+from src.domain_packs._schema import ORG_PACK_ID_PREFIX, PRIMARY_DOMAIN_PACK_IDS, DomainPack
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "ORG_PACK_ID_PREFIX",
     "PRIMARY_DOMAIN_PACK_IDS",
     "get_domain_pack",
+    "is_reserved_org_pack_id",
     "list_domain_packs",
     "reset_domain_pack_cache",
 ]
@@ -37,8 +39,17 @@ _PREFERRED_ORDER = (
 )
 
 
+def is_reserved_org_pack_id(pack_id: str) -> bool:
+    """組織共有 Pack 専用の予約 ID 名前空間（`org-` 接頭辞）かを返す。"""
+    return (pack_id or "").strip().lower().startswith(ORG_PACK_ID_PREFIX)
+
+
 def _load_packs_from_dir(directory: Path, *, source_label: str) -> dict[str, DomainPack]:
-    """指定ディレクトリの *.json Pack を Pydantic 検証付きで読み込む。"""
+    """指定ディレクトリの *.json Pack を Pydantic 検証付きで読み込む。
+
+    `org-` 接頭辞は Entra ID 認証済み利用者専用の組織共有ストアだけが使える予約名前空間のため、内蔵・overlay の
+    Pack では読み込まない（匿名利用者へ組織共有 Pack と同じ ID の Pack が解決されることを防ぐ）。
+    """
     loaded: dict[str, DomainPack] = {}
     if not directory.is_dir():
         return loaded
@@ -49,6 +60,14 @@ def _load_packs_from_dir(directory: Path, *, source_label: str) -> dict[str, Dom
             pack = DomainPack.model_validate(raw)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValidationError) as exc:
             logger.warning("Domain Pack の読み込みをスキップ (%s / %s): %s", source_label, path.name, exc)
+            continue
+        if is_reserved_org_pack_id(pack.id):
+            logger.warning(
+                "組織共有予約プレフィックス 'org-' は overlay / 内蔵 Pack では使用できません (%s / %s: %s)",
+                source_label,
+                path.name,
+                pack.id,
+            )
             continue
         loaded[pack.id] = pack
     return loaded
@@ -92,6 +111,8 @@ def list_domain_packs() -> list[DomainPack]:
 
 
 def get_domain_pack(domain_id: str) -> DomainPack | None:
-    """許可リスト内の domain_id から DomainPack を返す。未登録は None。"""
+    """許可リスト内の domain_id から DomainPack を返す。未登録・`org-` 予約名前空間は None。"""
     normalized = (domain_id or "").strip().lower()
+    if is_reserved_org_pack_id(normalized):
+        return None
     return _current_registry().get(normalized)

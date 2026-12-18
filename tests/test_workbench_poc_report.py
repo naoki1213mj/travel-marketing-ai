@@ -525,7 +525,7 @@ class TestPocReportPptx:
         assert len(prs.slides) == 5
         cover, kpi, table, findings, roadmap = (_all_slide_text(s) for s in prs.slides)
         assert "PoC 精度・効果検証レポート" in cover and "ACME トラベル株式会社 御中" in cover
-        assert "PoC 基準未達 (要チューニング)" in cover and "travel v1.0.0" in cover and "PASS" not in cover
+        assert "PoC 基準未達 (要チューニング)" in cover and f"travel v{report.pack_version}" in cover and "PASS" not in cover
         for label in ("対象案件数", "再現率 Recall", "誤指摘率 FDR", "正常原稿 誤報ゼロ率", "実測処理時間", "想定工数短縮"):
             assert label in kpi
         assert f"{report.recall * 100:.1f}%" in kpi

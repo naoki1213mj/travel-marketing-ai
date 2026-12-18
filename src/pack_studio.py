@@ -20,9 +20,17 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
-from src.domain_packs import DomainPack, DomainRule, RequiredItemRule, get_domain_pack
+from src.domain_packs import (
+    DomainPack,
+    DomainRule,
+    MasterColumnRule,
+    NumericLimitSpec,
+    RequiredItemRule,
+    get_domain_pack,
+)
+from src.domain_packs._schema import MAX_CONTEXT_GUIDELINE_CHARS, MAX_CONTEXT_GUIDELINES, MAX_MASTER_COLUMN_RULES
 
 logger = logging.getLogger(__name__)
 
@@ -436,6 +444,16 @@ class DraftRequiredItemCandidate(RequiredItemRule):
                 raise ValueError(f"required_group_patterns の項目「{label}」: {exc}") from exc
         return value
 
+    @field_validator("applies_when_pattern")
+    @classmethod
+    def _validate_safe_applies_pattern(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return validate_safe_regex(value)
+        except UnsafeRegexError as exc:
+            raise ValueError(f"applies_when_pattern: {exc}") from exc
+
 
 class PackStudioDraft(BaseModel):
     """社内規程から生成した編集可能なカスタム Pack 下書き。"""
@@ -450,6 +468,12 @@ class PackStudioDraft(BaseModel):
     regulations_summary: str = Field(..., min_length=1, max_length=2000)
     rules: list[DraftRuleCandidate] = Field(default_factory=list, max_length=MAX_DRAFT_RULES)
     required_items: list[DraftRequiredItemCandidate] = Field(default_factory=list, max_length=MAX_DRAFT_REQUIRED_ITEMS)
+    # フォーム型ルール（AI 文脈チェック観点・正本突合観点）。regulations_summary 内の同じ接頭辞の行も保存時に取り込む
+    context_guidelines: list[Annotated[str, Field(max_length=MAX_CONTEXT_GUIDELINE_CHARS)]] = Field(
+        default_factory=list, max_length=MAX_CONTEXT_GUIDELINES
+    )
+    # フォーム型ルール「正本列突合」（Layer 1 の正本突合で決定的に実行する）
+    master_column_rules: list[MasterColumnRule] = Field(default_factory=list, max_length=MAX_MASTER_COLUMN_RULES)
     unextracted_clauses: list[Annotated[str, Field(max_length=1000)]] = Field(
         default_factory=list, max_length=MAX_POLICY_CLAUSES + 5
     )
@@ -796,8 +820,8 @@ def _fraction_greater_than(fraction_digits: str) -> list[str]:
     return alternatives
 
 
-def build_discount_exceed_pattern(cap: Decimal) -> str | None:
-    """割引上限 cap% を超える割引表記（NFKC 正規化後の原稿）に一致する ReDoS 安全な正規表現を返す。"""
+def _percent_exceed_number_pattern(cap: Decimal) -> str | None:
+    """上限 cap%（0 以上 100 未満・小数 2 桁まで）を超える数値部分（`%` の直前まで）に一致する選択肢を返す。"""
     if cap < 0 or cap >= 100 or cap != cap.quantize(Decimal("0.01")):
         return None
     integer = int(cap)
@@ -809,9 +833,15 @@ def build_discount_exceed_pattern(cap: Decimal) -> str | None:
     fraction_alternatives = _fraction_greater_than(fraction)
     if fraction_alternatives:
         number_alternatives.append(f"{integer}" + r"\." + f"(?:{'|'.join(fraction_alternatives)})")
-    pattern = (
-        r"(?<![\d.])(?:" + "|".join(number_alternatives) + r")\s*%\s*(?:OFF|Off|off|オフ|割引|引き|値引き?|の割引|の値引き?)"
-    )
+    return r"(?<![\d.])(?:" + "|".join(number_alternatives) + ")"
+
+
+def build_discount_exceed_pattern(cap: Decimal) -> str | None:
+    """割引上限 cap% を超える割引表記（NFKC 正規化後の原稿）に一致する ReDoS 安全な正規表現を返す。"""
+    number = _percent_exceed_number_pattern(cap)
+    if number is None:
+        return None
+    pattern = number + r"\s*%\s*(?:OFF|Off|off|オフ|割引|引き|値引き?|の割引|の値引き?)"
     if cap < 50:
         pattern = f"(?:{pattern}|半額)"
     return pattern
@@ -1447,11 +1477,14 @@ def _build_enabled_regulations_summary(
     name: str,
     rules: list[DraftRuleCandidate],
     required_items: list[DraftRequiredItemCandidate],
+    context_guidelines: list[str] | tuple[str, ...] = (),
 ) -> str:
     """有効（enabled）な各ルールの確定仕様だけから regulations_summary を組み立てる。
 
     共有の元条項文面（citation）をそのまま転記すると、同一条項から抽出した別ルールを無効化した場合でも
     無効化側の義務が AI 文脈審査へ漏れるため、有効ルールのタイトルと対象キーワードだけを使う。
+    フォーム型の AI 文脈チェック観点・正本突合観点（`context_guidelines`）は 1 行 1 観点で末尾へ入る範囲だけ併記する
+    （観点の正本は DomainPack.context_guidelines で、AI 文脈審査のプロンプトへは常に全件渡す）。
     """
     entries: list[str] = []
     seen: set[str] = set()
@@ -1477,8 +1510,22 @@ def _build_enabled_regulations_summary(
             seen.add(key)
             entries.append(summary_item)
     if not entries:
-        return _truncate(f"{name}（社内規程から生成）", 2000)
-    return _truncate("有効審査ルール: " + " / ".join(entries), 2000)
+        base_summary = _truncate(f"{name}（社内規程から生成）", 2000)
+    else:
+        base_summary = _truncate("有効審査ルール: " + " / ".join(entries), 2000)
+    if not context_guidelines:
+        return base_summary
+    guideline_lines: list[str] = []
+    room = 2000 - 1
+    for guideline in context_guidelines:
+        if len(guideline) + 1 > room - 200:
+            break
+        guideline_lines.append(guideline)
+        room -= len(guideline) + 1
+    if not guideline_lines:
+        return base_summary
+    head = _truncate(base_summary, 2000 - sum(len(line) + 1 for line in guideline_lines))
+    return "\n".join([head, *guideline_lines])
 
 
 def _synthesize_sample_document(name: str, sample_lines: list[str]) -> str:
@@ -1593,6 +1640,8 @@ def pack_to_draft(pack: DomainPack, *, base_domain_id: str | None = None) -> Pac
         required_items=[
             DraftRequiredItemCandidate(**item.model_dump(), source_clause=item.citation) for item in pack.required_items
         ],
+        context_guidelines=list(pack.context_guidelines),
+        master_column_rules=[rule.model_copy() for rule in pack.master_column_rules],
         sample_title=pack.sample_title,
         sample_document=pack.sample_document,
         sample_custom_regulation=pack.sample_custom_regulation,
@@ -1621,6 +1670,32 @@ def ensure_pack_regexes_safe(pack: DomainPack) -> None:
                 validate_safe_regex(pattern)
             except UnsafeRegexError as exc:
                 raise UnsafeRegexError(f"必須項目 {item.rule_id}「{label}」の正規表現: {exc}") from exc
+        if item.applies_when_pattern is not None:
+            try:
+                validate_safe_regex(item.applies_when_pattern)
+            except UnsafeRegexError as exc:
+                raise UnsafeRegexError(f"必須項目 {item.rule_id} の適用条件（applies_when_pattern）: {exc}") from exc
+
+
+_CONTEXT_GUIDELINE_LINE_RE = re.compile(r"^(?:AI 文脈チェック観点|正本突合観点)[:：]")
+
+
+def collect_context_guidelines(draft: PackStudioDraft) -> list[str]:
+    """下書きの AI 文脈チェック観点（`context_guidelines` と regulations_summary 内の観点行）を重複なく返す。"""
+    candidates = [*draft.context_guidelines]
+    candidates.extend(
+        line.strip() for line in draft.regulations_summary.splitlines() if _CONTEXT_GUIDELINE_LINE_RE.match(line.strip())
+    )
+    guidelines: list[str] = []
+    for candidate in candidates:
+        cleaned = _CONTROL_CHARS_RE.sub("", candidate).strip()
+        if cleaned and cleaned not in guidelines:
+            if len(cleaned) > MAX_CONTEXT_GUIDELINE_CHARS:
+                raise ValueError(f"AI 文脈チェック観点が {MAX_CONTEXT_GUIDELINE_CHARS} 文字を超えています。")
+            guidelines.append(cleaned)
+    if len(guidelines) > MAX_CONTEXT_GUIDELINES:
+        raise ValueError(f"AI 文脈チェック観点は {MAX_CONTEXT_GUIDELINES} 件までです。")
+    return guidelines
 
 
 def draft_to_domain_pack(draft: PackStudioDraft, *, version: str | None = None) -> DomainPack:
@@ -1642,8 +1717,13 @@ def draft_to_domain_pack(draft: PackStudioDraft, *, version: str | None = None) 
         if candidate.enabled:
             _register(candidate.rule_id)
             required_items.append(RequiredItemRule.model_validate(candidate.model_dump(include=_REQUIRED_ITEM_FIELDS)))
+    master_column_rules: list[MasterColumnRule] = []
+    for master_rule in draft.master_column_rules:
+        _register(master_rule.rule_id)
+        master_column_rules.append(MasterColumnRule.model_validate(master_rule.model_dump()))
 
     base = get_domain_pack(draft.base_domain_id) if draft.base_domain_id else None
+    context_guidelines = collect_context_guidelines(draft)
     pack = DomainPack(
         id=draft.id,
         version=version or draft.version,
@@ -1653,9 +1733,13 @@ def draft_to_domain_pack(draft: PackStudioDraft, *, version: str | None = None) 
         description=draft.description,
         accent_color=draft.accent_color,
         knowledge_base_name=base.knowledge_base_name if base else DEFAULT_KNOWLEDGE_BASE_NAME,
-        regulations_summary=_build_enabled_regulations_summary(draft.name, draft.rules, draft.required_items),
+        regulations_summary=_build_enabled_regulations_summary(
+            draft.name, draft.rules, draft.required_items, context_guidelines
+        ),
         rules=rules,
         required_items=required_items,
+        context_guidelines=context_guidelines,
+        master_column_rules=master_column_rules,
         sample_title=draft.sample_title,
         sample_document=draft.sample_document.strip() or _PLACEHOLDER_SAMPLE_DOCUMENT,
         sample_custom_regulation=draft.sample_custom_regulation,
@@ -1728,9 +1812,350 @@ def finalize_custom_pack(
             raise pack_version_conflict(draft.id, expected_version, existing_pack.version)
         version = bump_minor_version(existing_pack.version)
     pack = draft_to_domain_pack(draft, version=version)
-    if not pack.rules and not pack.required_items:
-        raise ValueError("有効なルールまたは必須確認項目が 1 件もないため公開できません。")
+    if not pack.rules and not pack.required_items and not pack.context_guidelines and not pack.master_column_rules:
+        raise ValueError("有効なルール・必須確認項目・正本列突合ルール・AI 文脈チェック観点が 1 件もないため公開できません。")
     return pack
+
+
+# ---------------------------------------------------------------------------
+# フォーム型ルールコンパイラ（Pack Studio v2: 業務担当者が正規表現を書かずにルールを作る）
+# ---------------------------------------------------------------------------
+
+StructuredRuleType = Literal[
+    "prohibited_phrases",
+    "required_disclosure",
+    "numeric_limit",
+    "master_column_check",
+    "ai_context_guideline",
+]
+MAX_STRUCTURED_PHRASES = 30
+MAX_STRUCTURED_PHRASE_CHARS = 60
+MAX_STRUCTURED_GUIDELINE_INPUT_CHARS = 400
+AI_CONTEXT_GUIDELINE_PREFIX = "AI 文脈チェック観点: "
+MAX_MASTER_TOLERANCE_PERCENT = 50.0
+_STRUCTURED_RULE_ID_PREFIXES: dict[str, str] = {
+    "prohibited_phrases": "FORM-PHR",
+    "required_disclosure": "FORM-REQ",
+    "numeric_limit": "FORM-NUM",
+    "master_column_check": "FORM-MST",
+}
+_STRUCTURED_DEFAULT_CATEGORIES: dict[str, str] = {
+    "prohibited_phrases": "組織基準（禁止表現）",
+    "required_disclosure": "組織基準（必須記載）",
+    "numeric_limit": "組織基準（数値・割引上限）",
+    "master_column_check": "正本突合（カスタム列）",
+}
+_STRUCTURED_TYPE_LABELS: dict[str, str] = {
+    "prohibited_phrases": "禁止表現",
+    "required_disclosure": "必須記載",
+    "numeric_limit": "数値・割引上限",
+    "master_column_check": "正本突合列マッピング",
+    "ai_context_guideline": "AI 文脈チェック観点",
+}
+_MAX_CURRENCY_DIGITS = 12
+# 単位付き数値の完全な符号付きトークン（符号・3 桁区切り・小数を含む）を捕捉するパターン（上限超過は評価時に Decimal で判定する）。
+# 直前が数字・小数点・符号の位置と、数字直後の桁区切り（`-9,999円` の `,999円`）からは開始しないため、トークンの途中
+# （-9,999円 の 999円 等）から再開しない。区切り文字としてのカンマ（`-1,025%,20.00001%` の `%,` の後）からは開始できる。
+# 負の値（-25% / ▲50円 等）は符号ごと捕捉し、評価時に除外する
+_NUMERIC_TOKEN_PATTERN = r"(?<!\d,)(?<![\d.\-－ー−▲])(?P<sign>[\-－ー−▲])?(?P<num>\d{1,3}(?:,\d\d\d)+|\d+)(?:\.\d+)?"
+_NUMERIC_LIMIT_PATTERNS: dict[str, str] = {
+    "%": _NUMERIC_TOKEN_PATTERN + r"\s*(?:%|％)",
+    "万円": _NUMERIC_TOKEN_PATTERN + r"\s*万円",
+    "円": _NUMERIC_TOKEN_PATTERN + r"\s*円",
+}
+
+
+class StructuredRuleInput(BaseModel):
+    """Pack Studio v2 の業務フォーム入力（正規表現を含まない）。
+
+    `exception_phrases` / `suggested_replacement` はフロントエンドの短縮名 `exceptions` / `replacement` でも受け付ける。
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    rule_type: StructuredRuleType
+    title: str = Field(..., min_length=1, max_length=120)
+    rule_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+    category: str = Field(default="", max_length=64)
+    severity: Literal["high", "medium", "low"] = "medium"
+    citation: str = Field(default="", max_length=200)
+    guidance: str = Field(default="", max_length=400)
+    requires_evidence: bool | None = None
+    phrases: list[str] = Field(default_factory=list, max_length=MAX_STRUCTURED_PHRASES)
+    exception_phrases: list[str] = Field(
+        default_factory=list,
+        max_length=MAX_STRUCTURED_PHRASES,
+        validation_alias=AliasChoices("exception_phrases", "exceptions"),
+    )
+    suggested_replacement: str | None = Field(
+        default=None,
+        max_length=200,
+        validation_alias=AliasChoices("suggested_replacement", "replacement"),
+    )
+    required_groups: dict[str, list[str]] = Field(default_factory=dict)
+    suggested_addition: str = Field(default="", max_length=400)
+    max_value: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    unit: Literal["%", "万円", "円"] = "%"
+    target_label: str = Field(default="", max_length=30)
+    master_key_column: str = Field(default="", max_length=60)
+    master_target_column: str = Field(default="", max_length=60)
+    tolerance: float | None = Field(
+        default=None,
+        ge=0,
+        allow_inf_nan=False,
+        validation_alias=AliasChoices("tolerance", "tolerance_percent"),
+    )
+    guideline_text: str = Field(default="", max_length=MAX_STRUCTURED_GUIDELINE_INPUT_CHARS)
+
+
+def _single_line(value: str | None) -> str:
+    """制御文字・改行を空白へ置き換えて 1 行に整える。"""
+    return re.sub(r"\s+", " ", _CONTROL_CHARS_RE.sub(" ", value or "")).strip()
+
+
+def _clean_phrases(values: list[str], *, label: str) -> list[str]:
+    """フォームの語句を NFKC 正規化（照合は NFKC 正規化した原稿に対して行う）し、空・重複を除いて返す。"""
+    phrases: list[str] = []
+    for raw in values:
+        phrase = _single_line(_nfkc(raw or ""))
+        if not phrase:
+            continue
+        if len(phrase) > MAX_STRUCTURED_PHRASE_CHARS:
+            raise ValueError(f"{label}「{phrase[:20]}…」が {MAX_STRUCTURED_PHRASE_CHARS} 文字を超えています。")
+        if phrase not in phrases:
+            phrases.append(phrase)
+    return phrases
+
+
+def _structured_rule_id(spec: StructuredRuleInput) -> str:
+    if spec.rule_id:
+        return spec.rule_id
+    return f"{_STRUCTURED_RULE_ID_PREFIXES[spec.rule_type]}-{secrets.token_hex(3).upper()}"
+
+
+def _structured_citation(spec: StructuredRuleInput) -> str:
+    return _truncate(_single_line(spec.citation) or f"組織基準（Pack Studio フォーム）: {_single_line(spec.title)}", 200)
+
+
+def _structured_source_clause(spec: StructuredRuleInput) -> str:
+    return _truncate(f"Pack Studio フォーム（{_STRUCTURED_TYPE_LABELS[spec.rule_type]}）: {_single_line(spec.title)}", 1000)
+
+
+def _phrase_alternative(phrase: str, exceptions: list[str], all_phrases: list[str]) -> str:
+    """1 語句の正規表現（除外語句を固定幅の後読み・先読みへ変換）を返す。
+
+    - 除外語句が語句を含む場合: 前後の文字列を後読み / 先読みで除外（例: 「完全」+ 除外「完全予約制」→ `完全(?!予約制)`）。
+      前後両方がある除外語句は、前置きと後続がそろった出現だけを除外する。
+    - どの語句も含まない除外語句: 語句の直後に続く否定・例外表現として先読みで除外（例: 「ではありません」）。
+    """
+    lookbehinds: list[str] = []
+    paired: list[str] = []
+    suffixes: list[str] = []
+    for exception in exceptions:
+        position = exception.find(phrase)
+        if position < 0:
+            if not any(other in exception for other in all_phrases):
+                suffixes.append(re.escape(exception))
+            continue
+        prefix, suffix = exception[:position], exception[position + len(phrase) :]
+        if not prefix and not suffix:
+            raise ValueError(f"除外する語句「{exception}」が禁止語句と同一です。")
+        if prefix and suffix:
+            paired.append(f"(?:(?<!{re.escape(prefix)})|(?={re.escape(phrase)}(?!{re.escape(suffix)})))")
+        elif prefix:
+            lookbehinds.append(f"(?<!{re.escape(prefix)})")
+        else:
+            suffixes.append(re.escape(suffix))
+    lookahead = f"(?!{'|'.join(dict.fromkeys(suffixes))})" if suffixes else ""
+    return "".join(dict.fromkeys(lookbehinds)) + "".join(paired) + re.escape(phrase) + lookahead
+
+
+def _validated_form_pattern(pattern: str) -> str:
+    try:
+        return validate_safe_regex(pattern)
+    except UnsafeRegexError as exc:
+        raise ValueError(f"フォームから安全な検査ルールを生成できません（語句・除外語句を分割してください）: {exc}") from exc
+
+
+def _compile_prohibited_phrases(spec: StructuredRuleInput) -> dict[str, object]:
+    phrases = _clean_phrases(spec.phrases, label="禁止語句")
+    if not phrases:
+        raise ValueError("禁止する語句を 1 つ以上入力してください。")
+    exceptions = _clean_phrases(spec.exception_phrases, label="除外する語句")
+    ordered = sorted(phrases, key=len, reverse=True)
+    pattern = _validated_form_pattern("|".join(_phrase_alternative(phrase, exceptions, ordered) for phrase in ordered))
+    title = _single_line(spec.title)
+    replacement = _single_line(spec.suggested_replacement) or None
+    rule = DraftRuleCandidate(
+        rule_id=_structured_rule_id(spec),
+        category=_single_line(spec.category) or _STRUCTURED_DEFAULT_CATEGORIES[spec.rule_type],
+        severity=spec.severity,
+        title=title,
+        pattern=pattern,
+        issue_template=_issue_template("「", f"」は組織基準「{title}」で禁止された表現です。"),
+        citation=_structured_citation(spec),
+        suggested_replacement=replacement,
+        suggested_guidance=_truncate(
+            _single_line(spec.guidance)
+            or (f"「{replacement}」へ置き換えてください。" if replacement else "禁止表現を削除し、事実に基づく表現へ修正してください。"),
+            400,
+        ),
+        requires_evidence=spec.requires_evidence if spec.requires_evidence is not None else replacement is None,
+        source_clause=_structured_source_clause(spec),
+    )
+    return {"kind": "domain_rule", "domain_rule": rule.model_dump()}
+
+
+def _compile_required_disclosure(spec: StructuredRuleInput) -> dict[str, object]:
+    title = _single_line(spec.title)
+    groups: dict[str, list[str]] = {}
+    for raw_label, keywords in spec.required_groups.items():
+        label = _truncate(_single_line(raw_label), 60)
+        cleaned = _clean_phrases(keywords, label=f"必須項目「{label}」のキーワード")
+        if label and cleaned:
+            groups[label] = list(dict.fromkeys([*groups.get(label, []), *cleaned]))
+    if not groups:
+        phrases = _clean_phrases(spec.phrases, label="必須記載のキーワード")
+        if phrases:
+            groups[_truncate(title, 60)] = phrases
+    if not groups:
+        raise ValueError("必須記載の項目名とキーワード（いずれかの語句があれば記載ありとみなす）を入力してください。")
+    any_keywords = list(dict.fromkeys(keyword for keywords in groups.values() for keyword in keywords))[:50]
+    labels = " / ".join(groups)
+    item = DraftRequiredItemCandidate(
+        rule_id=_structured_rule_id(spec),
+        category=_single_line(spec.category) or _STRUCTURED_DEFAULT_CATEGORIES[spec.rule_type],
+        severity=spec.severity,
+        title=title,
+        any_keywords=any_keywords,
+        required_groups=groups,
+        issue=_truncate(f"組織基準「{title}」の必須記載（{labels}）のうち未記載の項目があります。", 500),
+        citation=_structured_citation(spec),
+        suggested_addition=_truncate(
+            _single_line(spec.suggested_addition) or f"■ {title}: {REQUIRED_PLACEHOLDER_PREFIX}: {labels}】", 400
+        ),
+        source_clause=_structured_source_clause(spec),
+    )
+    return {"kind": "required_item", "required_item": item.model_dump()}
+
+
+def _numeric_limit_cap(spec: StructuredRuleInput) -> Decimal:
+    """フォームの数値上限を検証して Decimal で返す（割合は 0 超 100 未満・小数第 2 位まで、金額は正の整数）。"""
+    if spec.max_value is None:
+        raise ValueError("数値の上限（例: 割引 20% まで）を入力してください。")
+    cap = Decimal(str(spec.max_value)).normalize()
+    if cap <= 0:
+        raise ValueError("数値の上限は 0 より大きい値で入力してください。")
+    if spec.unit == "%":
+        if cap >= 100:
+            raise ValueError("割合の上限は 0 より大きく 100 未満で入力してください。")
+        if cap != cap.quantize(Decimal("0.01")):
+            raise ValueError("割合の上限は小数第 2 位までで入力してください。")
+        return cap
+    if cap != cap.to_integral_value():
+        raise ValueError("金額の上限は整数で入力してください。")
+    if len(str(int(cap))) >= _MAX_CURRENCY_DIGITS:
+        raise ValueError(f"金額の上限は {_MAX_CURRENCY_DIGITS - 1} 桁以内で入力してください。")
+    return cap
+
+
+def _compile_numeric_limit(spec: StructuredRuleInput) -> dict[str, object]:
+    """単位付き数値を捕捉する ReDoS 安全なパターンと、Decimal で上限超過を判定する `numeric_limit` 仕様を生成する。
+
+    桁数ごとの正規表現の選択肢で上限超過を表すと、カンマ区切り・桁数の多い値（1,000,000円 等）・小数（20.001%）で
+    取りこぼすため、パターンは単位付きの完全な数値トークン（符号・3 桁区切り・小数・桁数の制限なし）を捕捉するだけにし、
+    負の値の除外と超過判定は審査エンジンが Decimal で行う。
+    """
+    cap = _numeric_limit_cap(spec)
+    number_unit = _NUMERIC_LIMIT_PATTERNS[spec.unit]
+    label = _single_line(_nfkc(spec.target_label or ""))
+    if label:
+        escaped_label = re.escape(label)
+        pattern = f"{escaped_label}[^。\\n\\d]{{0,10}}{number_unit}"
+        if spec.unit == "%":
+            # 名前付きグループは 1 つのパターンに 1 回しか書けないため、後置ラベルの選択肢は無名グループにする
+            anonymous = number_unit.replace("(?P<num>", "(?:").replace("(?P<sign>", "(?:")
+            pattern += f"|{anonymous}\\s*の?{escaped_label}"
+    else:
+        pattern = number_unit
+    pattern = _validated_form_pattern(pattern)
+    cap_text = f"{_format_decimal(cap)}{spec.unit}"
+    title = _single_line(spec.title)
+    rule = DraftRuleCandidate(
+        rule_id=_structured_rule_id(spec),
+        category=_single_line(spec.category) or _STRUCTURED_DEFAULT_CATEGORIES[spec.rule_type],
+        severity=spec.severity,
+        title=title,
+        pattern=pattern,
+        issue_template=_issue_template("「", f"」は組織基準「{title}」の上限（{cap_text}）を超えています。"),
+        citation=_structured_citation(spec),
+        suggested_replacement=None,
+        suggested_guidance=_truncate(
+            _single_line(spec.guidance) or f"{label or '数値'}を上限 {cap_text} 以内に修正するか、上限を超える承認記録を確認してください。",
+            400,
+        ),
+        requires_evidence=spec.requires_evidence if spec.requires_evidence is not None else False,
+        numeric_limit=NumericLimitSpec(unit=spec.unit, max_value=float(cap)),
+        source_clause=_structured_source_clause(spec),
+    )
+    return {"kind": "domain_rule", "domain_rule": rule.model_dump()}
+
+
+def _bounded_guideline(text: str) -> str:
+    if len(text) > MAX_CONTEXT_GUIDELINE_CHARS:
+        raise ValueError(f"AI 文脈チェック観点が {MAX_CONTEXT_GUIDELINE_CHARS} 文字を超えています。")
+    return text
+
+
+def _compile_master_column_check(spec: StructuredRuleInput) -> dict[str, object]:
+    """正本のキー列・比較列から、Layer 1 の正本突合で決定的に実行する `MasterColumnRule` を生成する。"""
+    key = _single_line(spec.master_key_column)
+    target = _single_line(spec.master_target_column)
+    if not key or not target:
+        raise ValueError("正本のキー列名と比較対象の列名を入力してください。")
+    tolerance = float(spec.tolerance or 0.0)
+    if tolerance > MAX_MASTER_TOLERANCE_PERCENT:
+        raise ValueError(f"許容誤差は 0〜{MAX_MASTER_TOLERANCE_PERCENT:g}% で入力してください。")
+    rule = MasterColumnRule(
+        rule_id=_structured_rule_id(spec),
+        title=_single_line(spec.title),
+        category=_single_line(spec.category) or _STRUCTURED_DEFAULT_CATEGORIES[spec.rule_type],
+        severity=spec.severity,
+        citation=_structured_citation(spec),
+        key_column=key,
+        target_column=target,
+        tolerance_percent=tolerance,
+        guidance=_truncate(_single_line(spec.guidance), 400),
+    )
+    return {"kind": "master_column_rule", "master_column_rule": rule.model_dump()}
+
+
+def _compile_ai_context_guideline(spec: StructuredRuleInput) -> dict[str, object]:
+    text = _single_line(spec.guideline_text)
+    if not text:
+        raise ValueError("AI に確認させたい観点を入力してください。")
+    return {"kind": "guideline", "guideline_text": _bounded_guideline(f"{AI_CONTEXT_GUIDELINE_PREFIX}{text}")}
+
+
+_STRUCTURED_COMPILERS = {
+    "prohibited_phrases": _compile_prohibited_phrases,
+    "required_disclosure": _compile_required_disclosure,
+    "numeric_limit": _compile_numeric_limit,
+    "master_column_check": _compile_master_column_check,
+    "ai_context_guideline": _compile_ai_context_guideline,
+}
+
+
+def compile_structured_rule(spec: StructuredRuleInput) -> dict[str, object]:
+    """業務フォームの入力を決定的に検査ルール・必須記載・AI 文脈チェック観点へ変換する（正規表現は常に ReDoS 検証済み）。
+
+    戻り値: `{"kind": "domain_rule", "domain_rule": {...}}` / `{"kind": "required_item", "required_item": {...}}` /
+    `{"kind": "master_column_rule", "master_column_rule": {...}}` / `{"kind": "guideline", "guideline_text": "..."}`。
+    入力不備・安全な正規表現を生成できない場合は ValueError。
+    """
+    if not _single_line(spec.title):
+        raise ValueError("ルール名を入力してください。")
+    return _STRUCTURED_COMPILERS[spec.rule_type](spec)
 
 
 def export_pack_json(pack: DomainPack) -> bytes:

@@ -24,7 +24,12 @@ export interface DomainPacksResponse {
   domains: DomainPackSummary[]
   default_domain_id: string
   review_models?: ReviewModelOption[]
+  /** 組織共有 Pack（org-*）の公開・更新・削除権限を持つ Entra 管理者か */
+  can_manage_org_packs?: boolean
 }
+
+/** カスタム Pack の公開範囲。organization は Entra 認証済み利用者だけに返る組織共有 Pack（ID は org- 必須） */
+export type PackScope = 'private' | 'organization'
 
 /** format='original' / 'docx_redline' 時に X-Workbench-* レスポンスヘッダーから復元する反映サマリ */
 export interface ExportDownloadResult {
@@ -260,8 +265,12 @@ export interface DomainPackSummary {
   sample_custom_regulation: string
   sample_change_scenario: string
   is_custom?: boolean
-  /** primary = 実務対応の重点パック / template = 業種テンプレート（参考） / custom = 組織のカスタム基準 */
-  pack_tier?: 'primary' | 'template' | 'custom'
+  /**
+   * primary = 実務対応の重点パック / template = 業種テンプレート（参考） / custom = 個人のカスタム基準 /
+   * organization = 組織共有基準（Entra 認証済み利用者のみ）
+   */
+  pack_tier?: 'primary' | 'template' | 'custom' | 'organization'
+  scope?: PackScope
 }
 
 export interface DraftRuleCandidate {
@@ -296,6 +305,20 @@ export interface DraftRequiredItemCandidate {
   enabled: boolean
 }
 
+/** 正本列突合ルール（バックエンドの MasterColumnRule と対応） */
+export interface MasterColumnRuleDraft {
+  rule_id: string
+  title: string
+  category: string
+  severity: SeverityLevel
+  citation: string
+  key_column: string
+  target_column: string
+  /** 数値列の許容誤差（%）。0 は完全一致 */
+  tolerance_percent: number
+  guidance: string
+}
+
 export interface PackStudioDraft {
   id: string
   version: string
@@ -308,6 +331,10 @@ export interface PackStudioDraft {
   base_domain_id?: string | null
   rules: DraftRuleCandidate[]
   required_items: DraftRequiredItemCandidate[]
+  /** フォーム型の AI 文脈チェック観点（観点の正本。regulations_summary 内の同じ接頭辞の行も保存時に取り込まれる） */
+  context_guidelines?: string[]
+  /** フォーム型の正本列突合ルール（正本台帳のキー列で行を特定し、対象列の値を原稿と突合する） */
+  master_column_rules?: MasterColumnRuleDraft[]
   unextracted_clauses: string[]
   sample_title: string
   sample_document: string
@@ -329,9 +356,147 @@ export interface PackPreviewResult {
   unverified_rules?: string[]
 }
 
-export interface SavedCustomPackEntry {
+export type PackRuleDraft = DraftRuleCandidate
+export type PackRequiredItemDraft = DraftRequiredItemCandidate
+
+export interface PackStudioSavedPack {
   summary: DomainPackSummary
   draft: PackStudioDraft
+  scope?: PackScope
+  published_by?: string
+  published_at?: string
+  changelog?: string
+}
+
+export interface PackStudioPackList {
+  packs: PackStudioSavedPack[]
+  can_manage_org_packs?: boolean
+}
+
+/** 業務フォームから正規表現なしで作るルールの種類（バックエンドの compile_structured_rule と対応） */
+export type StructuredRuleType =
+  | 'prohibited_phrases'
+  | 'required_disclosure'
+  | 'numeric_limit'
+  | 'master_column_check'
+  | 'ai_context_guideline'
+
+export interface StructuredRuleInput {
+  rule_type: StructuredRuleType
+  title: string
+  category: string
+  severity: SeverityLevel
+  citation: string
+  phrases?: string[]
+  exceptions?: string[]
+  replacement?: string | null
+  guidance?: string
+  requires_evidence?: boolean
+  required_groups?: Record<string, string[]>
+  suggested_addition?: string
+  unit?: '%' | '万円' | '円'
+  max_value?: number
+  master_key_column?: string
+  master_target_column?: string
+  /** 正本列突合の許容誤差（%・0〜50） */
+  tolerance_percent?: number
+  guideline_text?: string
+}
+
+export interface CompileStructuredRuleResult {
+  kind: 'domain_rule' | 'required_item' | 'guideline' | 'master_column_rule'
+  domain_rule?: PackRuleDraft
+  required_item?: PackRequiredItemDraft
+  guideline_text?: string
+  master_column_rule?: MasterColumnRuleDraft
+}
+
+export type CompiledStructuredRule = CompileStructuredRuleResult
+
+/** 「サンプルで体験」: Word 原本・正本台帳サンプルを同梱する Pack では実アップロード経路と同じコードで取り込まれる */
+export interface WorkbenchSampleCaseResult {
+  case: ReviewCase
+  used_office_sample: boolean
+  used_master_sample: boolean
+}
+
+export type DocxSpanSeverity = 'high' | 'medium' | 'low' | 'unknown'
+export type DocxChangeType = 'deletion' | 'comment' | 'deletion_and_comment'
+
+/** 実 Word の変更履歴・コメントから抽出した正解スパン（担当者が重大度を補正できる） */
+export interface DocxGroundTruthSpan {
+  span_id: string
+  line_number: number | null
+  excerpt: string
+  reviewer_comment: string
+  change_type: DocxChangeType
+  expected_rule_id: string | null
+  severity: DocxSpanSeverity
+  /** 赤入れで挿入された修正後テキスト（あれば） */
+  inserted_text?: string
+  author?: string
+}
+
+export interface DocxGroundTruthExtraction {
+  filename: string
+  original_document: string
+  total_lines: number
+  spans: DocxGroundTruthSpan[]
+  warnings: string[]
+}
+
+export type DocxBacklogRuleType = 'prohibited_phrases' | 'required_disclosure' | 'ai_context_guideline'
+
+export interface DocxGapMatchedItem {
+  span_id: string
+  line_number: number | null
+  excerpt: string
+  reviewer_comment: string
+  severity: string
+  matched_tier: 'layer1' | 'layer2'
+  matched_finding_id: string
+  matched_rule_id: string
+  matched_title: string
+}
+
+export interface DocxGapBacklogItem {
+  span_id: string
+  line_number: number | null
+  excerpt: string
+  reviewer_comment: string
+  severity: string
+  suggested_rule_type: DocxBacklogRuleType
+  suggestion_note?: string
+}
+
+/** 実 Word 赤入れギャップ診断（customer_poc の合否ゲートとは独立した docx_redline_gap モード） */
+export interface DocxGapAnalysisReport {
+  evaluation_mode: 'docx_redline_gap'
+  domain_id: string
+  pack_name: string
+  pack_version: string
+  filename: string
+  include_llm: boolean
+  /**
+   * Layer 2 を要求したが AI 確認を実行できなかった場合は fallback（Layer 1 のみの結果）、
+   * 原稿の一部範囲しか AI 確認できなかった場合は partial（未確認範囲は Layer 1 のみの結果）
+   */
+  llm_status?: 'not_requested' | 'completed' | 'partial' | 'fallback'
+  llm_notice?: string
+  /** 旧 API 応答の注記（llm_notice が無い場合に表示する） */
+  llm_note?: string
+  total_spans: number
+  matched_layer1_count: number
+  matched_layer2_count: number
+  uncovered_count: number
+  location_recall: number
+  high_severity_total: number
+  high_severity_missed: number
+  unknown_severity_count: number
+  elapsed_ms: number
+  matched_items: DocxGapMatchedItem[]
+  uncovered_backlog: DocxGapBacklogItem[]
+  disclaimer: string
 }
 
 export type EvidenceSourceKind =
@@ -643,6 +808,35 @@ export async function createWorkbenchCase(input: {
   })
   const data = await parseJsonOrThrow<{ case: ReviewCase }>(response, needsSignIn)
   return data.case
+}
+
+/**
+ * Pack 同梱のサンプルで案件を作成して審査する。Word 原本・正本台帳サンプルを持つ Pack（不動産広告など）では、
+ * サーバーが実アップロード経路と同じコードで .docx / .xlsx を取り込み、書式維持出力と台帳突合まで 1 回で完走させる。
+ */
+export async function createWorkbenchSampleCase(input: {
+  domain_id: string
+  enable_llm_review?: boolean
+  review_model?: string
+}): Promise<WorkbenchSampleCaseResult> {
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
+  const reviewModel = input.review_model?.trim()
+  const response = await fetch(apiUrl('/api/workbench/cases/sample'), {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers,
+    body: JSON.stringify({
+      domain_id: input.domain_id,
+      enable_llm_review: input.enable_llm_review ?? true,
+      review_model: reviewModel || undefined,
+    }),
+  })
+  const data = await parseJsonOrThrow<Partial<WorkbenchSampleCaseResult> & { case: ReviewCase }>(response, needsSignIn)
+  return {
+    case: data.case,
+    used_office_sample: data.used_office_sample === true,
+    used_master_sample: data.used_master_sample === true,
+  }
 }
 
 function appendOptionalIndex(form: FormData, key: string, value: number | null | undefined): void {
@@ -1047,6 +1241,47 @@ export async function runWorkbenchBenchmark(
   return data.report
 }
 
+/** 法務の赤入れ済み .docx（変更履歴 / コメント）から赤入れ前の原本と正解スパン候補を抽出する */
+export async function extractDocxGroundTruth(file: File): Promise<DocxGroundTruthExtraction> {
+  const form = new FormData()
+  form.append('file', file)
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus()
+  const response = await fetch(apiUrl('/api/workbench/benchmarks/extract-docx-ground-truth'), {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers,
+    body: form,
+  })
+  return parseJsonOrThrow<DocxGroundTruthExtraction>(response, needsSignIn)
+}
+
+/** 抽出した正解スパンとワークベンチ審査結果を位置突合し、Layer 1 / Layer 2 / 未カバーの 3 分類で返す */
+export async function runDocxGapAnalysis(input: {
+  domain_id: string
+  filename?: string
+  original_document: string
+  spans: DocxGroundTruthSpan[]
+  include_llm?: boolean
+  review_model?: string
+}): Promise<DocxGapAnalysisReport> {
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
+  const reviewModel = input.review_model?.trim()
+  const response = await fetch(apiUrl('/api/workbench/benchmarks/docx-gap-analysis'), {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers,
+    body: JSON.stringify({
+      domain_id: input.domain_id,
+      filename: input.filename,
+      original_document: input.original_document,
+      spans: input.spans,
+      include_llm: input.include_llm ?? false,
+      review_model: reviewModel || undefined,
+    }),
+  })
+  return parseJsonOrThrow<DocxGapAnalysisReport>(response, needsSignIn)
+}
+
 async function triggerBlobDownload(response: Response, filename: string, needsSignIn = false): Promise<void> {
   if (!response.ok) {
     throw await buildApiError(response, needsSignIn)
@@ -1189,32 +1424,57 @@ export async function previewPackStudioDraft(input: {
   return data.preview
 }
 
-export async function listCustomPacks(): Promise<SavedCustomPackEntry[]> {
+export async function listPackStudioPacks(): Promise<PackStudioPackList> {
   const { headers, needsSignIn } = await buildAuthHeadersWithStatus()
   const response = await fetch(apiUrl('/api/workbench/pack-studio/packs'), {
     credentials: 'same-origin',
     headers,
   })
-  const data = await parseJsonOrThrow<{ packs: SavedCustomPackEntry[] }>(response, needsSignIn)
-  return data.packs
+  const data = await parseJsonOrThrow<PackStudioPackList>(response, needsSignIn)
+  return {
+    packs: Array.isArray(data.packs) ? data.packs : [],
+    can_manage_org_packs: data.can_manage_org_packs === true,
+  }
+}
+
+/** 業務フォームの入力を、ReDoS 安全な正規表現ルール / 必須記載 / AI 文脈チェック観点へサーバー側で決定的に変換する */
+export async function compilePackStudioRule(input: StructuredRuleInput): Promise<CompiledStructuredRule> {
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
+  const response = await fetch(apiUrl('/api/workbench/pack-studio/compile-rule'), {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers,
+    body: JSON.stringify(input),
+  })
+  return parseJsonOrThrow<CompiledStructuredRule>(response, needsSignIn)
+}
+
+export interface PackStudioSaveResult {
+  pack: DomainPackSummary
+  draft: PackStudioDraft
+  scope?: PackScope
+  published_by?: string
+  published_at?: string
+  changelog?: string
 }
 
 /**
  * カスタム Pack を公開保存する。
  * 既存の保存済み Pack を更新する場合は読み込んだ版を expected_version に渡し、別タブ等で新しい版が公開済みなら 409 で拒否させる（CAS）。
- * 新規作成時は expected_version を省略する。
+ * 新規作成時は expected_version を省略する。scope='organization' は Pack 管理者だけが org- 付き ID で公開できる。
  */
-export async function saveCustomPack(
+export async function savePackStudioPack(
   draft: PackStudioDraft,
-  options: { expected_version?: string } = {},
-): Promise<{ pack: DomainPackSummary; draft: PackStudioDraft }> {
+  options: { expected_version?: string; scope?: PackScope; changelog?: string } = {},
+): Promise<PackStudioSaveResult> {
   const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
   const expectedVersion = options.expected_version?.trim() || undefined
+  const changelog = options.changelog?.trim() || undefined
   const response = await fetch(apiUrl('/api/workbench/pack-studio/packs'), {
     method: 'POST',
     credentials: 'same-origin',
     headers,
-    body: JSON.stringify({ draft, expected_version: expectedVersion }),
+    body: JSON.stringify({ draft, expected_version: expectedVersion, scope: options.scope, changelog }),
   })
   return parseJsonOrThrow(response, needsSignIn)
 }
@@ -1228,9 +1488,13 @@ export async function exportCustomPackJson(packId: string): Promise<void> {
   await triggerBlobDownload(response, `${packId}.json`, needsSignIn)
 }
 
-export async function deleteCustomPack(packId: string): Promise<{ deleted: boolean; pack_id: string }> {
+export async function deletePackStudioPack(
+  packId: string,
+  scope?: PackScope,
+): Promise<{ deleted: boolean; pack_id: string }> {
   const { headers, needsSignIn } = await buildAuthHeadersWithStatus()
-  const response = await fetch(apiUrl(`/api/workbench/pack-studio/packs/${encodeURIComponent(packId)}`), {
+  const scopeQuery = scope ? `?scope=${encodeURIComponent(scope)}` : ''
+  const response = await fetch(apiUrl(`/api/workbench/pack-studio/packs/${encodeURIComponent(packId)}${scopeQuery}`), {
     method: 'DELETE',
     credentials: 'same-origin',
     headers,
