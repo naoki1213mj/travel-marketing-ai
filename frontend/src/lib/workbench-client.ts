@@ -11,6 +11,15 @@ export type PreservedOfficeExt = 'docx' | 'pptx' | 'xlsx'
 export type ExportArtifactExt = PreservedOfficeExt | 'txt' | 'md'
 /** 審査対象: 原文（通常の再審査）/ 局所反映済みの修正版（第 2 稿の非破壊再チェック） */
 export type ReviewTargetSource = 'original' | 'revised'
+/**
+ * 4IQ の積み上げモード: Foundry IQ（文書知識）→ ＋Fabric IQ（正本台帳）→ ＋Work IQ（会議・メール）→
+ * ＋Web IQ / e-Gov（最新法令）。未指定時のサーバー既定は full_4iq
+ */
+export type IqLayerMode = 'foundry_only' | 'foundry_fabric' | 'foundry_fabric_work' | 'full_4iq'
+/** 意思決定の優先度: 公開阻止 / 要確認 / 参考（サーバーが重大度・ルール・検出層・採否から導出する） */
+export type DecisionBucket = 'block_publish' | 'needs_review' | 'reference'
+/** 「サンプルで体験」の同梱素材: Word 原本（既定）/ 画像マイソク PDF（Content Understanding で OCR。不動産のみ） */
+export type SampleVariant = 'docx' | 'pdf_image'
 
 const EXPORT_ARTIFACT_EXTS: readonly ExportArtifactExt[] = ['docx', 'pptx', 'xlsx', 'txt', 'md']
 
@@ -135,6 +144,9 @@ export interface ApprovalRecord {
 export type DetectionTier = 'deterministic' | 'master_data' | 'llm_candidate'
 export type ConfidenceLevel = 'high' | 'medium' | 'low'
 
+/** 正本セル出典の取得元: Fabric IQ（Fabric Lakehouse の構造化正本へ実接続）/ ローカル正本 Excel（添付ファイル） */
+export type MasterCitationSource = 'fabric_iq' | 'master_data'
+
 /** 正本（物件台帳・価格表）の突合根拠セル */
 export interface MasterCellCitation {
   filename: string
@@ -142,8 +154,15 @@ export interface MasterCellCitation {
   cell_ref: string
   record_key: string
   field_name: string
+  /** 表示用の期待値（例: 「徒歩8分（道路距離 640m）」）。セルの生値とは限らない */
   expected_value: string
   observed_value: string
+  /** 正本セルの生値（例: 640）。セル書き換えの初期値に使う（旧サーバーは省略） */
+  raw_cell_value?: string
+  /** セルの種類（'number' / 'percent' / 'text' / 'date' など。旧サーバーは省略）。'percent' はライブ編集の対象外 */
+  cell_kind?: string
+  /** 正本の取得元（旧サーバーは省略。省略時は案件の根拠ソースから推定する） */
+  source?: MasterCitationSource
 }
 
 export type MasterMatchStatus = 'matched' | 'ambiguous' | 'not_found' | 'manual'
@@ -165,6 +184,17 @@ export interface MasterDatasetSummary {
   match_status: MasterMatchStatus
   candidate_rows: MasterCandidateRow[]
   matched_row_values: Record<string, string>
+  /** 正本ワークブックの全シート（selected は主テーブルとして突合したシート）。旧案件・CSV では省略または 1 件 */
+  available_sheets?: MasterSheetInfo[]
+}
+
+export interface MasterSheetInfo {
+  name: string
+  row_count: number
+  role?: string
+  has_key_columns?: boolean
+  selected?: boolean
+  note?: string
 }
 
 export type ReviewDeliveryMode = 'manual' | 'workflow'
@@ -418,6 +448,10 @@ export interface WorkbenchSampleCaseResult {
   case: ReviewCase
   used_office_sample: boolean
   used_master_sample: boolean
+  /** サーバーが実際に取り込んだ同梱素材（旧サーバーは省略） */
+  sample_variant?: SampleVariant
+  /** デモ検証用の会議メモ（ライブ Work IQ ではない）を照合に使ったか */
+  used_demo_meeting_note?: boolean
 }
 
 export type DocxSpanSeverity = 'high' | 'medium' | 'low' | 'unknown'
@@ -502,10 +536,23 @@ export interface DocxGapAnalysisReport {
 export type EvidenceSourceKind =
   | 'pack_rule'
   | 'custom_regulation'
+  | 'master_data'
+  | 'fabric_iq'
   | 'foundry_iq'
+  | 'work_iq'
+  | 'work_iq_demo_note'
   | 'foundry_llm'
   | 'web_iq'
   | 'egov_law'
+
+/** Foundry IQ などの引用（文字列のみ）。finding_ids は引用を裏付けた指摘 ID（サーバーは「REV-001, REV-002」形式で返す） */
+export interface EvidenceCitation {
+  title?: string
+  source_file?: string
+  excerpt?: string
+  finding_ids?: string | string[]
+  [key: string]: unknown
+}
 
 export interface EvidenceSourceRecord {
   source: EvidenceSourceKind
@@ -513,6 +560,22 @@ export interface EvidenceSourceRecord {
   title: string
   excerpt: string
   used_in_verdict?: boolean
+  /** 外部（e-Gov・Web IQ・Azure AI Search・Fabric・Work IQ）へ実際に送信したクエリ。原稿本文は含まない */
+  sent_queries?: string[]
+  /** 判定に使った引用 */
+  citations?: EvidenceCitation[]
+}
+
+/** 直近の審査で各 IQ レイヤーを実際に使ったか（4IQ の積み上げ表示用） */
+export interface IqLayerStatus {
+  layer: 'foundry_iq' | 'fabric_iq' | 'work_iq' | 'web_iq'
+  label: string
+  enabled: boolean
+  state: string
+  source: string
+  used_in_verdict: boolean
+  note?: string
+  sent_queries?: string[]
 }
 
 /**
@@ -561,6 +624,8 @@ export interface ReviewFinding {
   detection_tier?: DetectionTier
   confidence?: ConfidenceLevel | null
   master_citation?: MasterCellCitation | null
+  /** 省略時（旧サーバー）は画面側で同じ規則から導出する */
+  decision_bucket?: DecisionBucket
 }
 
 export interface ApplyAuditSummary {
@@ -610,6 +675,16 @@ export interface ReviewCase {
   revision_diff?: string
   approved_artifact_sha256?: string
   approved_artifact_filename?: string
+  /** 4IQ の積み上げモード（旧案件は省略・サーバー既定 full_4iq） */
+  iq_layer_mode?: IqLayerMode
+  /** Work IQ 検証用の添付会議メモ（デモ用。ライブ Work IQ ではない） */
+  meeting_context_text?: string
+  /** 正本の主テーブルとして突合するシート（null は自動選択） */
+  master_sheet_name?: string | null
+  iq_layer_statuses?: IqLayerStatus[]
+  /** 直近の審査で Web IQ を有効にしたか（サーバーが記録している場合だけ。省略時は根拠ソースから判定する） */
+  enable_web_iq?: boolean
+  decision_bucket_counts?: Partial<Record<DecisionBucket, number>>
   created_at: string
   updated_at: string
 }
@@ -632,18 +707,31 @@ interface AuthHeadersResult {
 }
 
 let lastWorkbenchNeedsSignIn = false
+const WORK_IQ_GRAPH_HEADER = 'X-Work-IQ-Graph-Authorization'
+/** 審査を実行する要求（作成と同時の審査・取込・サンプル・再審査・正本添付・正本セル更新）だけに Work IQ 委任トークンを添える */
+const REVIEW_AUTH_OPTIONS = { workIqGraph: true } as const
 
 export function getLastWorkbenchAuthNeedsSignIn(): boolean {
   return lastWorkbenchNeedsSignIn
 }
 
-async function buildAuthHeadersWithStatus(extra?: Record<string, string>): Promise<AuthHeadersResult> {
+async function buildAuthHeadersWithStatus(
+  extra?: Record<string, string>,
+  options?: { workIqGraph?: boolean },
+): Promise<AuthHeadersResult> {
   const headers: Record<string, string> = { ...(extra ?? {}) }
   let needsSignIn = false
   try {
-    const auth = await getDelegatedApiAuth({ interactive: false, foundryOnly: true })
+    const auth = await getDelegatedApiAuth({
+      interactive: false,
+      foundryOnly: true,
+      includeWorkIqGraph: options?.workIqGraph === true,
+    })
     if (auth.status === 'ok' && auth.headers.Authorization) {
       headers.Authorization = auth.headers.Authorization
+      // ライブ Work IQ（OBO）は審査を実行する要求にだけ、取得できた場合に限って添える（未取得でも審査は続行）
+      const workIqGraph = auth.headers[WORK_IQ_GRAPH_HEADER]
+      if (options?.workIqGraph && workIqGraph) headers[WORK_IQ_GRAPH_HEADER] = workIqGraph
       lastWorkbenchNeedsSignIn = false
     } else if (auth.status === 'auth_required' || auth.status === 'consent_required') {
       needsSignIn = true
@@ -791,8 +879,15 @@ export async function createWorkbenchCase(input: {
   enable_llm_review?: boolean
   enable_web_iq?: boolean
   review_model?: string
+  iq_layer_mode?: IqLayerMode
+  meeting_context_text?: string
 }): Promise<ReviewCase> {
-  const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
+  const autoReview = input.auto_review !== false
+  // 作成と同時に審査する（既定）ときは、取込・再審査と同じく非対話で取得できた Work IQ 委任トークンを添える
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus(
+    { 'Content-Type': 'application/json' },
+    autoReview ? REVIEW_AUTH_OPTIONS : undefined,
+  )
   const reviewModel = input.review_model?.trim()
   const response = await fetch(apiUrl('/api/workbench/cases'), {
     method: 'POST',
@@ -800,7 +895,7 @@ export async function createWorkbenchCase(input: {
     headers,
     body: JSON.stringify({
       ...input,
-      auto_review: input.auto_review ?? true,
+      auto_review: autoReview,
       enable_llm_review: input.enable_llm_review ?? true,
       enable_web_iq: input.enable_web_iq ?? false,
       review_model: reviewModel || undefined,
@@ -813,13 +908,23 @@ export async function createWorkbenchCase(input: {
 /**
  * Pack 同梱のサンプルで案件を作成して審査する。Word 原本・正本台帳サンプルを持つ Pack（不動産広告など）では、
  * サーバーが実アップロード経路と同じコードで .docx / .xlsx を取り込み、書式維持出力と台帳突合まで 1 回で完走させる。
+ * 不動産広告だけは `sample_variant: 'pdf_image'`（画像マイソク PDF の OCR）と `include_demo_meeting_note`
+ * （デモ検証用の会議メモ。ライブ Work IQ ではない）を指定できる。未指定の項目は送らずサーバー既定に任せる。
  */
 export async function createWorkbenchSampleCase(input: {
   domain_id: string
   enable_llm_review?: boolean
   review_model?: string
+  sample_variant?: SampleVariant
+  iq_layer_mode?: IqLayerMode
+  include_demo_meeting_note?: boolean
+  /** Web IQ を明示的に有効化したときだけ送る（未指定はサーバー既定の無効） */
+  enable_web_iq?: boolean
 }): Promise<WorkbenchSampleCaseResult> {
-  const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus(
+    { 'Content-Type': 'application/json' },
+    REVIEW_AUTH_OPTIONS,
+  )
   const reviewModel = input.review_model?.trim()
   const response = await fetch(apiUrl('/api/workbench/cases/sample'), {
     method: 'POST',
@@ -829,6 +934,10 @@ export async function createWorkbenchSampleCase(input: {
       domain_id: input.domain_id,
       enable_llm_review: input.enable_llm_review ?? true,
       review_model: reviewModel || undefined,
+      sample_variant: input.sample_variant,
+      iq_layer_mode: input.iq_layer_mode,
+      include_demo_meeting_note: input.include_demo_meeting_note,
+      enable_web_iq: input.enable_web_iq === true ? true : undefined,
     }),
   })
   const data = await parseJsonOrThrow<Partial<WorkbenchSampleCaseResult> & { case: ReviewCase }>(response, needsSignIn)
@@ -836,6 +945,8 @@ export async function createWorkbenchSampleCase(input: {
     case: data.case,
     used_office_sample: data.used_office_sample === true,
     used_master_sample: data.used_master_sample === true,
+    sample_variant: data.sample_variant === 'pdf_image' || data.sample_variant === 'docx' ? data.sample_variant : undefined,
+    used_demo_meeting_note: data.used_demo_meeting_note === true,
   }
 }
 
@@ -845,6 +956,16 @@ function appendOptionalIndex(form: FormData, key: string, value: number | null |
   }
 }
 
+/** 4IQ の積み上げ・正本シート・添付会議メモは指定したときだけ送り、未指定は案件（またはサーバー既定）の設定に任せる */
+function appendIqOptions(
+  form: FormData,
+  options: { iq_layer_mode?: IqLayerMode; master_sheet_name?: string; meeting_context_text?: string },
+): void {
+  if (options.iq_layer_mode) form.append('iq_layer_mode', options.iq_layer_mode)
+  if (typeof options.master_sheet_name === 'string') form.append('master_sheet_name', options.master_sheet_name)
+  if (typeof options.meeting_context_text === 'string') form.append('meeting_context_text', options.meeting_context_text)
+}
+
 /** 再審査を伴う multipart 送信で、AI 確認（二層審査）の ON/OFF と検証モデルを引き継ぐ */
 function appendReviewOptions(form: FormData, enableLlmReview: boolean | undefined, reviewModel: string | undefined): void {
   form.append('enable_llm_review', (enableLlmReview ?? true) ? 'true' : 'false')
@@ -852,6 +973,11 @@ function appendReviewOptions(form: FormData, enableLlmReview: boolean | undefine
   if (model) {
     form.append('review_model', model)
   }
+}
+
+/** Web IQ を有効にした案件の再審査だけ enable_web_iq=true を送る（未指定はサーバー既定の無効） */
+function appendWebIqOption(form: FormData, enableWebIq: boolean | undefined): void {
+  if (enableWebIq === true) form.append('enable_web_iq', 'true')
 }
 
 export async function uploadWorkbenchCase(input: {
@@ -866,6 +992,11 @@ export async function uploadWorkbenchCase(input: {
   enable_llm_review?: boolean
   enable_web_iq?: boolean
   review_model?: string
+  iq_layer_mode?: IqLayerMode
+  /** 複数シートの正本で主テーブルとして突合するシート（空文字は自動選択） */
+  master_sheet_name?: string
+  /** Work IQ 検証用の添付会議メモ */
+  meeting_context_text?: string
 }): Promise<ReviewCase> {
   const form = new FormData()
   form.append('domain_id', input.domain_id)
@@ -878,6 +1009,7 @@ export async function uploadWorkbenchCase(input: {
   if (reviewModel) {
     form.append('review_model', reviewModel)
   }
+  appendIqOptions(form, input)
   form.append('file', input.file)
   if (input.regulationFile) {
     form.append('regulation_file', input.regulationFile)
@@ -887,7 +1019,7 @@ export async function uploadWorkbenchCase(input: {
     appendOptionalIndex(form, 'selected_master_row_index', input.selected_master_row_index)
   }
 
-  const { headers, needsSignIn } = await buildAuthHeadersWithStatus()
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus(undefined, REVIEW_AUTH_OPTIONS)
   const response = await fetch(apiUrl('/api/workbench/cases/upload'), {
     method: 'POST',
     credentials: 'same-origin',
@@ -913,9 +1045,17 @@ export async function reRunWorkbenchReview(
     target_source?: ReviewTargetSource
     /** 正本の行が曖昧・未検出のときに利用者が選んだ対象行 */
     selected_master_row_index?: number | null
+    /** 4IQ の積み上げモード（指定時だけ案件の設定を更新する） */
+    iq_layer_mode?: IqLayerMode
+    /** 正本の主テーブルとして突合するシート（空文字は自動選択へ戻す） */
+    master_sheet_name?: string
+    meeting_context_text?: string
   },
 ): Promise<ReviewCase> {
-  const { headers, needsSignIn } = await buildAuthHeadersWithStatus({ 'Content-Type': 'application/json' })
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus(
+    { 'Content-Type': 'application/json' },
+    REVIEW_AUTH_OPTIONS,
+  )
   const reviewModel = payload.review_model?.trim()
   const response = await fetch(apiUrl(`/api/workbench/cases/${encodeURIComponent(caseId)}/review`), {
     method: 'POST',
@@ -928,6 +1068,9 @@ export async function reRunWorkbenchReview(
       review_model: reviewModel || undefined,
       target_source: payload.target_source,
       selected_master_row_index: payload.selected_master_row_index,
+      iq_layer_mode: payload.iq_layer_mode,
+      master_sheet_name: payload.master_sheet_name,
+      meeting_context_text: payload.meeting_context_text,
     }),
   })
   const data = await parseJsonOrThrow<{ case: ReviewCase }>(response, needsSignIn)
@@ -1053,7 +1196,12 @@ export async function attachWorkbenchMasterData(
     selected_master_row_index?: number | null
     expected_revision?: number
     enable_llm_review?: boolean
+    enable_web_iq?: boolean
     review_model?: string
+    iq_layer_mode?: IqLayerMode
+    /** 主テーブルとして突合するシート（未指定・空文字は自動選択） */
+    master_sheet_name?: string
+    meeting_context_text?: string
   },
 ): Promise<{ case: ReviewCase }> {
   const form = new FormData()
@@ -1063,7 +1211,9 @@ export async function attachWorkbenchMasterData(
     form.append('expected_revision', String(payload.expected_revision))
   }
   appendReviewOptions(form, payload.enable_llm_review, payload.review_model)
-  const { headers, needsSignIn } = await buildAuthHeadersWithStatus()
+  appendWebIqOption(form, payload.enable_web_iq)
+  appendIqOptions(form, payload)
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus(undefined, REVIEW_AUTH_OPTIONS)
   const response = await fetch(apiUrl(`/api/workbench/cases/${encodeURIComponent(caseId)}/master-data`), {
     method: 'POST',
     credentials: 'same-origin',
@@ -1071,6 +1221,47 @@ export async function attachWorkbenchMasterData(
     body: form,
   })
   return parseJsonOrThrow<{ case: ReviewCase }>(response, needsSignIn)
+}
+
+/**
+ * 添付済みの正本 Excel（.xlsx）の 1 セル（例: 住戸価格!F2）を書き換え、即座に二層審査 + 4IQ を再実行する。
+ * 回付中は 409（CASE_LOCKED_PENDING_REVIEW）、CSV 正本・数式セル・不正なセル座標は 400。
+ */
+export async function updateWorkbenchMasterCell(
+  caseId: string,
+  payload: {
+    sheet_name: string
+    cell_ref: string
+    new_value: string
+    expected_revision: number
+    iq_layer_mode?: IqLayerMode
+    enable_llm_review?: boolean
+    enable_web_iq?: boolean
+    review_model?: string
+  },
+): Promise<ReviewCase> {
+  const { headers, needsSignIn } = await buildAuthHeadersWithStatus(
+    { 'Content-Type': 'application/json' },
+    REVIEW_AUTH_OPTIONS,
+  )
+  const reviewModel = payload.review_model?.trim()
+  const response = await fetch(apiUrl(`/api/workbench/cases/${encodeURIComponent(caseId)}/master-cell`), {
+    method: 'PATCH',
+    credentials: 'same-origin',
+    headers,
+    body: JSON.stringify({
+      sheet_name: payload.sheet_name,
+      cell_ref: payload.cell_ref,
+      new_value: payload.new_value,
+      expected_revision: payload.expected_revision,
+      iq_layer_mode: payload.iq_layer_mode,
+      enable_llm_review: payload.enable_llm_review ?? true,
+      enable_web_iq: payload.enable_web_iq ?? false,
+      review_model: reviewModel || undefined,
+    }),
+  })
+  const data = await parseJsonOrThrow<{ case: ReviewCase }>(response, needsSignIn)
+  return data.case
 }
 
 export interface RequestApprovalResult {
@@ -1176,7 +1367,7 @@ export async function submitWorkbenchReviewDecision(
 /** 差し戻し後・反映後に Word 等で修正した 2 稿目を取り込み、前稿との差分を算出して再審査する */
 export async function uploadWorkbenchRevision(
   caseId: string,
-  payload: { file: File; expected_revision?: number; enable_llm_review?: boolean; review_model?: string },
+  payload: { file: File; expected_revision?: number; enable_llm_review?: boolean; enable_web_iq?: boolean; review_model?: string },
 ): Promise<{ case: ReviewCase }> {
   const form = new FormData()
   form.append('file', payload.file)
@@ -1184,6 +1375,7 @@ export async function uploadWorkbenchRevision(
     form.append('expected_revision', String(payload.expected_revision))
   }
   appendReviewOptions(form, payload.enable_llm_review, payload.review_model)
+  appendWebIqOption(form, payload.enable_web_iq)
   const { headers, needsSignIn } = await buildAuthHeadersWithStatus()
   const response = await fetch(apiUrl(`/api/workbench/cases/${encodeURIComponent(caseId)}/upload-revision`), {
     method: 'POST',

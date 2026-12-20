@@ -26,6 +26,7 @@ import time
 import unicodedata
 import uuid
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -72,9 +73,11 @@ from src.workbench_office_patch import (
     build_text_docx_redline,
     build_text_docx_redline_result,
     docx_supplementary_lines,
-    iter_docx_physical_cells,
+    iter_docx_logical_cells,
     patch_docx_redline,
     patch_office_binary,
+    xlsx_row_columns,
+    xlsx_table_break_rows,
 )
 from src.workbench_store import (
     CaseDeleteLockedError,
@@ -102,7 +105,13 @@ MAX_EXCEL_TOTAL_CELLS = 200_000
 MAX_FINDINGS = 500
 MAX_HITS_PER_RULE = 50
 MAX_UNVERIFIED_CUSTOM_RULES = 500
-SUPPORTED_EXTENSIONS = {".txt", ".md", ".markdown", ".docx", ".pptx", ".xlsx", ".pdf"}
+SUPPORTED_EXTENSIONS = {".txt", ".md", ".markdown", ".docx", ".pptx", ".xlsx", ".pdf", ".png", ".jpg", ".jpeg"}
+# Content Understanding GA（prebuilt-layout）で OCR・表構造抽出できる形式（画像は OCR 必須、PDF は文字が乏しい場合だけ）
+OCR_CAPABLE_EXTENSIONS = frozenset({".pdf", ".png", ".jpg", ".jpeg"})
+IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg"})
+# pypdf の抽出文字数がこれ未満の PDF は画像 PDF とみなして OCR する
+OCR_MIN_TEXT_CHARS = 40
+OCR_ENGINE_CONTENT_UNDERSTANDING = "content_understanding_ga"
 
 _XML_ILLEGAL_CONTROL_RE = re.compile(r"[\x00-\x08\x0c\x0e-\x1f\x7f\ufffe\uffff]")
 
@@ -118,6 +127,9 @@ def sanitize_xml_text(text: str) -> str:
 EvidenceState = Literal["deterministic", "custom_regulation", "grounded", "llm_contextual", "fallback"]
 FindingDecision = Literal["pending", "accepted", "rejected"]
 SeverityLevel = Literal["high", "medium", "low"]
+# 4IQ の積み上げモード（src.workbench_4iq.IqLayerMode と同じ値。workbench_4iq が本モジュールを import するためここで定義する）
+IqLayerMode = Literal["foundry_only", "foundry_fabric", "foundry_fabric_work", "full_4iq"]
+DecisionBucketLevel = Literal["block_publish", "needs_review", "reference"]
 
 
 class RevisionConflictError(Exception):
@@ -193,7 +205,13 @@ class ApprovalRecord(BaseModel):
 
 
 class MasterCellCitation(BaseModel):
-    """正本突合指摘の根拠となった正本ファイルのセル（ファイル名・シート・セル座標・期待値・原稿値）。"""
+    """正本突合指摘の根拠となった正本ファイルのセル（ファイル名・シート・セル座標・期待値・原稿値）。
+
+    `expected_value` は表示用に整形した正本の値（「徒歩8分（正本の道路距離 640m ÷ 80m/分…）」「66.0㎡ ≒ 19.97坪」等）で、
+    セルへそのまま書き戻せる値ではない。正本セルの実際の値は `raw_cell_value`（"640" / "8980" / "66.0" / "成約済"）、
+    その種類は `cell_kind`（number / date / text / empty）、正本の取得元は `source`（master_data: 添付正本 /
+    fabric_iq: Fabric Lakehouse へ実接続して取得）。空文字は旧案件（記録なし）。
+    """
 
     filename: str
     sheet_name: str
@@ -202,6 +220,9 @@ class MasterCellCitation(BaseModel):
     field_name: str
     expected_value: str
     observed_value: str
+    raw_cell_value: str = ""
+    cell_kind: str = ""
+    source: str = ""
 
 
 class MasterDatasetSummary(BaseModel):
@@ -221,6 +242,8 @@ class MasterDatasetSummary(BaseModel):
     match_status: Literal["matched", "ambiguous", "not_found", "manual"] = "not_found"
     candidate_rows: list[dict[str, object]] = Field(default_factory=list)
     matched_row_values: dict[str, str] = Field(default_factory=dict)
+    # 正本ワークブックの全シート（各 `{name, role, row_count, selected, note}`。`selected` は主テーブルとして突合したシート）
+    available_sheets: list[dict[str, object]] = Field(default_factory=list)
 
 
 class CaseReviewRequest(BaseModel):
@@ -256,8 +279,11 @@ class ReviewReturnRecord(BaseModel):
 class EvidenceSourceRecord(BaseModel):
     """判定前に参照した根拠ソースの記録。
 
-    `source` の既知値: pack_rule / custom_regulation / web_iq / foundry_llm / egov_law
-    （過去に保存した案件との互換性のため文字列のまま受け付ける。旧 `foundry_iq` は新規審査では記録しない）。
+    `source` の既知値: pack_rule / custom_regulation / master_data / fabric_iq / foundry_iq / work_iq /
+    work_iq_demo_note / web_iq / foundry_llm / egov_law（過去に保存した案件との互換性のため文字列のまま受け付ける）。
+    `foundry_iq` は Azure AI Search の社内規程・過去差し戻しを実際に引用できた場合（grounded）だけ記録する。
+    `sent_queries` は外部（e-Gov・Web IQ・Azure AI Search・Fabric・Work IQ）へ実際に送信したクエリの開示
+    （原稿本文は含めない）、`citations` は判定に使った引用（タイトル・出典・抜粋など文字列のみ）。
     """
 
     source: str
@@ -265,6 +291,8 @@ class EvidenceSourceRecord(BaseModel):
     title: str
     excerpt: str = ""
     used_in_verdict: bool = True
+    sent_queries: list[str] = Field(default_factory=list)
+    citations: list[dict[str, str]] = Field(default_factory=list)
     # AI 文脈審査で検査できなかった範囲（期限超過・安全スキップ等）。審査カバレッジへ転記し、永続化はしない
     _coverage_notes: list[str] = PrivateAttr(default_factory=list)
 
@@ -298,6 +326,9 @@ class ReviewFinding(BaseModel):
     detection_tier: Literal["deterministic", "master_data", "llm_candidate"] = "deterministic"
     confidence: Literal["high", "medium", "low"] | None = None
     master_citation: MasterCellCitation | None = None
+    # 意思決定の優先度（公開阻止 / 要確認 / 参考）。重大度・ルール・検出層・採否から導出する表示用分類のため、
+    # 永続化・承認ハッシュの対象から除き（model_dump に含めない）、API 応答では `public_dict` が導出し直して付与する
+    decision_bucket: DecisionBucketLevel = Field(default="needs_review", exclude=True)
 
 
 class ApplyAuditSummary(BaseModel):
@@ -354,6 +385,8 @@ class ReviewCoverageSummary(BaseModel):
     custom_rule_auto_evaluated: int = 0
     custom_rule_manual_count: int = 0
     exclusions: list[str] = Field(default_factory=list)
+    # 画像 PDF / 画像ファイルを OCR した場合のエンジン（"content_understanding_ga"）。空は OCR 未使用
+    ocr_engine: str = ""
 
 
 class RecheckSummary(BaseModel):
@@ -373,14 +406,19 @@ class RecheckSummary(BaseModel):
     remaining_finding_ids: list[str] = Field(default_factory=list)
     new_finding_ids: list[str] = Field(default_factory=list)
     excluded_llm_finding_count: int = 0
+    # 会議合意との矛盾・再検査で正本を参照できない正本突合など、原稿の再検査では判定できないため突合から除いた指摘数
+    excluded_unrecheckable_finding_count: int = 0
     pack_version: str = ""
     pack_warning: str = ""
     checked_at: str
 
 
 def is_decorative_legacy_evidence(source: EvidenceSourceRecord) -> bool:
-    """旧バージョンで保存された判定未使用の飾り Foundry IQ 事前照会レコードかを判定する。"""
-    return source.source == "foundry_iq" and not source.used_in_verdict
+    """旧バージョンで保存された判定未使用の飾り Foundry IQ 事前照会レコードかを判定する。
+
+    指摘と結び付いた引用（`citations`）を持つ参考引用（判定後の補助根拠・`used_in_verdict=False`）は飾りではないため表示する。
+    """
+    return source.source == "foundry_iq" and not source.used_in_verdict and not source.citations
 
 
 def visible_evidence_sources(sources: list[EvidenceSourceRecord]) -> list[EvidenceSourceRecord]:
@@ -436,6 +474,14 @@ class ReviewCase(BaseModel):
     # 不変承認版の保管スロット（"approved_artifact:{sha16}:{nonce}"、空は旧形式 "approved_artifact"）。公開レスポンスには含めない
     approved_artifact_slot: str = ""
     source_revision_history: list[dict[str, object]] = Field(default_factory=list)
+    # 4IQ の積み上げモード・Work IQ 検証用の添付会議メモ・正本の主テーブルとして突合するシート（None は自動選択）
+    iq_layer_mode: IqLayerMode = "full_4iq"
+    meeting_context_text: str = ""
+    master_sheet_name: str | None = None
+    # 直近の審査で各 IQ レイヤーを実際に使ったか（`summarize_iq_layers` の結果。UI の 4IQ ステータス表示用）
+    iq_layer_statuses: list[dict[str, object]] = Field(default_factory=list)
+    # 正本セルのライブ編集履歴（シート・セル・旧値・新値・正本 SHA-256・日時。直近 50 件）
+    master_cell_edit_history: list[dict[str, object]] = Field(default_factory=list)
     created_at: str
     updated_at: str
 
@@ -453,6 +499,13 @@ class ReviewCase(BaseModel):
         data.pop("approved_artifact_slot", None)
         data["pack_snapshot_recorded"] = data.pop("pack_snapshot", None) is not None
         data["evidence_sources"] = [src.model_dump() for src in visible_evidence_sources(self.evidence_sources)]
+        # 意思決定バケットは採否・重大度から導出し直す（旧案件の未分類の指摘・採否更新後の指摘も正しく表示する）
+        from src.workbench_4iq import classify_decision_bucket, decision_bucket_counts
+
+        for key, source_findings in (("findings", self.findings), ("revised_recheck_findings", self.revised_recheck_findings)):
+            for item, finding in zip(data[key], source_findings, strict=True):
+                item["decision_bucket"] = classify_decision_bucket(finding)
+        data["decision_bucket_counts"] = decision_bucket_counts(self.findings)
         if self.review_request is not None:
             request_data = self.review_request.model_dump()
             request_data.pop("reviewer_token_sha256", None)
@@ -541,8 +594,12 @@ def _extract_docx_text(raw: bytes) -> tuple[str, int, int]:
                 table = Table(child, doc)
                 table_rows: list[str] = []
                 for row in table.rows:
-                    # 結合セルは物理セル単位で 1 回だけ出力する（重複出現への誤適用・却下箇所の巻き込みを防止）
-                    cells = [cell.text.strip().replace("\n", " ") for cell in iter_docx_physical_cells(row)]
+                    # 結合セルは論理グリッドの列位置を保って出力する（横結合の 2 列目以降は空セル、縦結合の継続セルは
+                    # 上段の起点セルのテキストを継承）。2 段見出し・縦結合の表でも列見出しとデータ行の列がずれない
+                    cells = [
+                        slot.cell.text.strip().replace("\n", " ") if slot.kind in {"origin", "vmerge"} else ""
+                        for slot in iter_docx_logical_cells(row)
+                    ]
                     if any(cells):
                         table_rows.append(" | ".join(cells))
                 if table_rows:
@@ -599,7 +656,13 @@ def _extract_pptx_text(raw: bytes) -> tuple[str, int, int]:
 
 
 def _extract_xlsx_text(raw: bytes) -> tuple[str, int, int]:
-    """戻り値: (抽出テキスト, シート総数, テキストを抽出できたシート数)。"""
+    """戻り値: (抽出テキスト, シート総数, テキストを抽出できたシート数)。
+
+    各行はセルを ` | ` で区切る。表のブロック（2 セル以上が埋まった行の連続。`xlsx_row_columns`）の行は空セルも含めて全列を
+    出力し（`704 | 販売中 | `）、表の上のタイトル・項目と値の組（`物件ID | P-001`）・下の注記の行は埋まったセルだけを出力する。
+    表の途中の空行の後のデータ行も同じ列の範囲で出力する。空行は出力しないが、空行の後に新しい表（列見出し行、または列見出し行の
+    直前の項目と値の組の行）が続く場合だけ区切りの空行を 1 行残す（`xlsx_table_break_rows`）。
+    """
     from openpyxl import load_workbook
 
     _check_ooxml_zip_safety(raw)
@@ -623,7 +686,7 @@ def _extract_xlsx_text(raw: bytes) -> tuple[str, int, int]:
                     f"シート「{sheet_name}」のセル総数が安全上限（{MAX_EXCEL_TOTAL_CELLS:,}セル）を超えています。"
                 )
 
-            sheet_lines: list[str] = []
+            sheet_rows: list[list[str]] = []
             nonempty_rows = 0
             scanned_rows = 0
             for row in ws.iter_rows(values_only=True):
@@ -641,15 +704,27 @@ def _extract_xlsx_text(raw: bytes) -> tuple[str, int, int]:
                     raise ValueError(
                         f"ワークブックの総セル走査数が安全上限（{MAX_EXCEL_TOTAL_CELLS:,}セル）を超えています。"
                     )
-                cells = [str(v).strip() for v in row if v is not None and str(v).strip()]
-                if cells:
+                cells = ["" if v is None else str(v).strip() for v in row]
+                if any(cells):
                     nonempty_rows += 1
                     if nonempty_rows > MAX_EXCEL_ROWS_PER_SHEET:
                         raise ValueError(
                             f"シート「{sheet_name}」の有効行数が上限（{MAX_EXCEL_ROWS_PER_SHEET}行）を超えています。"
                             "一部を見落とす審査を防ぐため、シートを分割してアップロードしてください。"
                         )
-                    sheet_lines.append(" | ".join(cells))
+                sheet_rows.append(cells)
+            # 表のブロックの行は空セルも含めて全列を出力し、空欄の備考・途中の空セルで列をずらさない（書式保持パッチと同じ投影。
+            # 表の上の項目と値の組の行は表の列数へ広げず、表の途中の空行の後のデータ行は同じ列の範囲を引き継ぐ）。
+            # 空行の後に新しい表の列見出し行が続く場合だけ区切りの空行を 1 行残し、新しい列見出し行を前の表のデータ行にしない
+            layout = xlsx_row_columns(sheet_rows)
+            breaks = xlsx_table_break_rows(sheet_rows)
+            sheet_lines: list[str] = []
+            for row_index, (cells, columns) in enumerate(zip(sheet_rows, layout, strict=True)):
+                if not columns:
+                    continue
+                if row_index in breaks:
+                    sheet_lines.append("")
+                sheet_lines.append(" | ".join(cells[col] if col < len(cells) else "" for col in columns))
             if sheet_lines:
                 extracted_units += 1
                 lines.append(f"## [シート: {sheet_name}]")
@@ -707,6 +782,23 @@ _COVERAGE_PROFILES: dict[str, tuple[str, str]] = {
     ),
     "pdf": ("ページ", "スキャン画像のみのページは OCR 未実行のため審査対象外です。PDF 原本への直接書き戻しは非対応です"),
 }
+_IMAGE_SOURCE_FORMATS = frozenset({"png", "jpg", "jpeg"})
+_COVERAGE_PROFILES.update(
+    dict.fromkeys(
+        _IMAGE_SOURCE_FORMATS,
+        ("画像", "画像ファイルは Content Understanding による OCR が必要です。画像原本への直接書き戻しは非対応です"),
+    )
+)
+_CU_OCR_COVERAGE_NOTES: dict[str, str] = {
+    "pdf": (
+        "Content Understanding GA (prebuilt-layout) で画像 PDF を OCR・表構造抽出しました"
+        "（書式維持 Word 出力は不可、テキスト再生成の変更履歴付き Word または Excel 表で出力します）"
+    ),
+    "image": (
+        "Content Understanding GA (prebuilt-layout) で画像ファイルを OCR・表構造抽出しました"
+        "（書式維持 Word 出力は不可、テキスト再生成の変更履歴付き Word または Excel 表で出力します）"
+    ),
+}
 _EXT_TO_SOURCE_FORMAT = {
     ".txt": "txt",
     ".md": "md",
@@ -715,6 +807,9 @@ _EXT_TO_SOURCE_FORMAT = {
     ".pptx": "pptx",
     ".xlsx": "xlsx",
     ".pdf": "pdf",
+    ".png": "png",
+    ".jpg": "jpg",
+    ".jpeg": "jpeg",
 }
 _OFFICE_EXTRACTORS = {
     ".docx": _extract_docx_text,
@@ -736,8 +831,13 @@ _DOCX_REGION_LABELS = (
 )
 
 
-def _coverage_exclusions(source_format: str, text: str) -> list[str]:
-    """審査対象外範囲の説明を返す（Word は実際に審査対象へ含めた補助領域の段落数を併記する）。"""
+def _coverage_exclusions(source_format: str, text: str, *, ocr_engine: str = "") -> list[str]:
+    """審査対象外範囲の説明を返す（Word は実際に審査対象へ含めた補助領域の段落数を併記する）。
+
+    Content Understanding で OCR した画像 PDF / 画像ファイルは、OCR・表構造抽出したことと出力形式の制約を記載する。
+    """
+    if ocr_engine == OCR_ENGINE_CONTENT_UNDERSTANDING:
+        return [_CU_OCR_COVERAGE_NOTES["image" if source_format in _IMAGE_SOURCE_FORMATS else "pdf"]]
     exclusion = _COVERAGE_PROFILES.get(source_format, ("行", _TEXT_COVERAGE_EXCLUSION))[1]
     if source_format != "docx":
         return [exclusion]
@@ -753,6 +853,7 @@ def _build_coverage(
     *,
     source_size_bytes: int,
     units: tuple[int, int] | None = None,
+    ocr_engine: str = "",
 ) -> ReviewCoverageSummary:
     """抽出結果から審査カバレッジを組み立てる（units 未指定のテキスト系は 1 行 = 1 単位）。"""
     lines = text.splitlines()
@@ -770,17 +871,13 @@ def _build_coverage(
         total_units=total_units,
         extracted_units=extracted_units,
         empty_or_image_only_units=max(0, total_units - extracted_units),
-        exclusions=_coverage_exclusions(source_format, text),
+        exclusions=_coverage_exclusions(source_format, text, ocr_engine=ocr_engine),
+        ocr_engine=ocr_engine,
     )
 
 
-def extract_text_and_coverage_from_bytes(
-    filename: str,
-    raw: bytes,
-    *,
-    max_chars: int = MAX_DOCUMENT_CHARS,
-) -> tuple[str, ReviewCoverageSummary]:
-    """アップロードファイルからプレーンテキストと審査カバレッジを安全に抽出する（切り捨てず超過は拒否）。"""
+def _validated_upload_ext(filename: str, raw: bytes) -> str:
+    """対応形式・サイズ上限を検証して小文字拡張子を返す（未対応・上限超過は ValueError）。"""
     ext = Path(filename or "").suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
         allowed = ", ".join(sorted(SUPPORTED_EXTENSIONS))
@@ -793,6 +890,33 @@ def extract_text_and_coverage_from_bytes(
     )
     if len(raw) > max_upload:
         raise ValueError(f"ファイルサイズが上限（{max_upload // (1024 * 1024)}MB）を超えています。")
+    return ext
+
+
+def _ensure_within_char_limit(cleaned: str, max_chars: int) -> None:
+    if len(cleaned) > max_chars:
+        raise ValueError(
+            f"抽出テキストが上限（{max_chars:,}文字）を超えています（{len(cleaned):,}文字）。"
+            "一部を切り捨てて審査することはできないため、資料を分割して取り込んでください。"
+        )
+
+
+def extract_text_and_coverage_from_bytes(
+    filename: str,
+    raw: bytes,
+    *,
+    max_chars: int = MAX_DOCUMENT_CHARS,
+) -> tuple[str, ReviewCoverageSummary]:
+    """アップロードファイルからプレーンテキストと審査カバレッジを安全に抽出する（切り捨てず超過は拒否）。
+
+    画像ファイル（.png / .jpg / .jpeg）は OCR が必要なため、非同期の `extract_document_text_async` を使うこと。
+    """
+    ext = _validated_upload_ext(filename, raw)
+    if ext in IMAGE_EXTENSIONS:
+        raise ValueError(
+            "画像ファイル（.png / .jpg / .jpeg）は Content Understanding による OCR が必要です。"
+            "非同期抽出（extract_document_text_async）で取り込んでください。"
+        )
 
     units: tuple[int, int] | None = None
     try:
@@ -809,11 +933,7 @@ def extract_text_and_coverage_from_bytes(
     cleaned = sanitize_xml_text(text).strip()
     if not cleaned:
         raise ValueError("ファイルからテキストを抽出できませんでした。空ファイルまたは画像のみの資料の可能性があります。")
-    if len(cleaned) > max_chars:
-        raise ValueError(
-            f"抽出テキストが上限（{max_chars:,}文字）を超えています（{len(cleaned):,}文字）。"
-            "一部を切り捨てて審査することはできないため、資料を分割して取り込んでください。"
-        )
+    _ensure_within_char_limit(cleaned, max_chars)
     coverage = _build_coverage(_EXT_TO_SOURCE_FORMAT[ext], cleaned, source_size_bytes=len(raw), units=units)
     return cleaned, coverage
 
@@ -824,14 +944,184 @@ def extract_text_from_bytes(filename: str, raw: bytes, *, max_chars: int = MAX_D
     return text
 
 
+@dataclass(frozen=True, slots=True)
+class DocumentExtractionResult:
+    """非同期抽出の結果（本文・審査カバレッジ・Content Understanding OCR の実行状況）。
+
+    `ocr_status`: not_needed（OCR 不要）/ completed（OCR 結果を採用）/ empty / unavailable（未設定）/ failed。
+    `ocr_error` は応答本文を含まない短いエラーコード。
+    """
+
+    text: str
+    coverage: ReviewCoverageSummary
+    ocr_attempted: bool = False
+    ocr_used: bool = False
+    ocr_status: str = "not_needed"
+    ocr_error: str | None = None
+    ocr_page_count: int = 0
+    ocr_table_count: int = 0
+
+
+_IMAGE_SIGNATURES: dict[str, tuple[bytes, str]] = {
+    ".png": (b"\x89PNG\r\n\x1a\n", "image/png"),
+    ".jpg": (b"\xff\xd8\xff", "image/jpeg"),
+    ".jpeg": (b"\xff\xd8\xff", "image/jpeg"),
+}
+_PAGE_MARKER_RE = re.compile(r"^## \[ページ \d+\]$", re.MULTILINE)
+_OCR_FAILURE_REASONS = {
+    "unavailable": "CONTENT_UNDERSTANDING_ENDPOINT（Content Understanding GA）が未設定のため OCR を実行できません",
+    "empty": "Content Understanding で解析しましたが文字を検出できませんでした",
+}
+
+
+def _ocr_failure_reason(status: str, error: str | None) -> str:
+    return _OCR_FAILURE_REASONS.get(status, f"Content Understanding による OCR に失敗しました（{error or status}）")
+
+
+def _try_extract_pdf_text(raw: bytes) -> tuple[str, int, int, str | None]:
+    """pypdf の抽出結果（本文, ページ数, 文字を抽出できたページ数, 失敗理由）。失敗しても例外は送出しない。"""
+    try:
+        text, total_units, extracted_units = _extract_pdf_text(raw)
+    except Exception as exc:  # noqa: BLE001 - 破損 PDF でも OCR を試してから呼び出し側で明示的に拒否する
+        return "", 0, 0, f"{exc.__class__.__name__}: {exc}"[:200]
+    return sanitize_xml_text(text).strip(), total_units, extracted_units, None
+
+
+def _ocr_units(text: str, page_count: int, fallback_pages: int, extracted_pages: int | None = None) -> tuple[int, int]:
+    """OCR 結果の審査単位（ページ）: 総ページ数と、実際に文字を抽出できたページ数。
+
+    Content Understanding がページごとの抽出結果から数えた `extracted_pages` を優先する（空ページを水増ししない）。
+    未算出の場合は本文の `## [ページ N]` 見出しで数え、見出しがない（ページを区別できない）本文は 1 ページとだけ数える。
+    """
+    total = max(page_count, fallback_pages, 1)
+    if extracted_pages is not None:
+        return total, max(0, min(total, extracted_pages))
+    markers = len(_PAGE_MARKER_RE.findall(text))
+    extracted = min(total, markers) if markers else (1 if text else 0)
+    return total, extracted
+
+
+async def extract_document_text_async(
+    filename: str,
+    raw: bytes,
+    *,
+    max_chars: int = MAX_DOCUMENT_CHARS,
+    force_ocr: bool = False,
+    content_understanding_endpoint: str | None = None,
+) -> DocumentExtractionResult:
+    """アップロードファイルから本文と審査カバレッジを非同期に抽出する（画像 PDF・画像は Content Understanding で OCR）。
+
+    - `.pdf`: まず pypdf で抽出し、抽出文字数が `OCR_MIN_TEXT_CHARS` 未満・画像のみのページがある・`force_ocr=True` の
+      場合だけ Content Understanding GA（`prebuilt-layout`）で OCR・表構造抽出する。成功すれば OCR 結果（`[表 N]` +
+      `セル | セル` 形式）を採用し、カバレッジに OCR したことと出力形式の制約を正直に記載する。未設定・失敗時は pypdf の
+      結果へフォールバックし、pypdf でも文字がなければ未抽出の理由を明記して拒否する（ValueError）。
+    - `.png` / `.jpg` / `.jpeg`: Content Understanding で OCR する（未設定・失敗時は理由を明記した ValueError）。
+    - その他の形式は従来の同期抽出（ワーカースレッド）と同じ。
+    サイズ上限・対応形式・抽出文字数の上限は同期抽出と同じ基準で検証する（切り捨てず超過は拒否）。
+    """
+    ext = _validated_upload_ext(filename, raw)
+    if ext not in OCR_CAPABLE_EXTENSIONS:
+        text, coverage = await asyncio.to_thread(extract_text_and_coverage_from_bytes, filename, raw, max_chars=max_chars)
+        return DocumentExtractionResult(text=text, coverage=coverage)
+
+    from src import content_understanding as cu
+
+    source_format = _EXT_TO_SOURCE_FORMAT[ext]
+    if ext in IMAGE_EXTENSIONS:
+        signature, content_type = _IMAGE_SIGNATURES[ext]
+        if not raw.startswith(signature):
+            raise ValueError(f"画像ファイルの形式が拡張子（{ext}）と一致しません。PNG または JPEG 画像を指定してください。")
+        result = await cu.analyze_binary_with_content_understanding(
+            raw, content_type=content_type, endpoint=content_understanding_endpoint
+        )
+        cleaned = sanitize_xml_text(result.text).strip()
+        if result.status != "completed" or not cleaned:
+            raise ValueError(f"画像ファイルからテキストを抽出できませんでした: {_ocr_failure_reason(result.status, result.error)}。")
+        _ensure_within_char_limit(cleaned, max_chars)
+        coverage = _build_coverage(
+            source_format,
+            cleaned,
+            source_size_bytes=len(raw),
+            units=_ocr_units(cleaned, result.page_count, 1, result.extracted_page_count),
+            ocr_engine=OCR_ENGINE_CONTENT_UNDERSTANDING,
+        )
+        return DocumentExtractionResult(
+            text=cleaned,
+            coverage=coverage,
+            ocr_attempted=True,
+            ocr_used=True,
+            ocr_status="completed",
+            ocr_page_count=result.page_count,
+            ocr_table_count=result.table_count,
+        )
+
+    pdf_text, total_pages, extracted_pages, pdf_error = await asyncio.to_thread(_try_extract_pdf_text, raw)
+    needs_ocr = (
+        force_ocr
+        or pdf_error is not None
+        or len(pdf_text) < OCR_MIN_TEXT_CHARS
+        or extracted_pages < total_pages
+    )
+    ocr_status = "not_needed"
+    ocr_error: str | None = None
+    if needs_ocr and b"%PDF-" in raw[:1024]:
+        result = await cu.analyze_binary_with_content_understanding(
+            raw, content_type="application/pdf", endpoint=content_understanding_endpoint
+        )
+        cleaned = sanitize_xml_text(result.text).strip()
+        if result.status == "completed" and cleaned:
+            _ensure_within_char_limit(cleaned, max_chars)
+            coverage = _build_coverage(
+                source_format,
+                cleaned,
+                source_size_bytes=len(raw),
+                units=_ocr_units(cleaned, result.page_count, total_pages, result.extracted_page_count),
+                ocr_engine=OCR_ENGINE_CONTENT_UNDERSTANDING,
+            )
+            return DocumentExtractionResult(
+                text=cleaned,
+                coverage=coverage,
+                ocr_attempted=True,
+                ocr_used=True,
+                ocr_status="completed",
+                ocr_page_count=result.page_count,
+                ocr_table_count=result.table_count,
+            )
+        ocr_status = result.status if result.status != "completed" else "empty"
+        ocr_error = result.error
+        if result.status != "unavailable":
+            logger.info("Content Understanding OCR を採用せず pypdf の結果へフォールバックします: %s", result.error or ocr_status)
+
+    if pdf_error is not None:
+        raise ValueError(f"ファイルの読み込みに失敗しました（{ext}）: {pdf_error}")
+    if not pdf_text:
+        reason = _ocr_failure_reason(ocr_status, ocr_error) if ocr_status != "not_needed" else ""
+        raise ValueError(
+            "ファイルからテキストを抽出できませんでした。空ファイルまたは画像のみの資料の可能性があります。"
+            + (f"（{reason}）" if reason else "")
+        )
+    _ensure_within_char_limit(pdf_text, max_chars)
+    coverage = _build_coverage(source_format, pdf_text, source_size_bytes=len(raw), units=(total_pages, extracted_pages))
+    if ocr_status not in ("not_needed", "unavailable"):
+        coverage.exclusions.append(f"画像のみのページの OCR を試みましたが採用していません（{_ocr_failure_reason(ocr_status, ocr_error)}）")
+    return DocumentExtractionResult(
+        text=pdf_text,
+        coverage=coverage,
+        ocr_attempted=ocr_status != "not_needed",
+        ocr_status=ocr_status,
+        ocr_error=ocr_error,
+    )
+
+
 async def extract_upload_with_coverage(
     filename: str,
     raw_bytes: bytes,
     *,
     max_chars: int = MAX_DOCUMENT_CHARS,
 ) -> tuple[str, ReviewCoverageSummary]:
-    """抽出テキストと審査カバレッジを返す非同期ラッパー（ワーカースレッドへオフロード）。"""
-    return await asyncio.to_thread(extract_text_and_coverage_from_bytes, filename, raw_bytes, max_chars=max_chars)
+    """抽出テキストと審査カバレッジを返す非同期ラッパー（画像 PDF・画像は Content Understanding で OCR）。"""
+    result = await extract_document_text_async(filename, raw_bytes, max_chars=max_chars)
+    return result.text, result.coverage
 
 
 async def extract_text_from_upload(filename: str, raw: bytes, *, max_chars: int = MAX_DOCUMENT_CHARS) -> str:
@@ -1894,9 +2184,11 @@ def _finding_hash_payload(finding: ReviewFinding) -> dict[str, Any]:
     """承認ハッシュ用の指摘辞書。
 
     e-Gov 参照なし・既定の検出層（deterministic）・信頼度なし・正本引用なしの項目は辞書から除き、
-    これらのフィールド追加前に作成された既存承認のハッシュを不変に保つ。
+    これらのフィールド追加前に作成された既存承認のハッシュを不変に保つ。意思決定バケット（decision_bucket）は
+    重大度・ルール・検出層・採否から導出する表示用分類のため常に除く。
     """
     payload = finding.model_dump(mode="json")
+    payload.pop("decision_bucket", None)
     if payload.get("statutory_reference") is None:
         payload.pop("statutory_reference", None)
     if payload.get("detection_tier") == "deterministic":
@@ -1905,6 +2197,11 @@ def _finding_hash_payload(finding: ReviewFinding) -> dict[str, Any]:
         payload.pop("confidence", None)
     if payload.get("master_citation") is None:
         payload.pop("master_citation", None)
+    else:
+        # 正本セルの生値・種類・取得元（後から追加した項目）が未記録の場合は除き、追加前の承認のハッシュを不変に保つ
+        for key in ("raw_cell_value", "cell_kind", "source"):
+            if payload["master_citation"].get(key) == "":
+                payload["master_citation"].pop(key, None)
     return payload
 
 
@@ -2996,6 +3293,8 @@ def _preserved_original_reason(case: ReviewCase, source_format: str) -> str:
         return case.source_binary_note
     if source_format == "pdf":
         return "PDF は原本への直接書き戻しに対応していないため原本は保管していません（Word 変更履歴・監査出力は利用可）。"
+    if source_format in _IMAGE_SOURCE_FORMATS:
+        return "画像ファイルは原本への直接書き戻しに対応していないため原本は保管していません（OCR テキストから Word 変更履歴・監査出力は利用可）。"
     if source_format in _COVERAGE_PROFILES:
         return "原本 Office ファイルが保管されていないため書式維持出力は利用できません（Word 変更履歴・監査出力は利用可）。"
     return "テキスト入力のため原本 Office ファイルは保管していません（Word 変更履歴・監査出力は利用可）。"
@@ -3034,7 +3333,10 @@ def _refresh_case_coverage(
         "custom_rule_manual_count": manual,
     }
     if extra_exclusions is not None:
-        update["exclusions"] = [*_coverage_exclusions(base.source_format, case.original_document), *extra_exclusions]
+        update["exclusions"] = [
+            *_coverage_exclusions(base.source_format, case.original_document, ocr_engine=base.ocr_engine),
+            *extra_exclusions,
+        ]
     case.coverage = base.model_copy(update=update)
 
 
@@ -3086,6 +3388,40 @@ async def _discard_unreturned_case(case_id: str, owner_id: str, revision: int) -
     await _wait_settled_ignoring_cancellation(cleanup)
 
 
+MAX_MEETING_CONTEXT_CHARS = 8_000
+MAX_MASTER_SHEET_NAME_CHARS = 60
+MAX_MASTER_CELL_EDIT_HISTORY = 50
+
+
+def normalize_meeting_context_text(text: str | None) -> str:
+    """Work IQ 検証用の添付会議メモを正規化する（制御文字除去・前後空白除去。上限超過は切り捨てず拒否）。"""
+    cleaned = sanitize_xml_text(text or "").strip()
+    if len(cleaned) > MAX_MEETING_CONTEXT_CHARS:
+        raise ValueError(
+            f"会議メモが上限（{MAX_MEETING_CONTEXT_CHARS:,}文字）を超えています（{len(cleaned):,}文字）。要点に絞って入力してください。"
+        )
+    return cleaned
+
+
+def normalize_master_sheet_name(name: str | None) -> str | None:
+    """正本のシート指定を正規化する（空・空白のみは自動選択 None。60 文字超・改行入りは拒否）。"""
+    if name is None:
+        return None
+    cleaned = sanitize_xml_text(name).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_MASTER_SHEET_NAME_CHARS or "\n" in cleaned:
+        raise ValueError(f"シート名は改行を含まない {MAX_MASTER_SHEET_NAME_CHARS} 文字以内で指定してください。")
+    return cleaned
+
+
+def _refresh_decision_bucket(finding: ReviewFinding) -> None:
+    """採否・重大度・ルールから意思決定バケット（公開阻止 / 要確認 / 参考）を導出し直す。"""
+    from src.workbench_4iq import classify_decision_bucket
+
+    finding.decision_bucket = classify_decision_bucket(finding)
+
+
 async def create_review_case(
     *,
     owner_id: str,
@@ -3096,15 +3432,23 @@ async def create_review_case(
     source_filename: str = "",
     source_binary: bytes | None = None,
     coverage: ReviewCoverageSummary | None = None,
+    iq_layer_mode: IqLayerMode = "full_4iq",
+    meeting_context_text: str = "",
+    master_sheet_name: str | None = None,
 ) -> ReviewCase:
     """新規審査案件を作成する（制御文字サニタイズ・超過時は切り捨てず明示拒否・Office原本は任意保管）。
 
     `coverage` はファイル取り込み時の抽出カバレッジ（`extract_upload_with_coverage`）。未指定のテキスト入力は
-    1 行 = 1 単位のカバレッジを作成する。
+    1 行 = 1 単位のカバレッジを作成する。`iq_layer_mode`（4IQ の積み上げ）・`meeting_context_text`（Work IQ 検証用の
+    添付会議メモ）・`master_sheet_name`（正本の主テーブルとして突合するシート）は案件に記録し、以降の審査で使う。
     """
     pack = await asyncio.to_thread(resolve_pack_for_owner_sync, domain_id, owner_id)
     if pack is None:
         raise ValueError(f"未登録の Domain Pack です: {domain_id}")
+    from src.workbench_4iq import normalize_iq_layer_mode
+
+    cleaned_meeting = normalize_meeting_context_text(meeting_context_text)
+    cleaned_sheet = normalize_master_sheet_name(master_sheet_name)
 
     cleaned_doc = sanitize_xml_text(document or "").strip()
     if not cleaned_doc:
@@ -3144,6 +3488,9 @@ async def create_review_case(
         revised_document=cleaned_doc,
         custom_regulations=cleaned_reg,
         status="draft",
+        iq_layer_mode=normalize_iq_layer_mode(iq_layer_mode),
+        meeting_context_text=cleaned_meeting,
+        master_sheet_name=cleaned_sheet,
         created_at=now,
         updated_at=now,
     )
@@ -3238,7 +3585,12 @@ def _load_master_table_for_case_sync(
         if pack is not None
         else _case_master_key_columns_sync(case, owner_id, migrate_to_latest_pack=migrate_to_latest_pack)
     )
-    return parse_master_table(stored.payload, case.master_dataset.filename, extra_key_columns=key_columns)
+    return parse_master_table(
+        stored.payload,
+        case.master_dataset.filename,
+        extra_key_columns=key_columns,
+        preferred_sheet=case.master_sheet_name,
+    )
 
 
 async def _patch_case_original_office(case: ReviewCase, owner_id: str) -> OfficePatchResult:
@@ -3417,9 +3769,20 @@ def _recheck_keys(finding: ReviewFinding) -> tuple[tuple[object, ...], tuple[obj
     return (finding.rule_id, finding.line_number, excerpt), (finding.rule_id, excerpt)
 
 
-def _summarize_recheck(previous: list[ReviewFinding], rechecked: list[ReviewFinding]) -> RecheckSummary:
-    """前回指摘（決定的指摘のみ）と修正版の再検査指摘を突合し、解消・残存・新規を数える。"""
-    comparable = [f for f in previous if f.evidence_state != "llm_contextual"]
+def _summarize_recheck(
+    previous: list[ReviewFinding],
+    rechecked: list[ReviewFinding],
+    *,
+    not_reproducible: Callable[[ReviewFinding], bool] | None = None,
+) -> RecheckSummary:
+    """前回指摘（決定的指摘のみ）と修正版の再検査指摘を突合し、解消・残存・新規を数える。
+
+    `not_reproducible` に該当する指摘（会議合意との矛盾・再検査で正本を参照できない正本突合など、原稿の修正だけでは
+    再現・解消を判定できない指摘）は突合対象から除き、件数だけを `excluded_unrecheckable_finding_count` に記録する
+    （「解消」と誤って報告しない）。
+    """
+    deterministic = [f for f in previous if f.evidence_state != "llm_contextual"]
+    comparable = [f for f in deterministic if not_reproducible is None or not not_reproducible(f)]
     pending_previous = list(range(len(comparable)))
     pending_rechecked = list(range(len(rechecked)))
     remaining_indices: set[int] = set()
@@ -3451,7 +3814,8 @@ def _summarize_recheck(previous: list[ReviewFinding], rechecked: list[ReviewFind
         resolved_finding_ids=resolved_ids,
         remaining_finding_ids=remaining_ids,
         new_finding_ids=new_ids,
-        excluded_llm_finding_count=len(previous) - len(comparable),
+        excluded_llm_finding_count=len(previous) - len(deterministic),
+        excluded_unrecheckable_finding_count=len(deterministic) - len(comparable),
         checked_at=_utc_now_iso(),
     )
 
@@ -3486,18 +3850,46 @@ async def _recheck_revised_document(
     if pack is None:
         raise ValueError(f"Domain Pack が見つかりません: {case.domain_id}")
 
-    master_table = await asyncio.to_thread(_load_master_table_for_case_sync, case, owner_id, pack=pack)
+    # 4IQ モードで正本突合（Fabric IQ 層）を使わない案件は、再検査でも正本と突合しない（前回指摘との突合条件をそろえる）
+    from src.workbench_4iq import evaluate_work_iq_conflicts, hold_master_replacements_for_work_iq, is_iq_layer_enabled
+
+    master_table = (
+        await asyncio.to_thread(_load_master_table_for_case_sync, case, owner_id, pack=pack)
+        if is_iq_layer_enabled(case.iq_layer_mode, "fabric_iq")
+        else None
+    )
+    revised_document = _effective_document(case)
     evaluation = await asyncio.to_thread(
         evaluate_case_document_sync,
         pack,
-        _effective_document(case),
+        revised_document,
         case.custom_regulations,
         master_table=master_table,
-        selected_master_row_index=case.selected_master_row_index,
+        selected_master_row_index=case.selected_master_row_index if master_table is not None else None,
     )
     rechecked = evaluation.result.findings
+    # 会議合意との矛盾（公開保留）と同じ正本セルには、再検査でも旧台帳の値へ戻す自動置換案を出さない。保存済みの公開保留
+    # （Work IQ の矛盾・前回保留した正本突合の指摘）に加え、添付会議メモがあれば再評価し、指摘として表示しない照合キー
+    # （住戸明細へ反映済みの合意で保留する親の代表価格）も復元する
+    holds: list[Any] = list(case.findings)
+    if master_table is not None and case.meeting_context_text.strip() and is_iq_layer_enabled(case.iq_layer_mode, "work_iq"):
+        work_result = await evaluate_work_iq_conflicts(
+            master_table, document=revised_document, meeting_context_text=case.meeting_context_text
+        )
+        holds.extend(work_result.hold_items())
+    hold_master_replacements_for_work_iq(rechecked, holds=holds, master=master_table)
     sort_and_renumber_findings(rechecked, prefix="RCK")
-    summary = _summarize_recheck(case.findings, rechecked)
+    for item in rechecked:
+        _refresh_decision_bucket(item)
+
+    def _not_reproducible(finding: ReviewFinding) -> bool:
+        # 会議合意との矛盾は原稿の再検査では再評価しない。正本を参照できない再検査（ライブ Fabric 正本・正本突合なしの
+        # モード）では正本突合の指摘も再現できないため、どちらも「解消」と報告しない
+        if finding.rule_id.startswith("WORKIQ-"):
+            return True
+        return master_table is None and (finding.rule_id.startswith("MASTER-") or finding.detection_tier == "master_data")
+
+    summary = _summarize_recheck(case.findings, rechecked, not_reproducible=_not_reproducible)
     summary.pack_version = pack.version
     summary.pack_warning = pack_warning
 
@@ -3536,7 +3928,7 @@ async def recheck_review_case(
 
 @dataclass(slots=True)
 class CaseReviewComputation:
-    """メモリ上で完了した二層審査（Layer 1 + 正本突合 + Layer 2 + e-Gov）の結果（案件へ反映する前の状態）。"""
+    """メモリ上で完了した二層審査（Layer 1 + 正本突合 + Layer 2 + 4IQ）の結果（案件へ反映する前の状態）。"""
 
     pack: DomainPack
     evidence_sources: list[EvidenceSourceRecord]
@@ -3546,6 +3938,8 @@ class CaseReviewComputation:
     custom_rule_manual_count: int
     coverage_notes: list[str]
     master_summary: MasterDatasetSummary | None
+    iq_layer_mode: IqLayerMode = "full_4iq"
+    iq_layer_statuses: list[dict[str, object]] = field(default_factory=list)
 
 
 def validate_review_model(review_model: str | None) -> str | None:
@@ -3555,6 +3949,165 @@ def validate_review_model(review_model: str | None) -> str | None:
     from src.model_deployments import resolve_model_deployment
 
     return resolve_model_deployment(review_model.strip())
+
+
+# Fabric IQ のライブ正本（添付正本がない案件だけ Fabric Lakehouse から取得する。テーブル名の指定時のみ有効）
+FABRIC_MASTER_TABLE_ENV = "WORKBENCH_FABRIC_MASTER_TABLE"
+# 住戸明細などの明細テーブル（カンマ区切り。例: re_unit）。主テーブル（例: re_property）と合わせて親 + 明細で突合する
+FABRIC_MASTER_DETAIL_TABLES_ENV = "WORKBENCH_FABRIC_MASTER_DETAIL_TABLES"
+FABRIC_MASTER_DOMAINS_ENV = "WORKBENCH_FABRIC_MASTER_DOMAINS"
+_MAX_SHEET_LISTING = 30
+
+
+def master_sheet_listing(master: Any) -> list[dict[str, object]]:
+    """正本ワークブックのシート一覧（UI のシート選択・主テーブルの表示用）。"""
+    infos = getattr(master, "sheet_infos", ()) or ()
+    if not infos:
+        primary = str(getattr(master, "sheet_name", "") or "")
+        rows = getattr(master, "rows", ()) or ()
+        return [{"name": primary, "role": "primary", "row_count": len(rows), "selected": True, "note": ""}] if primary else []
+    return [
+        {
+            "name": info.name,
+            "role": info.role,
+            "row_count": info.row_count,
+            "selected": info.role == "primary",
+            "note": info.note[:120],
+        }
+        for info in infos[:_MAX_SHEET_LISTING]
+    ]
+
+
+async def _fetch_live_fabric_master(pack: DomainPack) -> Any:
+    """添付正本がない案件で、構成済みの Fabric 正本テーブルを取得する（未構成・対象外の Pack は None）。"""
+    table_name = os.environ.get(FABRIC_MASTER_TABLE_ENV, "").strip()
+    if not table_name:
+        return None
+    domains = {item.strip() for item in os.environ.get(FABRIC_MASTER_DOMAINS_ENV, "real_estate").split(",") if item.strip()}
+    if pack.id not in domains:
+        return None
+    from src.workbench_4iq import fetch_fabric_master_table
+
+    detail_tables = tuple(
+        item.strip() for item in os.environ.get(FABRIC_MASTER_DETAIL_TABLES_ENV, "").split(",") if item.strip()
+    )
+    return await fetch_fabric_master_table(table_name=table_name, detail_table_names=detail_tables)
+
+
+def _citation_strings(citation: Any) -> dict[str, str]:
+    """Foundry IQ の引用を根拠記録用の文字列辞書へ変換する。"""
+    data = citation.to_dict()
+    converted: dict[str, str] = {}
+    for key, value in data.items():
+        if isinstance(value, (list, tuple)):
+            text = " / ".join(str(item) for item in value)
+        elif value is None:
+            text = ""
+        else:
+            text = str(value)
+        converted[key] = text[:300]
+    return converted
+
+
+def _term_key(text: str) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or "")).casefold()
+
+
+def _link_foundry_citations(findings: list[ReviewFinding], citations: list[Any]) -> list[dict[str, str]]:
+    """Foundry IQ の各引用を、カテゴリ・キーワードが一致した指摘（最終採番後の ID）と結び付けて返す。
+
+    どの指摘とも結び付かない引用は返さない（判定に関与していない引用を根拠として記録しない）。
+    """
+    from src.workbench_4iq import foundry_iq_terms_for_findings
+
+    finding_terms: list[tuple[str, set[str]]] = []
+    for finding in findings:
+        categories, keywords = foundry_iq_terms_for_findings([finding])
+        terms = {_term_key(term) for term in (*categories, *keywords)} - {""}
+        if terms:
+            finding_terms.append((finding.finding_id, terms))
+    linked: list[dict[str, str]] = []
+    for citation in citations:
+        matched = {_term_key(term) for term in getattr(citation, "matched_terms", ())}
+        finding_ids = [finding_id for finding_id, terms in finding_terms if terms & matched]
+        if finding_ids:
+            linked.append({**_citation_strings(citation), "finding_ids": ", ".join(finding_ids[:10])})
+    return linked
+
+
+def _work_iq_evidence_records(result: Any) -> list[EvidenceSourceRecord]:
+    """Work IQ 矛盾検知の結果を根拠ソースとして記録する（ライブ Work IQ と添付会議メモの矛盾は別々に数えて記録する）。
+
+    ライブ Work IQ へ照会した場合は取得の成否にかかわらず送信したクエリを開示する。正常に照会して該当する会議メモ・メールが
+    0 件だった場合（`live_outcome="completed_empty"`）は取得失敗と表示せず「該当なし」と記録し、認証・通信・タイムアウト等で
+    取得できなかった場合だけ取得失敗と記録する。添付会議メモ由来の矛盾はライブ Work IQ と偽装せず `work_iq_demo_note`
+    （fallback）として記録する。
+    """
+    records: list[EvidenceSourceRecord] = []
+    live_count = sum(1 for conflict in result.conflicts if conflict.source == "work_iq")
+    demo_count = sum(1 for conflict in result.conflicts if conflict.source == "work_iq_demo_note")
+    if result.state == "grounded":
+        records.append(
+            EvidenceSourceRecord(
+                source="work_iq",
+                state="grounded",
+                title=f"Work IQ（会議・メールの合意）× 正本台帳: 矛盾 {live_count} 件（自動修正せず公開保留）",
+                excerpt=result.note[:480],
+                used_in_verdict=live_count > 0,
+                sent_queries=list(result.sent_queries),
+            )
+        )
+    elif result.sent_queries and getattr(result, "live_outcome", "") == "completed_empty":
+        records.append(
+            EvidenceSourceRecord(
+                source="work_iq",
+                state="fallback",
+                title="Work IQ（関連する会議メモ・メールなし）",
+                excerpt=(
+                    "Microsoft 365（会議メモ・メール・Teams）を照会しましたが、対象案件に該当する合意メモは見つかりませんでした"
+                    "（判定には使っていません）。"
+                ),
+                used_in_verdict=False,
+                sent_queries=list(result.sent_queries),
+            )
+        )
+    elif result.sent_queries:
+        records.append(
+            EvidenceSourceRecord(
+                source="work_iq",
+                state="fallback",
+                title="Work IQ（会議・メール）未使用（ライブ取得に失敗）",
+                excerpt=result.note[:480],
+                used_in_verdict=False,
+                sent_queries=list(result.sent_queries),
+            )
+        )
+    if result.source == "work_iq_demo_note" or demo_count:
+        records.append(
+            EvidenceSourceRecord(
+                source="work_iq_demo_note",
+                state="fallback",
+                title=f"添付会議メモ（デモ検証用・ライブ Work IQ ではありません）× 正本台帳: 矛盾 {demo_count} 件（公開保留）",
+                excerpt=result.note[:480],
+                used_in_verdict=demo_count > 0,
+            )
+        )
+    return records
+
+
+def _project_endpoint_configured() -> bool:
+    from src.config import get_settings
+
+    return bool(str(get_settings().get("project_endpoint", "") or "").strip())
+
+
+def _same_sheet_name(actual: str, requested: str) -> bool:
+    """シート名の一致（全角半角・空白・大文字小文字を区別しない。正本解析の `preferred_sheet` と同じ基準）。"""
+
+    def _key(name: str) -> str:
+        return re.sub(r"\s+", "", unicodedata.normalize("NFKC", name or "")).casefold()
+
+    return _key(actual) == _key(requested) or _key(actual) == _key(sanitize_xml_text(requested)[:60])
 
 
 async def compute_case_review(
@@ -3567,13 +4120,54 @@ async def compute_case_review(
     enable_web_iq: bool,
     validated_model: str | None,
     migrate_to_latest_pack: bool = False,
+    iq_layer_mode: IqLayerMode | None = None,
+    meeting_context_text: str | None = None,
+    delegated_user_access_token: str = "",
+    master_sheet_name: str | None = None,
 ) -> CaseReviewComputation:
     """案件の現在の原稿（`case.original_document`）に対する二層審査をメモリ上で完了させる（案件・ストアは変更しない）。
 
-    `evidence_sources` には判定に実際に関与した根拠ソースだけを記録する: Pack 決定的ルール（常時）、
-    持ち込み規程（入力時）、正本（`master_table` 指定時）、Web IQ（`enable_web_iq=True` 時）、AI 文脈審査
-    （`enable_llm_review=True` 時。Foundry 未接続時は `state="fallback"` を記録して決定的審査のみで完走）、e-Gov 法令条文。
+    4IQ は `iq_layer_mode`（None は案件に記録したモード・既定 `full_4iq`）に応じて積み上げる。
+    - foundry_only: Layer 1（Pack 規程・持ち込み規程）+ Layer 2（AI 確認候補）+ Foundry IQ（社内規程・過去差し戻しの実引用）
+    - foundry_fabric: + 正本突合（添付正本 Excel は master_data / deterministic、Fabric ライブ接続時だけ fabric_iq / grounded）
+    - foundry_fabric_work: + Work IQ（会議合意と正本の矛盾を置換案なしの公開保留 `WORKIQ-MASTER-CONFLICT` として追加）
+    - full_4iq: + e-Gov 法令 API v2 + Web IQ（`enable_web_iq=True` 時）。外部へ送信したクエリを `sent_queries` に開示する
+    `evidence_sources` には判定に実際に関与した（または外部へクエリを実際に送信した）根拠ソースだけを記録し、
+    Foundry IQ は社内規程・過去差し戻しを引用できた場合（grounded）だけ記録する。最後に全指摘へ意思決定バケットを
+    設定し、公開阻止 → 要確認 → 参考の順に並べ替えて `REV-001` から振り直す。
+    `master_sheet_name` は正本の主テーブルとして突合するシートの指定（呼び出し側が同じ指定で `master_table` を解析する）。
     """
+    from src.workbench_4iq import (
+        ExternalQueryDisclosure,
+        FabricMasterResult,
+        build_external_query_disclosure,
+        build_foundry_iq_query,
+        classify_decision_bucket,
+        enabled_iq_layers,
+        evaluate_work_iq_conflicts,
+        foundry_iq_terms_for_findings,
+        hold_master_replacements_for_work_iq,
+        normalize_iq_layer_mode,
+        search_foundry_iq_regulations,
+        sort_findings_by_decision_priority,
+        summarize_iq_layers,
+    )
+
+    mode = normalize_iq_layer_mode(iq_layer_mode if iq_layer_mode is not None else case.iq_layer_mode)
+    layers = enabled_iq_layers(mode)
+    use_master, use_work, use_web = "fabric_iq" in layers, "work_iq" in layers, "web_iq" in layers
+    meeting_text = normalize_meeting_context_text(
+        meeting_context_text if meeting_context_text is not None else case.meeting_context_text
+    )
+    requested_sheet = normalize_master_sheet_name(master_sheet_name)
+    if (
+        requested_sheet is not None
+        and master_table is not None
+        and tuple(getattr(master_table, "available_sheets", ()) or ()) != ("CSV",)
+        and not _same_sheet_name(str(getattr(master_table, "sheet_name", "") or ""), requested_sheet)
+    ):
+        raise ValueError(f"正本の主テーブル（{getattr(master_table, 'sheet_name', '')}）が指定シート「{requested_sheet}」と一致しません。")
+
     pack, pack_warning = await asyncio.to_thread(
         resolve_case_pack_sync, case, owner_id, migrate_to_latest_pack=migrate_to_latest_pack
     )
@@ -3602,29 +4196,105 @@ async def compute_case_review(
             )
         )
 
+    # 正本突合 / Fabric IQ（添付正本 Excel を優先。添付がなく Fabric が構成済みの場合だけライブ取得する）
+    effective_master: Any = master_table if use_master else None
+    fabric_result: Any = None
+    if use_master and effective_master is None:
+        fabric_result = await _fetch_live_fabric_master(pack)
+        if fabric_result is not None and fabric_result.source == "fabric_iq" and fabric_result.table is not None:
+            effective_master = fabric_result.table
+    elif effective_master is not None:
+        fabric_result = FabricMasterResult(
+            source="master_data",
+            state="deterministic",
+            table=effective_master,
+            used_in_verdict=True,
+            note=f"添付正本 Excel（{getattr(effective_master, 'filename', '')}）で決定論的に突合",
+            row_count=len(getattr(effective_master, "rows", ()) or ()),
+        )
+
     evaluation = await asyncio.to_thread(
         evaluate_case_document_sync,
         pack,
         case.original_document,
         case.custom_regulations,
-        master_table=master_table,
-        selected_master_row_index=selected_row,
+        master_table=effective_master,
+        selected_master_row_index=selected_row if effective_master is master_table else None,
     )
+    master_summary = evaluation.master_summary
+    if master_summary is not None and effective_master is not None:
+        master_summary.available_sheets = master_sheet_listing(effective_master)
     if evaluation.master_record is not None:
-        evidence_sources.append(evaluation.master_record)
+        master_record = evaluation.master_record
+        if fabric_result is not None and fabric_result.source == "fabric_iq":
+            master_record = fabric_result.to_evidence_record()
+            master_record.sent_queries = list(fabric_result.sent_queries)
+        evidence_sources.append(master_record)
+    elif fabric_result is not None and fabric_result.sent_queries:
+        # Fabric へ照会したが正本を取得できなかった（判定には使っていないが送信したクエリは開示する）
+        fallback_record = fabric_result.to_evidence_record()
+        fallback_record.sent_queries = list(fabric_result.sent_queries)
+        evidence_sources.append(fallback_record)
     findings_result = evaluation.result
     findings = findings_result.findings
     unverified_rules = findings_result.unverified_rules
 
+    # Work IQ: 会議・メールの合意（ライブ OBO または添付会議メモ）と正本台帳の矛盾は置換案なしの公開保留にする
+    work_result: Any = None
+    if use_work:
+        work_result = await evaluate_work_iq_conflicts(
+            effective_master,
+            document=case.original_document,
+            meeting_context_text=meeting_text or None,
+            access_token=delegated_user_access_token or None,
+        )
+        work_findings = work_result.findings()
+        if len(findings) + len(work_findings) > MAX_FINDINGS:
+            raise ValueError(
+                f"検出指摘総数が安全上限（{MAX_FINDINGS}件）を超えました。"
+                "切り捨てによる見落としを防ぐため、原稿または正本を分割して投入してください。"
+            )
+        findings.extend(work_findings)
+        # 公開保留（会議合意が台帳へ未反映）と同じ正本セル・原稿の範囲には、旧台帳の値へ戻す自動置換案を共存させない
+        hold_master_replacements_for_work_iq(findings, work_result.hold_items(), master=effective_master)
+        evidence_sources.extend(_work_iq_evidence_records(work_result))
+
+    # Foundry IQ: Pack ルール・正本突合の指摘カテゴリ・キーワードだけで社内規程・過去差し戻しを実検索する
+    # （記録は指摘の最終採番後。引用を裏付けた指摘 ID と結び付けられた場合だけ判定に使った根拠として記録する）
+    categories, keywords = foundry_iq_terms_for_findings(findings)
+    foundry_result = await search_foundry_iq_regulations(
+        build_foundry_iq_query(categories, keywords), categories=categories, keywords=keywords
+    )
+
+    # Web IQ / e-Gov: 外部へ送信するクエリ（法令 ID・一般規制カテゴリ名のみ）を事前に組み立てて開示する
+    disclosure: Any = None
+    sent_external: list[str] = []
     web_iq_context = ""
     web_iq_record: EvidenceSourceRecord | None = None
-    if enable_web_iq:
-        # 判定反映（used_in_verdict）は AI 文脈審査が Web IQ 要約を実際に使って成功した後にだけ確定する
-        web_iq_record = await _prefetch_web_iq_for_pack(pack, findings, used_in_verdict=False)
-        web_iq_record.used_in_verdict = False
+    if use_web:
+        disclosure = build_external_query_disclosure(
+            findings, pack=pack, document=case.original_document, include_egov=True, include_web_iq=enable_web_iq
+        )
+    if use_web and enable_web_iq:
+        web_queries = [query for query in disclosure.sent_queries if query.startswith("Web IQ")]
+        if disclosure.document_text_sent:
+            web_iq_record = EvidenceSourceRecord(
+                source="web_iq",
+                state="fallback",
+                title="Web IQ 最新規程照会（送信クエリに原稿の記載が含まれる疑いがあるため中止）",
+                excerpt=disclosure.note[:380],
+                used_in_verdict=False,
+            )
+        else:
+            # 判定反映（used_in_verdict）は AI 文脈審査が Web IQ 要約を実際に使って成功した後にだけ確定する
+            web_iq_record = await _prefetch_web_iq_for_pack(pack, findings, used_in_verdict=False)
+            web_iq_record.used_in_verdict = False
+            if _project_endpoint_configured():
+                web_iq_record.sent_queries = web_queries
+                sent_external.extend(web_queries)
+            if web_iq_record.state == "grounded":
+                web_iq_context = web_iq_record.excerpt
         evidence_sources.append(web_iq_record)
-        if web_iq_record.state == "grounded":
-            web_iq_context = web_iq_record.excerpt
 
     llm_coverage_notes: list[str] = []
     if enable_llm_review:
@@ -3656,11 +4326,58 @@ async def compute_case_review(
             findings.extend(llm_findings)
             sort_and_renumber_findings(findings)
 
-    # Pack ルール由来の指摘の引用表記（Pack 定義）だけを使って e-Gov の現行本則条文を付与する
-    # （原稿本文・持ち込み規程・AI 生成の引用は照会に使わない。対象の絞り込みは egov_law_client 側で強制）
-    egov_result = await asyncio.to_thread(enrich_findings_with_egov_laws, findings)
-    if egov_result.cited_count > 0:
-        evidence_sources.append(_build_egov_evidence_record(egov_result))
+    if use_web:
+        # Pack ルール由来の指摘の引用表記（Pack 定義）だけを使って e-Gov の現行本則条文を付与する
+        # （原稿本文・持ち込み規程・AI 生成の引用は照会に使わない。対象の絞り込みは egov_law_client 側で強制）
+        egov_result = await asyncio.to_thread(enrich_findings_with_egov_laws, findings)
+        if egov_result.cited_count > 0:
+            egov_record = _build_egov_evidence_record(egov_result)
+            if egov_result.status in ("grounded", "fallback", "unavailable"):
+                egov_record.sent_queries = [query for query in disclosure.sent_queries if query.startswith("e-Gov")]
+                sent_external.extend(egov_record.sent_queries)
+            evidence_sources.append(egov_record)
+
+    # 意思決定バケット（公開阻止 → 要確認 → 参考）で並べ替え、表示順どおりに REV-001 から振り直す
+    for item in findings:
+        item.decision_bucket = classify_decision_bucket(item)
+    findings = sort_findings_by_decision_priority(findings)
+    for index, item in enumerate(findings, 1):
+        item.finding_id = f"REV-{index:03d}"
+
+    if foundry_result.state == "grounded":
+        foundry_citations = _link_foundry_citations(findings, foundry_result.citations)
+        # Foundry IQ の検索は決定的ルール・正本突合で判定した後の補助根拠（参考引用）であり、判定結果を変えていないため
+        # used_in_verdict=False のまま記録する（判定へ実際に反映する経路を追加した場合だけ True にする）
+        foundry_result.used_in_verdict = False
+        if foundry_citations:
+            foundry_record = foundry_result.to_evidence_record()
+            foundry_record.sent_queries = list(foundry_result.sent_queries)
+            foundry_record.citations = foundry_citations
+            foundry_record.excerpt = (
+                "指摘の参考根拠として引用（判定後の補助根拠・判定には未使用）: "
+                + " / ".join(f"{item['title']}（{item['source_file'] or item['category']}）→ {item['finding_ids']}" for item in foundry_citations[:3])
+            )[:480]
+            insert_at = next(
+                (index for index, record in enumerate(evidence_sources) if record.source in ("web_iq", "foundry_llm", "egov_law")),
+                len(evidence_sources),
+            )
+            evidence_sources.insert(insert_at, foundry_record)
+            foundry_result.note = f"社内規程・過去差し戻し {len(foundry_citations)} 件を指摘の参考引用として提示（判定後の補助根拠・判定には未使用）"
+        else:
+            foundry_result.state = "unused"
+            foundry_result.note = "引用は指摘と結び付かなかったため根拠として提示していません"
+
+    web_status = None
+    if disclosure is not None:
+        web_status = ExternalQueryDisclosure(
+            sent_queries=sent_external,
+            egov_law_ids=list(disclosure.egov_law_ids),
+            web_iq_topics=list(disclosure.web_iq_topics),
+            document_text_sent=disclosure.document_text_sent,
+            note=disclosure.note,
+        )
+    statuses = summarize_iq_layers(mode, foundry=foundry_result, fabric=fabric_result, work=work_result, web=web_status)
+    status_dicts = [status.to_dict() for status in statuses]
 
     return CaseReviewComputation(
         pack=pack,
@@ -3670,7 +4387,9 @@ async def compute_case_review(
         custom_rule_total=findings_result.custom_rule_total,
         custom_rule_manual_count=findings_result.custom_rule_manual_count,
         coverage_notes=llm_coverage_notes,
-        master_summary=evaluation.master_summary,
+        master_summary=master_summary,
+        iq_layer_mode=mode,
+        iq_layer_statuses=status_dicts,
     )
 
 
@@ -3688,6 +4407,8 @@ def apply_case_review(
     case.evidence_sources = computation.evidence_sources
     case.findings = computation.findings
     case.unverified_custom_rules = computation.unverified_rules
+    case.iq_layer_mode = computation.iq_layer_mode
+    case.iq_layer_statuses = computation.iq_layer_statuses
     case.revised_document = case.original_document
     case.last_diff = ""
     case.apply_audit = None
@@ -3717,8 +4438,12 @@ async def run_review_for_case(
     target_source: Literal["original", "revised"] = "original",
     migrate_to_latest_pack: bool = False,
     selected_master_row_index: int | None = None,
+    iq_layer_mode: IqLayerMode | None = None,
+    meeting_context_text: str | None = None,
+    master_sheet_name: str | None = None,
+    delegated_user_access_token: str = "",
 ) -> ReviewCase:
-    """案件に対して二層審査（Layer 1 決定的 + 正本突合 / Layer 2 全文チャンク AI 確認候補）を実行する。
+    """案件に対して二層審査（Layer 1 決定的 + 正本突合 / Layer 2 全文チャンク AI 確認候補）と 4IQ を実行する。
 
     審査本体は `compute_case_review` でメモリ上に完了させてから、案件へ 1 回の CAS で反映する。
     `target_source="revised"` は局所反映済みの修正版を決定的ルール（正本突合を含む）で非破壊に再検査し、前回指摘との
@@ -3726,6 +4451,9 @@ async def run_review_for_case(
     審査・再検査とも案件に記録した Pack スナップショット（作成時の版）を使い、`migrate_to_latest_pack=True`
     の場合だけ最新の Pack へ移行して案件の `pack_version` / `pack_snapshot` を更新する。
     `selected_master_row_index` は正本の対象行（1 始まり）の手動指定で、0 を指定すると手動指定を解除して自動同定へ戻す。
+    `iq_layer_mode` / `meeting_context_text` / `master_sheet_name`（空文字は自動選択へ戻す）は指定時だけ案件の設定を
+    更新し、未指定（None）は案件に記録した設定で審査する。主テーブルのシートを変えた場合、対象行の手動指定は解除する。
+    `delegated_user_access_token` は Entra サインイン済み利用者の Work IQ（Graph）トークン（保存しない）。
     """
     validated_model = validate_review_model(review_model)
 
@@ -3737,6 +4465,10 @@ async def run_review_for_case(
             migrate_to_latest_pack=migrate_to_latest_pack,
         )
 
+    from src.workbench_4iq import normalize_iq_layer_mode
+
+    mode_override = normalize_iq_layer_mode(iq_layer_mode) if iq_layer_mode is not None else None
+    meeting_override = normalize_meeting_context_text(meeting_context_text) if meeting_context_text is not None else None
     case, etag = await asyncio.to_thread(load_case_with_etag_sync, case_id, owner_id, ReviewCase)
     if case is None:
         raise KeyError(case_id)
@@ -3746,6 +4478,15 @@ async def run_review_for_case(
     ensure_case_not_pending_review(case)
 
     selected_row = case.selected_master_row_index
+    sheet_changed = False
+    if master_sheet_name is not None:
+        if case.master_dataset is None:
+            raise ValueError("正本ファイルが添付されていないためシートを選択できません。先に正本を添付してください。")
+        requested_sheet = normalize_master_sheet_name(master_sheet_name)
+        sheet_changed = requested_sheet != case.master_sheet_name
+        case.master_sheet_name = requested_sheet
+        if sheet_changed:
+            selected_row = None
     if selected_master_row_index is not None:
         if case.master_dataset is None:
             raise ValueError("正本ファイルが添付されていないため対象行を選択できません。先に正本を添付してください。")
@@ -3754,6 +4495,10 @@ async def run_review_for_case(
     master_table = await asyncio.to_thread(
         _load_master_table_for_case_sync, case, owner_id, migrate_to_latest_pack=migrate_to_latest_pack
     )
+    if master_table is not None and selected_row is not None:
+        from src.workbench_master_reconcile import validate_selected_row_index
+
+        validate_selected_row_index(master_table, selected_row)
     computation = await compute_case_review(
         case,
         owner_id,
@@ -3763,6 +4508,10 @@ async def run_review_for_case(
         enable_web_iq=enable_web_iq,
         validated_model=validated_model,
         migrate_to_latest_pack=migrate_to_latest_pack,
+        iq_layer_mode=mode_override,
+        meeting_context_text=meeting_override,
+        delegated_user_access_token=delegated_user_access_token,
+        master_sheet_name=case.master_sheet_name if master_sheet_name is not None else None,
     )
 
     latest, latest_etag = await asyncio.to_thread(load_case_with_etag_sync, case_id, owner_id, ReviewCase)
@@ -3771,6 +4520,10 @@ async def run_review_for_case(
     if latest.revision != base_revision:
         raise RevisionConflictError("審査実行中に案件が別操作で更新されたため反映を中止しました。")
     ensure_case_not_pending_review(latest)
+    if master_sheet_name is not None:
+        latest.master_sheet_name = case.master_sheet_name
+    if meeting_override is not None:
+        latest.meeting_context_text = meeting_override
     apply_case_review(
         latest,
         computation,
@@ -3815,6 +4568,10 @@ async def attach_case_master_data(
     enable_llm_review: bool = True,
     enable_web_iq: bool = False,
     review_model: str | None = None,
+    iq_layer_mode: IqLayerMode | None = None,
+    master_sheet_name: str | None = None,
+    meeting_context_text: str | None = None,
+    delegated_user_access_token: str = "",
 ) -> ReviewCase:
     """既存案件へ正本ファイル（.xlsx / .csv）を添付・差し替えし、必要に応じて二層審査を再実行する。
 
@@ -3825,7 +4582,10 @@ async def attach_case_master_data(
     確定したスロットとは物理的に別名のため、同一内容の正本を確定済みでも削除しない）、確定後に差し替え前の正本スロットを
     削除する。承認者へ回付中の案件は 409。
     `selected_master_row_index` は対象行（1 始まり）の手動指定（0 または未指定で自動同定）。
+    `master_sheet_name` は複数シートの正本で主テーブルとして突合するシート（未指定・空文字は自動選択）。
+    `iq_layer_mode` / `meeting_context_text` は指定時だけ案件の設定を更新する（未指定は案件の設定のまま）。
     """
+    from src.workbench_4iq import normalize_iq_layer_mode
     from src.workbench_master_reconcile import (
         parse_master_table,
         reconcile_document_with_master,
@@ -3834,13 +4594,18 @@ async def attach_case_master_data(
 
     ensure_master_binary_storable(len(raw))
     validated_model = validate_review_model(review_model) if rerun_review else None
+    requested_sheet = normalize_master_sheet_name(master_sheet_name)
+    mode_override = normalize_iq_layer_mode(iq_layer_mode) if iq_layer_mode is not None else None
+    meeting_override = normalize_meeting_context_text(meeting_context_text) if meeting_context_text is not None else None
 
     case, etag = await asyncio.to_thread(load_case_with_etag_sync, case_id, owner_id, ReviewCase)
     if case is None:
         raise KeyError(case_id)
     # 案件の Pack の正本列突合ルールのキー列（「管理No」等）も識別キー列として正本を解析する（キー列がそれだけの正本も受け付ける）
     key_columns = await asyncio.to_thread(_case_master_key_columns_sync, case, owner_id)
-    table = await asyncio.to_thread(parse_master_table, raw, filename, extra_key_columns=key_columns)
+    table = await asyncio.to_thread(
+        parse_master_table, raw, filename, extra_key_columns=key_columns, preferred_sheet=requested_sheet
+    )
     selected_row = selected_master_row_index or None
     validate_selected_row_index(table, selected_row)
 
@@ -3867,6 +4632,11 @@ async def attach_case_master_data(
         case.master_binary_sha256 = sha256
         case.master_binary_slot = slot
         case.selected_master_row_index = selected_row
+        case.master_sheet_name = requested_sheet
+        if mode_override is not None:
+            case.iq_layer_mode = mode_override
+        if meeting_override is not None:
+            case.meeting_context_text = meeting_override
         if rerun_review:
             computation = await compute_case_review(
                 case,
@@ -3876,13 +4646,25 @@ async def attach_case_master_data(
                 enable_llm_review=enable_llm_review,
                 enable_web_iq=enable_web_iq,
                 validated_model=validated_model,
+                delegated_user_access_token=delegated_user_access_token,
+                master_sheet_name=requested_sheet,
             )
-            case.master_dataset = computation.master_summary
+            summary = computation.master_summary
+            if summary is None:
+                # 正本突合を使わない 4IQ モード（foundry_only）でも、添付した正本のメタデータは案件に記録する
+                summary = (
+                    await asyncio.to_thread(
+                        reconcile_document_with_master, case.original_document, table, selected_row_index=selected_row
+                    )
+                ).summary
+                summary.available_sheets = master_sheet_listing(table)
+            case.master_dataset = summary
             apply_case_review(case, computation, selected_row=selected_row, invalidation_reason=_MASTER_REPLACED_REASON)
         else:
             preview = await asyncio.to_thread(
                 reconcile_document_with_master, case.original_document, table, selected_row_index=selected_row
             )
+            preview.summary.available_sheets = master_sheet_listing(table)
             case.master_dataset = preview.summary
             if case.status in ("applied", "approved", "returned") or case.apply_audit is not None:
                 # 正本が変わると審査の前提が変わるため、適用済みの修正版と承認を破棄して再審査を必須にする
@@ -3900,6 +4682,167 @@ async def attach_case_master_data(
         await asyncio.to_thread(compensate_staged_slot_sync, case_id, owner_id, slot)
         raise
     if previous_slot and previous_slot != slot:
+        await asyncio.to_thread(_delete_superseded_slot_sync, case_id, owner_id, previous_slot)
+    return case
+
+
+def _read_xlsx_cell_text(raw: bytes, sheet_name: str, cell_ref: str) -> str:
+    """正本 Excel の 1 セルの現在値（編集履歴の旧値）を読む（読めない場合は空文字。書き換え自体の検証は別途行う）。"""
+    from openpyxl import load_workbook
+
+    try:
+        workbook = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+    except Exception:  # noqa: BLE001 - 旧値は監査表示用のベストエフォート（書き換え可否は update_master_xlsx_cell が検証する）
+        return ""
+    try:
+        if sheet_name not in workbook.sheetnames:
+            return ""
+        worksheet = workbook[sheet_name]
+        value = worksheet[cell_ref].value if hasattr(worksheet, "iter_rows") else None
+    except (KeyError, ValueError, AttributeError, IndexError):
+        return ""
+    finally:
+        workbook.close()
+    return "" if value is None else sanitize_xml_text(str(value))[:200]
+
+
+_MASTER_CELL_EDITED_REASON = "正本セルをライブ編集したため過去の承認が失効しました"
+
+
+async def update_case_master_cell(
+    case_id: str,
+    owner_id: str,
+    *,
+    sheet_name: str,
+    cell_ref: str,
+    new_value: str,
+    expected_revision: int,
+    iq_layer_mode: IqLayerMode | None = None,
+    enable_llm_review: bool = True,
+    enable_web_iq: bool = False,
+    review_model: str | None = None,
+    delegated_user_access_token: str = "",
+    edited_by: str = "",
+) -> ReviewCase:
+    """添付済みの正本 Excel の 1 セルを安全に書き換え（例: `住戸価格!F2` を 8780 へ）、即座に再審査して保存する。
+
+    - 承認者へ回付中の案件は 409（CaseLockedError）、`expected_revision` 不一致は 409（RevisionConflictError）
+    - 書き換えは `update_master_xlsx_cell`（数式インジェクション・数式セル・結合セル・不正なセル座標・存在しないシート・
+      数値セルへの単位や説明文付きの値は ValueError → 400）。CSV の正本はライブ編集の対象外
+    - 既存値と同一の値は何も変更せず現在の案件を返す（リビジョン・編集履歴・承認はそのまま）
+    - 書き換えた正本はこの操作専用の新しいスロットへ段階保存し、二層審査 + 4IQ をメモリ上で完了させてから正本メタデータ・
+      指摘・根拠・編集履歴を 1 回の CAS で確定する（失敗時は段階保存した正本だけを補償削除し、確定後に旧スロットを削除）
+    - 正本が変わると審査の前提が変わるため、適用済みの修正版と有効な承認は失効させる
+    """
+    from src.workbench_4iq import normalize_iq_layer_mode
+    from src.workbench_master_reconcile import (
+        parse_master_table,
+        reconcile_document_with_master,
+        update_master_xlsx_cell,
+        validate_selected_row_index,
+    )
+
+    validated_model = validate_review_model(review_model)
+    mode_override = normalize_iq_layer_mode(iq_layer_mode) if iq_layer_mode is not None else None
+    case, etag = await asyncio.to_thread(load_case_with_etag_sync, case_id, owner_id, ReviewCase)
+    if case is None:
+        raise KeyError(case_id)
+    if case.revision != expected_revision:
+        raise RevisionConflictError("他の操作により案件が更新されました。最新状態を読み込んで再実行してください。")
+    ensure_case_not_pending_review(case)
+    if case.master_dataset is None:
+        raise ValueError("正本ファイルが添付されていないためセルを編集できません。先に正本（.xlsx）を添付してください。")
+    master_filename = case.master_dataset.filename
+    if Path(master_filename).suffix.lower() != ".xlsx":
+        raise ValueError("ライブ編集できる正本は Excel（.xlsx）だけです。CSV の正本は修正して再添付してください。")
+
+    stored = await asyncio.to_thread(
+        load_case_slot_binary_sync,
+        case_id,
+        owner_id,
+        case.master_binary_slot or CASE_SLOT_MASTER,
+        expected_sha256=case.master_binary_sha256,
+    )
+    if stored is None:
+        raise ValueError("添付済みの正本ファイルが見つかりません。正本ファイルを再添付してから編集してください。")
+    clean_sheet = sanitize_xml_text(sheet_name or "").strip()
+    clean_ref = (cell_ref or "").strip().upper()
+    previous_value = await asyncio.to_thread(_read_xlsx_cell_text, stored.payload, clean_sheet, clean_ref)
+    patched = await asyncio.to_thread(
+        update_master_xlsx_cell, stored.payload, sheet_name=clean_sheet, cell_ref=clean_ref, new_value=new_value
+    )
+    if patched == stored.payload:
+        # 既存値と同一の値: 正本・指摘・承認・リビジョンを一切変更しない（冪等な no-op。編集履歴にも残さない）
+        return case
+    ensure_master_binary_storable(len(patched))
+    key_columns = await asyncio.to_thread(_case_master_key_columns_sync, case, owner_id)
+    table = await asyncio.to_thread(
+        parse_master_table, patched, master_filename, extra_key_columns=key_columns, preferred_sheet=case.master_sheet_name
+    )
+    selected_row = case.selected_master_row_index
+    validate_selected_row_index(table, selected_row)
+
+    sha256 = hashlib.sha256(patched).hexdigest()
+    slot = master_slot_name(sha256)
+    previous_slot = case.master_binary_slot or CASE_SLOT_MASTER
+    previous_sha256 = case.master_binary_sha256
+    await asyncio.to_thread(
+        save_case_slot_binary_sync,
+        case_id,
+        owner_id,
+        slot,
+        patched,
+        ".xlsx",
+        sha256,
+        filename=master_filename,
+    )
+    try:
+        case.master_binary_sha256 = sha256
+        case.master_binary_slot = slot
+        if mode_override is not None:
+            case.iq_layer_mode = mode_override
+        computation = await compute_case_review(
+            case,
+            owner_id,
+            master_table=table,
+            selected_row=selected_row,
+            enable_llm_review=enable_llm_review,
+            enable_web_iq=enable_web_iq,
+            validated_model=validated_model,
+            delegated_user_access_token=delegated_user_access_token,
+        )
+        summary = computation.master_summary
+        if summary is None:
+            # 正本突合を使わない 4IQ モード（foundry_only）でも、編集後の正本のメタデータを案件に記録する
+            summary = (
+                await asyncio.to_thread(
+                    reconcile_document_with_master, case.original_document, table, selected_row_index=selected_row
+                )
+            ).summary
+            summary.available_sheets = master_sheet_listing(table)
+        case.master_dataset = summary
+        apply_case_review(case, computation, selected_row=selected_row, invalidation_reason=_MASTER_CELL_EDITED_REASON)
+        now = _utc_now_iso()
+        case.master_cell_edit_history = [
+            *case.master_cell_edit_history,
+            {
+                "sheet_name": clean_sheet[:MAX_MASTER_SHEET_NAME_CHARS],
+                "cell_ref": clean_ref,
+                "previous_value": previous_value,
+                "new_value": sanitize_xml_text(new_value).strip()[:200],
+                "previous_master_sha256": previous_sha256,
+                "new_master_sha256": sha256,
+                "edited_by": sanitize_xml_text(edited_by or "").strip()[:120],
+                "edited_at": now,
+            },
+        ][-MAX_MASTER_CELL_EDIT_HISTORY:]
+        case.revision = expected_revision + 1
+        case.updated_at = now
+        await asyncio.to_thread(_save_case_atomic, case, expected_revision=expected_revision, expected_etag=etag)
+    except BaseException:
+        await asyncio.to_thread(compensate_staged_slot_sync, case_id, owner_id, slot)
+        raise
+    if previous_slot != slot:
         await asyncio.to_thread(_delete_superseded_slot_sync, case_id, owner_id, previous_slot)
     return case
 
@@ -3937,6 +4880,7 @@ async def update_finding_decision(
     if reviewer_comment is not None:
         target.reviewer_comment = sanitize_xml_text(reviewer_comment)[:500]
     target.decided_at = _utc_now_iso()
+    _refresh_decision_bucket(target)
 
     # 採否が変わった時点で原本 Office への反映検証結果と修正版の再検査結果は無効（再適用で再検証する）
     case.office_patch_audit = None
@@ -3992,6 +4936,7 @@ async def bulk_update_finding_decisions(
         if reviewer_comment:
             f.reviewer_comment = sanitize_xml_text(reviewer_comment)[:500]
         f.decided_at = now
+        _refresh_decision_bucket(f)
         updated += 1
 
     if updated == 0:
@@ -4406,19 +5351,24 @@ __all__ = [
     "CaseReviewComputation",
     "CaseReviewRequest",
     "DeterministicReviewResult",
+    "DocumentExtractionResult",
     "EvidenceSourceRecord",
     "EvidenceState",
     "FindingDecision",
+    "IMAGE_EXTENSIONS",
+    "IqLayerMode",
     "ItemTooLargeError",
     "MAX_APPROVAL_COMMENT_CHARS",
     "MAX_CUSTOM_REGULATION_CHARS",
     "MAX_DOCUMENT_CHARS",
     "MAX_FINDINGS",
     "MAX_HITS_PER_RULE",
+    "MAX_MEETING_CONTEXT_CHARS",
     "MAX_UNVERIFIED_CUSTOM_RULES",
     "MAX_UPLOAD_BYTES",
     "MasterCellCitation",
     "MasterDatasetSummary",
+    "OCR_CAPABLE_EXTENSIONS",
     "OfficePatchAuditSummary",
     "RecheckSummary",
     "ReviewCase",
@@ -4461,6 +5411,7 @@ __all__ = [
     "export_case_markdown",
     "export_case_pptx",
     "export_case_xlsx",
+    "extract_document_text_async",
     "extract_text_and_coverage_from_bytes",
     "extract_text_from_bytes",
     "extract_text_from_upload",
@@ -4470,8 +5421,11 @@ __all__ = [
     "is_review_request_expired",
     "list_review_case_summaries",
     "map_normalized_span",
+    "master_sheet_listing",
     "normalize_approval_comment",
     "normalize_for_match_with_map",
+    "normalize_master_sheet_name",
+    "normalize_meeting_context_text",
     "recheck_review_case",
     "redline_mode_for_case",
     "release_superseded_approved_artifact",
@@ -4482,6 +5436,7 @@ __all__ = [
     "sort_and_renumber_findings",
     "stage_approved_artifact",
     "store_approved_artifact",
+    "update_case_master_cell",
     "update_finding_decision",
     "validate_review_model",
     "verify_approval_chain",

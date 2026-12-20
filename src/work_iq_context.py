@@ -213,8 +213,16 @@ def _sanitize_brief_summary(text: str) -> str:
     return normalized.strip()[:_MAX_BRIEF_CHARS]
 
 
+_BRIEF_SUMMARY_KEYS = ("brief_summary", "workplace_context_brief", "summary")
+
+
 def _parse_brief_summary(response_text: str) -> str:
-    """Chat API 応答から brief summary を抽出する。"""
+    """Chat API 応答から brief summary を抽出する。
+
+    構造化 JSON（`brief_summary` 等の要約キーまたは配列の項目を持つ JSON）は要約キー → `key_points` / `highlights` →
+    その他の配列の項目の順に本文を取り出し、要約も全配列も空なら空文字（関連情報なし）を返す（JSON 文字列そのものを
+    要約として採用しない）。JSON でない応答はテキストをそのまま要約にする。
+    """
     stripped = response_text.strip()
     if not stripped:
         return ""
@@ -231,20 +239,27 @@ def _parse_brief_summary(response_text: str) -> str:
             continue
         if not isinstance(parsed, dict):
             continue
-        summary = _sanitize_brief_summary(
-            _sanitize_text(
-                parsed.get("brief_summary")
-                or parsed.get("workplace_context_brief")
-                or parsed.get("summary")
-            )
-        )
+        summary = _sanitize_brief_summary(_sanitize_text(next((parsed.get(key) for key in _BRIEF_SUMMARY_KEYS if parsed.get(key)), "")))
         if summary:
             return summary
-        key_points = parsed.get("key_points") or parsed.get("highlights")
-        if isinstance(key_points, list):
-            bullet_summary = " / ".join(_sanitize_text(item) for item in key_points if _sanitize_text(item))
+        list_fields = [
+            (parsed.get("key_points"), False),
+            (parsed.get("highlights"), False),
+            *((value, True) for key, value in parsed.items() if key not in {"key_points", "highlights"}),
+        ]
+        for items, strings_only in list_fields:
+            if not isinstance(items, list):
+                continue
+            bullet_summary = " / ".join(
+                _sanitize_text(item) for item in items if _sanitize_text(item) and not (strings_only and not isinstance(item, str))
+            )
             if bullet_summary:
                 return _sanitize_brief_summary(bullet_summary)
+        if any(key in parsed for key in (*_BRIEF_SUMMARY_KEYS, "key_points", "highlights")) or all(
+            not _sanitize_text(value) if not isinstance(value, list) else not value for value in parsed.values()
+        ):
+            # 要約も全配列も空の構造化 JSON は「関連情報なし」（JSON 文字列を要約として grounded 扱いにしない）
+            return ""
 
     return _sanitize_brief_summary(stripped)
 

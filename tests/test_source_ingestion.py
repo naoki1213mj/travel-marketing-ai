@@ -382,33 +382,43 @@ def test_pdf_source_upload_enforces_configured_size_limit(monkeypatch):
 
 
 def test_pdf_source_uses_content_understanding_result(monkeypatch):
-    """Content Understanding が利用可能なら抽出結果を source draft の要約にする。"""
+    """Content Understanding GA（prebuilt-layout:analyzeBinary）の抽出結果を表形式付きの source draft にする。"""
+    from src import content_understanding as cu
 
     class _Credential:
         def get_token(self, _scope: str):
             return type("Token", (), {"token": "test-token"})()
 
-    class _Response:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            return False
-
-        def read(self):
-            return json.dumps(
+    calls: list[tuple[str, str]] = []
+    succeeded = {
+        "status": "Succeeded",
+        "result": {
+            "contents": [
                 {
-                    "pages": [{"pageNumber": 1}],
-                    "paragraphs": [
-                        {"content": "春の京都パンフレットは桜と寺社巡りを訴求する。"},
-                        {"content": "価格帯は税込 120,000 円から。"},
-                    ],
+                    "kind": "document",
+                    "startPageNumber": 1,
+                    "endPageNumber": 1,
+                    "markdown": "春の京都パンフレットは桜と寺社巡りを訴求する。\n\n"
+                    "<table><tr><th>コース</th><th>価格</th></tr><tr><td>桜</td><td>税込 120,000 円</td></tr></table>",
                 }
-            ).encode("utf-8")
+            ]
+        },
+    }
+
+    def _fake_send(method, url, *, headers, data, timeout):
+        calls.append((method, url))
+        if method == "POST":
+            return cu._HttpResponse(
+                202,
+                {"operation-location": "https://example.cognitiveservices.azure.com/contentunderstanding/analyzerResults/op-1"},
+                b"",
+            )
+        return cu._HttpResponse(200, {}, json.dumps(succeeded).encode("utf-8"))
 
     monkeypatch.setenv("CONTENT_UNDERSTANDING_ENDPOINT", "https://example.cognitiveservices.azure.com")
     monkeypatch.setattr("src.agent_client.get_shared_credential", lambda: _Credential())
-    monkeypatch.setattr("src.api.sources.urllib.request.urlopen", lambda *_args, **_kwargs: _Response())
+    monkeypatch.setattr(cu, "_send_request", _fake_send)
+    monkeypatch.setattr(cu, "POLL_INTERVAL_SECONDS", 0.0)
 
     response = client.post(
         "/api/sources/pdf",
@@ -420,7 +430,41 @@ def test_pdf_source_uses_content_understanding_result(monkeypatch):
     source = response.json()["source"]
     assert "春の京都パンフレット" in source["summary"]
     assert source["metadata"]["parse_status"] == "completed"
-    assert source["metadata"]["page_count"] == 1
+    assert (source["metadata"]["page_count"], source["metadata"]["table_count"]) == (1, 1)
+    assert calls[0] == (
+        "POST",
+        "https://example.cognitiveservices.azure.com/contentunderstanding/analyzers/prebuilt-layout:analyzeBinary"
+        "?api-version=2025-11-01",
+    )
+
+
+def test_pdf_source_reports_failed_parse_when_operation_location_is_foreign(monkeypatch):
+    """Operation-Location が別ホストなら追跡せず、解析失敗としてレビュー待ち source を返す。"""
+    from src import content_understanding as cu
+
+    class _Credential:
+        def get_token(self, _scope: str):
+            return type("Token", (), {"token": "test-token"})()
+
+    calls: list[str] = []
+
+    def _fake_send(method, url, *, headers, data, timeout):
+        calls.append(method)
+        return cu._HttpResponse(202, {"operation-location": "https://attacker.example.net/contentunderstanding/x"}, b"")
+
+    monkeypatch.setenv("CONTENT_UNDERSTANDING_ENDPOINT", "https://example.cognitiveservices.azure.com")
+    monkeypatch.setattr("src.agent_client.get_shared_credential", lambda: _Credential())
+    monkeypatch.setattr(cu, "_send_request", _fake_send)
+
+    response = client.post(
+        "/api/sources/pdf",
+        files={"file": ("kyoto.pdf", b"%PDF-1.4\n%%EOF", "application/pdf")},
+    )
+
+    assert response.status_code == 201
+    metadata = response.json()["source"]["metadata"]
+    assert (metadata["parse_status"], metadata["parse_error"]) == ("failed", "invalid_operation_location")
+    assert calls == ["POST"]
 
 
 def test_reviewed_source_summary_is_injected_into_chat(monkeypatch):

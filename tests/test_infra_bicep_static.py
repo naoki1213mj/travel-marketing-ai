@@ -88,3 +88,42 @@ def test_bicep_provisions_runtime_default_gpt_image_model() -> None:
     assert f"name: '{_DEFAULT_IMAGE_MODEL}'" in ai_services
     assert "version: '2026-11-04'" in ai_services
     assert "capacity: 2\n" in ai_services
+
+
+def test_workbench_mcp_tools_reference_operations_in_the_official_api_relative_form() -> None:
+    bicep = _read("infra/modules/apim-workbench-mcp.bicep")
+    tools_start = bicep.index("resource mcpTools 'Microsoft.ApiManagement/service/apis/tools@")
+    tools = bicep[tools_start : bicep.index("\n]\n", tools_start)]
+
+    # 公式の契約は `/apis/{apiId}/operations/{operationId}`（完全な ARM リソース ID ではない）
+    assert "operationId: '/apis/${restApi.name}/operations/${restOperations[index].name}'" in tools
+    assert "restOperations[index].id" not in bicep
+    assert "dependsOn: [\n      restOperations\n    ]" in tools
+
+
+def test_power_automate_review_flow_uses_official_sharepoint_operations_and_top_level_variables() -> None:
+    import json
+
+    flow = json.loads(_read("docs/integrations/m365-mcp/power-automate-sharepoint-review-flow.json"))
+    (trigger,) = flow["triggers"].values()
+    assert trigger["inputs"]["host"]["operationId"] == "GetOnNewFileItems"
+    assert set(trigger["inputs"]["parameters"]) == {"dataset", "table", "folderPath"}
+
+    def _walk(actions: dict, depth: int = 0):
+        for name, action in actions.items():
+            yield name, action, depth
+            yield from _walk(action.get("actions", {}), depth + 1)
+            yield from _walk(action.get("else", {}).get("actions", {}), depth + 1)
+
+    every = list(_walk(flow["actions"]))
+    initialized = {
+        variable["name"] for _name, action, depth in every if action["type"] == "InitializeVariable" for variable in action["inputs"]["variables"]
+    }
+    assert initialized == {"FileName", "RedlineLink"}
+    assert all(depth == 0 for _name, action, depth in every if action["type"] == "InitializeVariable")
+    assert all(action["inputs"]["name"] in initialized for _name, action, _depth in every if action["type"] == "SetVariable")
+    get_content = next(action for name, action, _depth in every if name == "Get_file_content")
+    assert get_content["inputs"]["host"]["operationId"] == "GetFileContent"
+    assert get_content["inputs"]["parameters"]["id"] == "@triggerOutputs()?['body/{Identifier}']"
+    serialized = json.dumps(flow, ensure_ascii=False)
+    assert "OnNewFileInFolderWithContent" not in serialized and "base64(triggerBody())" not in serialized

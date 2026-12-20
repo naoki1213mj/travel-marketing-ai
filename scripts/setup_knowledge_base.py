@@ -91,6 +91,7 @@ def upload_documents(search_endpoint: str, api_key: str) -> int:
         "travel_industry_law.md": "旅行業法",
         "advertising_guidelines.md": "景品表示法・広告規制",
         "brand_guidelines.md": "ブランドガイドライン",
+        "real_estate_advertising_guidelines.md": "不動産広告社内基準",
     }
 
     for filename in sorted(os.listdir(abs_dir)):

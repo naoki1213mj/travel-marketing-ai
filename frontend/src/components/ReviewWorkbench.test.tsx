@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { getDelegatedApiAuth } from '../lib/api-auth'
+import { translations } from '../lib/i18n'
 import type { PackStudioDraft } from '../lib/workbench-client'
 import { ReviewWorkbench } from './ReviewWorkbench'
 
@@ -10,6 +11,11 @@ globalThis.fetch = mockFetch
 vi.mock('../lib/api-auth', () => ({
   getDelegatedApiAuth: vi.fn(async () => ({ headers: { Authorization: 'Bearer test-token' }, status: 'ok' })),
 }))
+
+// Web IQ 付きで審査した案件の記憶は端末（localStorage）に残るため、テスト間で持ち越さない
+beforeEach(() => {
+  window.localStorage.clear()
+})
 
 const t = (key: string) => key
 
@@ -157,7 +163,17 @@ const findJsonBody = (suffix: string): Record<string, unknown> | undefined => {
 
 // 日常ビュー（Pack 選択 <select>）と管理・提案ビュー（業種タブ）のどちらでも Pack 一覧の読込完了を待てる
 const waitForPacks = () => waitFor(() => expect(screen.getAllByText('社内提案レビュー').length).toBeGreaterThan(0))
-const loadSample = () => fireEvent.click(screen.getByRole('button', { name: 'workbench.intake.try_sample' }))
+// 不動産広告は「4P 販売図面 Word で体験」が主導線（それ以外の Pack は「サンプルで体験」）
+const sampleButton = () => screen.getByRole('button', { name: /^workbench\.intake\.try_sample(_word)?$/ })
+const loadSample = () => fireEvent.click(sampleButton())
+// 不動産広告のサンプルは 4P Word・デモ会議メモ付きの全 4IQ で審査する
+const REAL_ESTATE_SAMPLE_BODY = {
+  domain_id: 'real_estate',
+  enable_llm_review: true,
+  sample_variant: 'docx',
+  include_demo_meeting_note: true,
+  iq_layer_mode: 'full_4iq',
+}
 const openMoreExports = () => fireEvent.click(screen.getByRole('button', { name: /その他の形式/ }))
 const docTabButton = (tab: 'visual' | 'original' | 'revised' | 'diff') =>
   screen.getByRole('button', { name: `workbench.tab.${tab}` })
@@ -443,9 +459,15 @@ describe('ReviewWorkbench', () => {
       fireEvent.click(tab)
       expect(tab).toHaveAttribute('aria-selected', 'true')
       expect(screen.getAllByRole('tab', { selected: true })).toHaveLength(1)
-      expect(screen.getByText(`${pack.audience} · v${pack.version}`)).toBeInTheDocument()
-      expect(screen.getByText(pack.description)).toBeInTheDocument()
+      // 生のバージョン文字列（v1.0.0）はタブに出さず、落ち着いた日本語ラベルで添える
+      expect(screen.getByText(`${pack.audience} · ルール版 ${pack.version}`)).toBeInTheDocument()
+      expect(within(tab).queryByText(`v${pack.version}`)).not.toBeInTheDocument()
+      expect(tab).toHaveAttribute('title', `${pack.name}（ルール版 ${pack.version}）`)
     }
+    // 空状態の右ペインは法務用語の長文ではなく、業務メリットを 3 行で示す
+    const benefits = screen.getByRole('list', { name: 'workbench.empty.benefits_label' })
+    expect(within(benefits).getAllByRole('listitem')).toHaveLength(3)
+    expect(screen.queryByText(PHASE3_DOMAINS.domains[5].description)).not.toBeInTheDocument()
 
     // 最後に選んだ Pack (real_estate) で審査が送信されること
     loadSample()
@@ -585,11 +607,7 @@ describe('ReviewWorkbench', () => {
     await waitFor(() => expect(findJsonBody(SAMPLE_CASE_URL)).toBeTruthy())
     // 「サンプルで体験」は Web IQ を指定する項目自体を送らない。二層審査（AI確認候補）は既定 ON で、
     // 管理・提案モードでは AI 詳細設定の検証モデル（既定）も送る
-    expect(findJsonBody(SAMPLE_CASE_URL)).toEqual({
-      domain_id: 'real_estate',
-      enable_llm_review: true,
-      review_model: 'gpt-5-4-mini',
-    })
+    expect(findJsonBody(SAMPLE_CASE_URL)).toEqual({ ...REAL_ESTATE_SAMPLE_BODY, review_model: 'gpt-5-4-mini' })
   })
 
   it('shows the verification model selector with AI context assist and passes the chosen review_model', async () => {
@@ -1654,14 +1672,14 @@ describe('ReviewWorkbench Phase 4 UI', () => {
 
     render(<ReviewWorkbench t={t} presenterMode />)
     await waitFor(() => expect(screen.getByRole('tab', { name: '社内提案レビュー' })).toHaveAttribute('aria-selected', 'true'))
-    expect(screen.getByText('SE・営業 · v1.0.0')).toBeInTheDocument()
+    expect(screen.getByText('SE・営業 · ルール版 1.0.0')).toBeInTheDocument()
 
     fireEvent.change(await screen.findByLabelText('workbench.recent.label'), { target: { value: 'case-orphan' } })
 
     expect(await screen.findByText('カスタム基準（削除済み・参照のみ）')).toBeInTheDocument()
     expect(screen.getByText('custom-deleted-pack')).toBeInTheDocument()
     expect(screen.queryAllByRole('tab', { selected: true })).toHaveLength(0)
-    expect(screen.queryByText('SE・営業 · v1.0.0')).not.toBeInTheDocument()
+    expect(screen.queryByText('SE・営業 · ルール版 1.0.0')).not.toBeInTheDocument()
     expect(getFindingId('REV-001')).toBeInTheDocument()
   })
 
@@ -1850,10 +1868,13 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
       'workbench.action.roi',
       'workbench.action.llm_toggle',
       '3分デモ台本・URL',
-      'Azure 構成図',
     ]) {
       expect(screen.getByRole('button', { name })).toBeInTheDocument()
     }
+    // Azure 構成はアプリのヘッダー（WorkbenchShell）に 1 つだけ置き、管理・提案ツールに重複させない
+    expect(screen.queryByRole('button', { name: 'Azure 構成図' })).not.toBeInTheDocument()
+    expect(screen.getByText('営業・SE・管理者向けの設定です。日常の審査画面には表示されません。')).toBeInTheDocument()
+    expect(screen.queryByText(/\?admin=1/)).not.toBeInTheDocument()
     // 二層審査は既定 ON のため、Foundry 拡張設定ボタンには有効件数が添えられる
     expect(screen.getByRole('button', { name: /^workbench\.action\.foundry_settings/ })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'workbench.action.web_iq_toggle' })).not.toBeInTheDocument()
@@ -1862,9 +1883,7 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
     const panel = screen.getByRole('tabpanel')
     expect(panel).toHaveAttribute('aria-labelledby', selectedTab.id)
     expect(selectedTab).toHaveAttribute('aria-controls', panel.id)
-
-    fireEvent.click(screen.getByRole('button', { name: 'Azure 構成図' }))
-    expect(onOpenArchitecture).toHaveBeenCalledTimes(1)
+    expect(onOpenArchitecture).not.toHaveBeenCalled()
 
     // 3 分デモ台本から業種を選んで「今すぐ開始」→ Pack 選択とサンプル読込まで進み、審査は台本どおり手動で始める
     fireEvent.click(screen.getByRole('button', { name: '3分デモ台本・URL' }))
@@ -1964,11 +1983,11 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
     // 「サンプルで体験」だけで審査 API まで進む（「審査を実行」は押さない）。原稿はサーバー同梱のサンプルを使う
     loadSample()
     await waitFor(() => expect(gates).toHaveLength(1))
-    expect(findJsonBody(SAMPLE_CASE_URL)).toEqual({ domain_id: 'real_estate', enable_llm_review: true })
+    expect(findJsonBody(SAMPLE_CASE_URL)).toEqual(REAL_ESTATE_SAMPLE_BODY)
     // 入力欄は審査 API の応答が確定するまで書き換えず、応答待ちの間は編集もロックする
     expect(screen.getByLabelText('workbench.document.label')).toHaveValue('')
     expect(screen.getByLabelText('workbench.document.label')).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'workbench.intake.try_sample' })).toBeDisabled()
+    expect(sampleButton()).toBeDisabled()
 
     // 応答前に Pack を切り替えて別のサンプルを審査すると、古い不動産の応答では画面を上書きしない
     fireEvent.change(packSelect, { target: { value: 'travel' } })
@@ -2041,7 +2060,7 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
     // 不動産のサンプル審査はサーバー同梱の原稿・独自規程で行い、応答が確定するまで入力欄には反映しない
     loadSample()
     await waitFor(() => expect(createCaseCalls()).toHaveLength(1))
-    expect(findJsonBody(SAMPLE_CASE_URL)).toEqual({ domain_id: 'real_estate', enable_llm_review: true })
+    expect(findJsonBody(SAMPLE_CASE_URL)).toEqual(REAL_ESTATE_SAMPLE_BODY)
     expect(documentInput).toHaveValue('')
     expect(customRegInput).toHaveValue('')
     expect(documentInput).toBeDisabled()
@@ -2538,24 +2557,32 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
         .getAllByRole('button')
         .map((button) => button.textContent),
     ).toEqual([
-      'workbench.filter.all',
-      'workbench.filter.confirmed2',
-      'workbench.filter.llm_candidate1',
+      'workbench.filter.all3',
+      'workbench.decision_bucket.block_publish1',
+      'workbench.decision_bucket.needs_review2',
+      'workbench.decision_bucket.reference0',
+    ])
+    // 検出層・採否による従来の絞り込みは、ファーストビューを占有しない「詳細条件」の選択に収める
+    const detailFilter = within(filters).getByRole('combobox', { name: 'workbench.filter.more_label' })
+    expect(within(detailFilter).getAllByRole('option').map((option) => option.textContent)).toEqual([
+      'workbench.filter.more_placeholder',
+      'workbench.filter.confirmed (2)',
+      'workbench.filter.llm_candidate (1)',
       'workbench.filter.pending',
       'workbench.filter.high',
       'workbench.filter.accepted',
     ])
-    fireEvent.click(within(filters).getByRole('button', { name: /workbench\.filter\.llm_candidate/ }))
+    fireEvent.change(detailFilter, { target: { value: 'llm_candidate' } })
     expect(queryFindingId('REV-001')).not.toBeInTheDocument()
     expect(queryFindingId('MST-001')).not.toBeInTheDocument()
     expect(getFindingId('LLM-001')).toBeInTheDocument()
 
-    fireEvent.click(within(filters).getByRole('button', { name: /workbench\.filter\.confirmed/ }))
+    fireEvent.change(detailFilter, { target: { value: 'confirmed' } })
     expect(getFindingId('REV-001')).toBeInTheDocument()
     expect(getFindingId('MST-001')).toBeInTheDocument()
     expect(queryFindingId('LLM-001')).not.toBeInTheDocument()
 
-    fireEvent.click(within(filters).getByRole('button', { name: 'workbench.filter.high' }))
+    fireEvent.change(detailFilter, { target: { value: 'high' } })
     expect(getFindingId('MST-001')).toBeInTheDocument()
     expect(queryFindingId('REV-001')).not.toBeInTheDocument()
   })
@@ -3277,7 +3304,7 @@ describe('ReviewWorkbench Phase 7C real-file sample and organization packs', () 
     await findFindingId('REV-001')
 
     // 原稿・正本はブラウザから送らず、サーバー同梱の Word 原本と物件台帳を実アップロード経路で取り込ませる
-    expect(findJsonBody(SAMPLE_CASE_URL)).toEqual({ domain_id: 'real_estate', enable_llm_review: true })
+    expect(findJsonBody(SAMPLE_CASE_URL)).toEqual(REAL_ESTATE_SAMPLE_BODY)
     expect(createCaseCalls()).toHaveLength(1)
     expect(mockFetch.mock.calls.some((c) => String(c[0]).endsWith('/api/workbench/cases/upload'))).toBe(false)
     expect(screen.getByRole('status')).toHaveTextContent('Word 原本・正本台帳サンプルを取り込んで審査しました。')
@@ -3298,7 +3325,7 @@ describe('ReviewWorkbench Phase 7C real-file sample and organization packs', () 
     expect(screen.getByLabelText('workbench.title.label')).toHaveValue(OFFICE_SAMPLE_CASE.title)
   })
 
-  it('announces a master-only sample intake and keeps a user-selected master file on the upload path', async () => {
+  it('announces a master-only sample intake and never routes the sample through a user-selected master file (N7)', async () => {
     mockWorkbenchApi(PHASE3_DOMAINS, (url, init) => {
       if (url.endsWith(SAMPLE_CASE_URL) && init?.method === 'POST') {
         return new Response(
@@ -3327,15 +3354,29 @@ describe('ReviewWorkbench Phase 7C real-file sample and organization packs', () 
     expect(screen.getByLabelText('workbench.title.label')).toHaveValue(OFFICE_SAMPLE_CASE.title)
     expect(screen.getByLabelText('workbench.document.label')).not.toHaveValue('不動産広告 の審査対象原稿')
 
-    // 利用者が手元の正本を選んだ場合は、その正本と突合するためファイル取込経路で送る
+    // 手元の正本を選んでいても、体験ボタン（4P Word・画像 PDF）は同梱サンプル専用 API だけを呼び、sample.md へ化けない
     fireEvent.change(screen.getByLabelText('workbench.master.intake_label'), {
       target: { files: [new File(['xlsx-bytes'], '自社物件台帳.xlsx')] },
     })
+    expect(screen.getByText('workbench.master.sample_ignores_selection')).toBeInTheDocument()
     loadSample()
-    await waitFor(() =>
-      expect(mockFetch.mock.calls.some((c) => String(c[0]).endsWith('/api/workbench/cases/upload'))).toBe(true),
-    )
-    expect(createCaseCalls()).toHaveLength(1)
+    await waitFor(() => expect(createCaseCalls()).toHaveLength(2))
+    await findFindingId('REV-001')
+    openCaseMenu()
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.action.edit_original' }))
+    expect(screen.getByText('正本: 自社物件台帳.xlsx')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.intake.try_sample_pdf' }))
+    await waitFor(() => expect(createCaseCalls()).toHaveLength(3))
+    const sampleBodies = mockFetch.mock.calls
+      .filter((c) => String(c[0]).endsWith(SAMPLE_CASE_URL))
+      .map((c) => JSON.parse(String((c[1] as RequestInit).body)) as Record<string, unknown>)
+    expect(sampleBodies.slice(1)).toEqual([REAL_ESTATE_SAMPLE_BODY, { ...REAL_ESTATE_SAMPLE_BODY, sample_variant: 'pdf_image' }])
+    expect(mockFetch.mock.calls.some((c) => String(c[0]).endsWith('/api/workbench/cases/upload'))).toBe(false)
+    // 手元の正本は「審査を実行」用に選択されたまま残る
+    await findFindingId('REV-001')
+    openCaseMenu()
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.action.edit_original' }))
+    expect(screen.getByText('正本: 自社物件台帳.xlsx')).toBeInTheDocument()
   })
 
   it('groups organization-shared packs right after the primary packs and badges them in the admin tabs', async () => {
@@ -3378,5 +3419,988 @@ describe('ReviewWorkbench Phase 7C real-file sample and organization packs', () 
     expect(within(orgTab).getByText('workbench.domains.org_badge')).toBeInTheDocument()
     expect(within(orgTab).queryByText('Custom')).not.toBeInTheDocument()
     expect(within(screen.getByRole('tab', { name: /自社広告基準/ })).getByText('Custom')).toBeInTheDocument()
+  })
+})
+
+const PROPERTY_TITLE = '新築分譲マンション『パークテラス中原（仮称）』販売図面'
+const PRICE_CITATION = {
+  filename: 'sample_property_master.xlsx',
+  sheet_name: '住戸価格',
+  cell_ref: 'F2',
+  record_key: '301',
+  field_name: '販売価格',
+  expected_value: '8980',
+  observed_value: '8780',
+}
+const REAL_ESTATE_CASE = {
+  ...SAMPLE_CASE,
+  case_id: 'case-re',
+  domain_id: 'real_estate',
+  title: PROPERTY_TITLE,
+  source_filename: 'sample_brochure_draft.docx',
+  iq_layer_mode: 'full_4iq',
+  meeting_context_text: '12/15 販売戦略定例: 301 号室は 8,780 万円へ値下げ（台帳反映待ち）',
+  master_sheet_name: null,
+  selected_master_row_index: 3,
+  master_dataset: {
+    filename: 'sample_property_master.xlsx',
+    sheet_name: '住戸価格',
+    headers: ['住戸', '販売価格', '販売状況'],
+    row_count: 50,
+    matched_row_index: 2,
+    matched_record_key: '301',
+    match_status: 'matched',
+    candidate_rows: [],
+    matched_row_values: {},
+    available_sheets: [
+      { name: '住戸価格', row_count: 50, role: 'primary', selected: true },
+      { name: '物件概要', row_count: 1, role: 'reference', selected: false },
+    ],
+  },
+  evidence_sources: [
+    {
+      source: 'foundry_iq',
+      state: 'grounded',
+      title: 'Foundry IQ 社内規程・過去差し戻しの引用 1 件',
+      excerpt: '引用: 広告表示規程',
+      used_in_verdict: true,
+      sent_queries: ['Azure AI Search regulations-index: 価格表示 おとり広告'],
+      citations: [
+        {
+          title: '広告表示規程 第5条',
+          source_file: 'real_estate_advertising_guidelines.md',
+          excerpt: '成約済みの住戸を広告に掲載してはならない',
+          finding_ids: 'REV-002',
+        },
+      ],
+    },
+    { source: 'master_data', state: 'deterministic', title: '正本突合: 添付正本 Excel（50 行）', excerpt: '', used_in_verdict: true },
+    {
+      source: 'work_iq_demo_note',
+      state: 'fallback',
+      title: '添付会議メモ（デモ検証用）× 正本台帳: 矛盾 1 件（公開保留）',
+      excerpt: '',
+      used_in_verdict: true,
+    },
+    {
+      source: 'egov_law',
+      state: 'grounded',
+      title: '宅地建物取引業法 第32条',
+      excerpt: '',
+      used_in_verdict: true,
+      sent_queries: ['e-Gov 法令 API v2: 327AC1000000176'],
+    },
+  ],
+  iq_layer_statuses: [
+    { layer: 'foundry_iq', label: 'Foundry IQ', enabled: true, state: 'grounded', source: 'foundry_iq', used_in_verdict: true, note: '', sent_queries: [] },
+    { layer: 'fabric_iq', label: 'Fabric IQ', enabled: true, state: 'deterministic', source: 'master_data', used_in_verdict: true, note: '添付正本 Excel で決定論的に突合', sent_queries: [] },
+    { layer: 'work_iq', label: 'Work IQ', enabled: true, state: 'demo_note', source: 'work_iq_demo_note', used_in_verdict: true, note: '', sent_queries: [] },
+    { layer: 'web_iq', label: 'Web IQ', enabled: true, state: 'disclosed', source: 'web_iq', used_in_verdict: false, note: '', sent_queries: [] },
+  ],
+  findings: [
+    {
+      ...SAMPLE_CASE.findings[0],
+      finding_id: 'REV-001',
+      rule_id: 'MASTER-PRICE-MISMATCH',
+      severity: 'high',
+      title: '301 号室の販売価格が台帳と 200 万円ずれています',
+      original_excerpt: '8,780万円',
+      suggested_replacement: '8,980万円',
+      detection_tier: 'master_data',
+      decision_bucket: 'block_publish',
+      master_citation: PRICE_CITATION,
+    },
+    {
+      ...SAMPLE_CASE.findings[0],
+      finding_id: 'REV-002',
+      rule_id: 'MASTER-SOLD-OUT-BAIT',
+      severity: 'high',
+      title: '704 号室は成約済みです（おとり広告）',
+      line_number: 2,
+      detection_tier: 'master_data',
+      decision_bucket: 'block_publish',
+      master_citation: { ...PRICE_CITATION, cell_ref: 'H9', record_key: '704', field_name: '販売状況', expected_value: '成約済', observed_value: '販売中' },
+    },
+    {
+      ...SAMPLE_CASE.findings[0],
+      finding_id: 'REV-003',
+      rule_id: 'WORKIQ-MASTER-CONFLICT',
+      title: '会議合意が正本台帳へ未反映のため公開保留（要確認）',
+      line_number: 2,
+      suggested_replacement: null,
+      evidence_source: 'work_iq_demo_note',
+      evidence_state: 'fallback',
+      decision_bucket: 'needs_review',
+    },
+    {
+      ...SAMPLE_CASE.findings[0],
+      finding_id: 'REV-004',
+      rule_id: 'RE-NOTATION',
+      severity: 'low',
+      title: '表記ゆれ',
+      line_number: 2,
+      decision_bucket: 'reference',
+    },
+  ],
+}
+
+const iqLayerButton = (bar: HTMLElement, mode: string) =>
+  within(bar).getByRole('button', { name: `workbench.iq_layer.${mode} workbench.iq_layer.${mode}_source` })
+
+describe('ReviewWorkbench Phase 8 live-demo UI', () => {
+  beforeEach(() => {
+    mockFetch.mockReset()
+  })
+
+  it('shows a generic intake heading instead of the sample property name and runs the image-PDF real-estate sample', async () => {
+    const domains = {
+      ...PHASE3_DOMAINS,
+      domains: PHASE3_DOMAINS.domains.map((pack) =>
+        pack.id === 'real_estate' ? { ...pack, sample_title: PROPERTY_TITLE } : pack,
+      ),
+    }
+    mockWorkbenchApi(domains, (url, init) => {
+      if (init?.method !== 'POST') return undefined
+      if (url.endsWith(SAMPLE_CASE_URL)) {
+        return new Response(
+          JSON.stringify({
+            case: REAL_ESTATE_CASE,
+            used_office_sample: false,
+            used_master_sample: true,
+            sample_variant: 'pdf_image',
+            used_demo_meeting_note: true,
+          }),
+          { status: 201 },
+        )
+      }
+      if (url.endsWith('/api/workbench/cases')) {
+        return new Response(JSON.stringify({ case: { ...SAMPLE_CASE, case_id: 'case-own', domain_id: 'travel' } }), { status: 201 })
+      }
+      return undefined
+    })
+
+    const { container } = render(<ReviewWorkbench t={t} />)
+    const packSelect = await screen.findByRole('combobox', { name: 'workbench.domains.label' })
+    await waitFor(() => expect(packSelect).toHaveValue('real_estate'))
+
+    // 案件の作成前は汎用の見出しだけを出し、選択中 Pack のサンプル物件名を見出し・プレースホルダーに出さない
+    expect(screen.getByRole('heading', { name: 'workbench.intake.heading' })).toBeInTheDocument()
+    expect(screen.getByLabelText('workbench.title.label')).toHaveAttribute(
+      'placeholder',
+      'workbench.title.optional_placeholder',
+    )
+    expect(container.innerHTML).not.toContain('パークテラス中原')
+    // 取込は画像（.png / .jpg）にも対応する
+    const intakeInput = container.querySelector('input[type="file"].hidden') as HTMLInputElement
+    expect(intakeInput.accept).toContain('.png,.jpg,.jpeg')
+
+    // 不動産広告は 4P 販売図面 Word を主導線、画像マイソク PDF（OCR）を副導線にした 1 行の体験ボタン
+    expect(screen.getByRole('button', { name: 'workbench.intake.try_sample_word' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'workbench.intake.try_sample' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.intake.try_sample_pdf' }))
+    await findFindingId('REV-001')
+    expect(findJsonBody(SAMPLE_CASE_URL)).toEqual({ ...REAL_ESTATE_SAMPLE_BODY, sample_variant: 'pdf_image' })
+    expect(screen.getByRole('status')).toHaveTextContent('workbench.announce.sample_pdf_image')
+    expect(screen.getByRole('status')).toHaveTextContent('workbench.announce.sample_meeting_note')
+
+    // 他の業種は従来どおり「サンプルで体験」だけを出し、画像 PDF サンプルは出さない
+    fireEvent.change(packSelect, { target: { value: 'travel' } })
+    expect(screen.getByRole('button', { name: 'workbench.intake.try_sample' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'workbench.intake.try_sample_pdf' })).not.toBeInTheDocument()
+
+    // 利用者が入力した原稿にサンプル物件名を案件名として流用しない
+    fireEvent.change(screen.getByLabelText('workbench.document.label'), { target: { value: '自社の広告原稿' } })
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.action.run_review' }))
+    await waitFor(() => expect(findJsonBody('/api/workbench/cases')).toBeTruthy())
+    expect(findJsonBody('/api/workbench/cases')?.title).toBe('workbench.title.untitled')
+  })
+
+  it('re-reviews with the clicked 4IQ layer and stacks the layers in one segmented control', async () => {
+    mockWorkbenchApi(PHASE3_DOMAINS, (url, init) => {
+      if (init?.method !== 'POST') return undefined
+      if (url.endsWith(SAMPLE_CASE_URL)) {
+        return new Response(JSON.stringify({ case: REAL_ESTATE_CASE }), { status: 201 })
+      }
+      if (url.endsWith('/api/workbench/cases/case-re/review')) {
+        const body = JSON.parse(String(init.body)) as { iq_layer_mode: string }
+        const findings = body.iq_layer_mode === 'foundry_only' ? REAL_ESTATE_CASE.findings.slice(3) : REAL_ESTATE_CASE.findings
+        return new Response(
+          JSON.stringify({ case: { ...REAL_ESTATE_CASE, revision: 3, iq_layer_mode: body.iq_layer_mode, findings } }),
+          { status: 200 },
+        )
+      }
+      return undefined
+    })
+
+    render(<ReviewWorkbench t={t} />)
+    await waitForPacks()
+    loadSample()
+    await findFindingId('REV-001')
+
+    const bar = screen.getByRole('group', { name: 'workbench.iq_layer.group_label' })
+    expect(within(bar).getAllByRole('button')).toHaveLength(4)
+    expect(iqLayerButton(bar, 'full_4iq')).toHaveAttribute('aria-pressed', 'true')
+    expect(iqLayerButton(bar, 'foundry_only')).toHaveAttribute('aria-pressed', 'false')
+
+    fireEvent.click(iqLayerButton(bar, 'foundry_only'))
+    await waitFor(() => expect(findJsonBody('/api/workbench/cases/case-re/review')).toBeTruthy())
+    expect(findJsonBody('/api/workbench/cases/case-re/review')).toMatchObject({
+      expected_revision: 2,
+      iq_layer_mode: 'foundry_only',
+      enable_llm_review: true,
+      enable_web_iq: false,
+    })
+    await waitFor(() => expect(iqLayerButton(bar, 'foundry_only')).toHaveAttribute('aria-pressed', 'true'))
+    expect(queryFindingId('REV-001')).not.toBeInTheDocument()
+    expect(getFindingId('REV-004')).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('workbench.iq_layer.announce')
+  })
+
+  it('puts decision buckets first, keeps the server order, and tucks sources, sent queries and sheets into one disclosure', async () => {
+    mockWorkbenchApi(PHASE3_DOMAINS, (url, init) => {
+      if (init?.method !== 'POST') return undefined
+      if (url.endsWith(SAMPLE_CASE_URL)) {
+        return new Response(JSON.stringify({ case: REAL_ESTATE_CASE }), { status: 201 })
+      }
+      if (url.endsWith('/api/workbench/cases/case-re/review')) {
+        return new Response(
+          JSON.stringify({ case: { ...REAL_ESTATE_CASE, revision: 3, master_sheet_name: '物件概要', selected_master_row_index: null } }),
+          { status: 200 },
+        )
+      }
+      return undefined
+    })
+
+    render(<ReviewWorkbench t={t} />)
+    await waitForPacks()
+    loadSample()
+    await findFindingId('REV-001')
+
+    // サーバーのソート順（公開阻止 → 要確認 → 参考）をそのまま表示し、カード左上に業務バッジを出す
+    expect(Array.from(document.querySelectorAll('article[data-finding-id]')).map((el) => el.getAttribute('data-finding-id'))).toEqual([
+      'REV-001',
+      'REV-002',
+      'REV-003',
+      'REV-004',
+    ])
+    expect(within(findingCard('REV-001')).getByText('workbench.decision_bucket.block_publish')).toBeInTheDocument()
+    expect(findingCard('REV-002')).toHaveAttribute('data-decision-bucket', 'block_publish')
+    const workIqCard = findingCard('REV-003')
+    expect(within(workIqCard).getByText('workbench.decision_bucket.needs_review')).toBeInTheDocument()
+    expect(within(workIqCard).getByText('workbench.decision_bucket.work_iq_hold')).toBeInTheDocument()
+    expect(workIqCard).toHaveTextContent('workbench.evidence.work_iq_demo_note')
+    expect(within(findingCard('REV-004')).getByText('workbench.decision_bucket.reference')).toBeInTheDocument()
+
+    // ファーストビューは「公開阻止 / 要確認 / 参考」の 3 フィルタだけ（押し直すと「すべて」に戻る）
+    const filters = screen.getByRole('group', { name: 'workbench.filter.group_label' })
+    const blockFilter = within(filters).getByRole('button', { name: 'workbench.decision_bucket.block_publish2' })
+    fireEvent.click(blockFilter)
+    expect(blockFilter).toHaveAttribute('aria-pressed', 'true')
+    expect(getFindingId('REV-002')).toBeInTheDocument()
+    expect(queryFindingId('REV-003')).not.toBeInTheDocument()
+    fireEvent.click(within(filters).getByRole('button', { name: 'workbench.decision_bucket.needs_review1' }))
+    expect(getFindingId('REV-003')).toBeInTheDocument()
+    expect(queryFindingId('REV-001')).not.toBeInTheDocument()
+    fireEvent.click(within(filters).getByRole('button', { name: 'workbench.decision_bucket.needs_review1' }))
+    expect(getFindingId('REV-001')).toBeInTheDocument()
+    expect(within(filters).getByRole('button', { name: 'workbench.filter.all4' })).toHaveAttribute('aria-pressed', 'true')
+
+    // 根拠ソース・外部送信クエリ・正本シートは 1 行の <details> に収める（既定は閉じる）
+    const summary = screen.getByText('workbench.sources.summary')
+    const details = summary.closest('details') as HTMLDetailsElement
+    expect(details).not.toHaveAttribute('open')
+    const sources = screen.getByRole('list', { name: 'workbench.evidence.sources_label' })
+    expect(details).toContainElement(sources)
+    expect(details).toContainElement(screen.getByRole('group', { name: 'workbench.master.status_label' }))
+    fireEvent.click(summary)
+    expect(details).toHaveAttribute('open')
+
+    // 根拠ソースは誠実な表示名（Foundry IQ 実引用 / ローカル正本 Excel / 会議メモ（デモ用）/ e-Gov）で示す
+    expect(within(sources).getByText('Foundry IQ 社内規程・過去差し戻しの引用 1 件').closest('li')).toHaveTextContent(
+      'workbench.evidence.grounded',
+    )
+    expect(within(sources).getByText('正本突合: 添付正本 Excel（50 行）').closest('li')).toHaveTextContent(
+      'workbench.evidence.master_data',
+    )
+    expect(within(sources).getByText(/添付会議メモ/).closest('li')).toHaveTextContent('workbench.evidence.work_iq_demo_note')
+    expect(within(sources).getByText('宅地建物取引業法 第32条').closest('li')).toHaveTextContent('e-Gov 公式法令')
+
+    // 外部へ送信したクエリだけを開示し、原稿本文は送っていないことを示す
+    expect(within(details).getByText('workbench.sources.queries_note')).toBeInTheDocument()
+    const queries = within(details).getByRole('list', { name: 'workbench.sources.queries_title' })
+    expect(within(queries).getAllByRole('listitem')).toHaveLength(2)
+    expect(queries).toHaveTextContent('Azure AI Search regulations-index: 価格表示 おとり広告')
+    expect(queries).toHaveTextContent('e-Gov 法令 API v2: 327AC1000000176')
+    expect(queries).not.toHaveTextContent('Azure AI Foundry を導入します')
+    // Foundry IQ の引用条項・4IQ の実行状況・デモ会議メモであることの明示
+    expect(within(details).getByText('広告表示規程 第5条（real_estate_advertising_guidelines.md）')).toBeInTheDocument()
+    expect(within(details).getByText('workbench.sources.iq_status_title')).toBeInTheDocument()
+    expect(within(details).getByText('workbench.sources.iq_state.demo_note')).toBeInTheDocument()
+    expect(within(details).getByText('workbench.sources.meeting_note')).toBeInTheDocument()
+
+    // 複数シートの正本は突合するシートを切り替えて再審査できる（前のシートの手動選択行は送らない）
+    const sheetSelect = within(details).getByRole('combobox', { name: 'workbench.sources.sheet_label' })
+    expect(sheetSelect).toHaveValue('')
+    fireEvent.change(sheetSelect, { target: { value: '物件概要' } })
+    await waitFor(() => expect(findJsonBody('/api/workbench/cases/case-re/review')).toBeTruthy())
+    const reviewBody = findJsonBody('/api/workbench/cases/case-re/review')
+    expect(reviewBody).toMatchObject({ expected_revision: 2, master_sheet_name: '物件概要' })
+    expect(reviewBody).not.toHaveProperty('selected_master_row_index')
+    await waitFor(() =>
+      expect(within(screen.getByText('workbench.sources.summary').closest('details') as HTMLElement).getByRole('combobox', {
+        name: 'workbench.sources.sheet_label',
+      })).toHaveValue('物件概要'),
+    )
+  })
+
+  it('rewrites a master ledger cell from a finding card and re-reviews on the spot', async () => {
+    const updatedCase = { ...REAL_ESTATE_CASE, revision: 3, findings: REAL_ESTATE_CASE.findings.slice(1) }
+    mockWorkbenchApi(PHASE3_DOMAINS, (url, init) => {
+      if (url.endsWith(SAMPLE_CASE_URL) && init?.method === 'POST') {
+        return new Response(JSON.stringify({ case: REAL_ESTATE_CASE }), { status: 201 })
+      }
+      if (url.endsWith('/api/workbench/cases/case-re/master-cell') && init?.method === 'PATCH') {
+        return new Response(JSON.stringify({ case: updatedCase }), { status: 200 })
+      }
+      return undefined
+    })
+
+    render(<ReviewWorkbench t={t} />)
+    await waitForPacks()
+    loadSample()
+    await findFindingId('REV-001')
+
+    // 正本セル出典を持つ指摘だけに「台帳セルを書き換えて検証」を出す
+    expect(within(findingCard('REV-003')).queryByRole('button', { name: 'workbench.master_cell.open' })).not.toBeInTheDocument()
+    const card = findingCard('REV-001')
+    const openEditor = within(card).getByRole('button', { name: 'workbench.master_cell.open' })
+    fireEvent.click(openEditor)
+    expect(openEditor).toHaveAttribute('aria-expanded', 'true')
+    expect(card).not.toHaveAttribute('aria-current')
+    const form = within(card).getByRole('form', { name: 'workbench.master_cell.form_label' })
+    expect(form).toHaveTextContent('住戸価格!F2')
+    const valueInput = within(form).getByLabelText('workbench.master_cell.value_label')
+    expect(valueInput).toHaveValue('8980')
+
+    // 空の値は送らない
+    fireEvent.change(valueInput, { target: { value: '  ' } })
+    fireEvent.click(within(form).getByRole('button', { name: 'workbench.master_cell.submit' }))
+    expect(within(form).getByRole('alert')).toHaveTextContent('workbench.master_cell.empty')
+
+    fireEvent.change(valueInput, { target: { value: '8780' } })
+    fireEvent.click(within(form).getByRole('button', { name: 'workbench.master_cell.submit' }))
+
+    await waitFor(() => expect(queryFindingId('REV-001')).not.toBeInTheDocument())
+    const patchCalls = mockFetch.mock.calls.filter((c) => (c[1] as RequestInit | undefined)?.method === 'PATCH')
+    expect(patchCalls).toHaveLength(1)
+    expect(String(patchCalls[0][0])).toMatch(/\/api\/workbench\/cases\/case-re\/master-cell$/)
+    expect(JSON.parse(String((patchCalls[0][1] as RequestInit).body))).toEqual({
+      sheet_name: '住戸価格',
+      cell_ref: 'F2',
+      new_value: '8780',
+      expected_revision: 2,
+      iq_layer_mode: 'full_4iq',
+      enable_llm_review: true,
+      enable_web_iq: false,
+    })
+    expect(getFindingId('REV-002')).toBeInTheDocument()
+    // 観客にも結果が伝わるよう、読み上げに加えて画面にもお知らせを残す
+    expect(screen.getAllByText('workbench.master_cell.announce').length).toBeGreaterThan(0)
+  })
+
+  it('hides the ledger-cell editor for CSV masters and locks the 4IQ bar while the case is pending approval', async () => {
+    let sampleCalls = 0
+    const csvCase = {
+      ...REAL_ESTATE_CASE,
+      master_dataset: { ...REAL_ESTATE_CASE.master_dataset, filename: '価格表.csv', available_sheets: [] },
+    }
+    const pendingCase = { ...REAL_ESTATE_CASE, case_id: 'case-pending', status: 'pending_review', review_request: PENDING_REQUEST }
+    mockWorkbenchApi(PHASE3_DOMAINS, (url, init) => {
+      if (url.endsWith(SAMPLE_CASE_URL) && init?.method === 'POST') {
+        sampleCalls += 1
+        return new Response(JSON.stringify({ case: sampleCalls === 1 ? csvCase : pendingCase }), { status: 201 })
+      }
+      return undefined
+    })
+
+    render(<ReviewWorkbench t={t} />)
+    await waitForPacks()
+    loadSample()
+    await findFindingId('REV-001')
+    expect(screen.queryByRole('button', { name: 'workbench.master_cell.open' })).not.toBeInTheDocument()
+    const bar = screen.getByRole('group', { name: 'workbench.iq_layer.group_label' })
+    expect(iqLayerButton(bar, 'foundry_only')).toBeEnabled()
+
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.action.new_case' }))
+    loadSample()
+    await waitFor(() => expect(sampleCalls).toBe(2))
+    await findFindingId('REV-001')
+    const lockedBar = screen.getByRole('group', { name: 'workbench.iq_layer.group_label' })
+    for (const button of within(lockedBar).getAllByRole('button')) expect(button).toBeDisabled()
+    expect(screen.queryByRole('button', { name: 'workbench.master_cell.open' })).not.toBeInTheDocument()
+    expect(mockFetch.mock.calls.some((c) => String(c[0]).includes('/review'))).toBe(false)
+  })
+})
+
+const WALK_CITATION = {
+  ...PRICE_CITATION,
+  cell_ref: 'G5',
+  field_name: '徒歩所要時間',
+  expected_value: '道路距離 640m → 徒歩 8分',
+  observed_value: '徒歩6分',
+  raw_cell_value: '640',
+  cell_kind: 'number',
+}
+// 生値を返さない旧サーバー: 表示用の期待値しかないため初期値にしない
+const LEGACY_DISPLAY_CITATION = {
+  ...PRICE_CITATION,
+  cell_ref: 'F9',
+  record_key: '704',
+  expected_value: '8,980万円（税込）',
+  observed_value: '8,780万円',
+}
+const CELL_EDIT_CASE = {
+  ...REAL_ESTATE_CASE,
+  findings: [
+    {
+      ...REAL_ESTATE_CASE.findings[0],
+      rule_id: 'MASTER-WALK-MISMATCH',
+      title: '徒歩分数が台帳の道路距離と合いません',
+      evidence_source: 'master_data',
+      master_citation: WALK_CITATION,
+    },
+    { ...REAL_ESTATE_CASE.findings[1], evidence_source: 'master_data', master_citation: LEGACY_DISPLAY_CITATION },
+  ],
+}
+const FABRIC_QUERY = 'Fabric SQL endpoint: SELECT TOP (10001) * FROM [dbo].[property_master]'
+const LIVE_4IQ_CASE = {
+  ...REAL_ESTATE_CASE,
+  case_id: 'case-live',
+  meeting_context_text: '',
+  master_dataset: null,
+  selected_master_row_index: null,
+  evidence_sources: [
+    {
+      source: 'fabric_iq',
+      state: 'grounded',
+      title: 'Fabric IQ 正本台帳（50 行・120ms）',
+      excerpt: '',
+      used_in_verdict: true,
+      sent_queries: [FABRIC_QUERY],
+    },
+    {
+      source: 'work_iq',
+      state: 'grounded',
+      title: 'Work IQ（会議・メールの合意）× 正本台帳: 矛盾 1 件',
+      excerpt: '',
+      used_in_verdict: true,
+      sent_queries: ['Work IQ（Microsoft Graph Copilot Chat）: 301 号室 販売価格'],
+    },
+    {
+      source: 'web_iq',
+      state: 'grounded',
+      title: 'Web IQ 最新規程照会',
+      excerpt: '',
+      used_in_verdict: false,
+      sent_queries: ['Web IQ: 不動産広告 規制動向'],
+    },
+  ],
+  iq_layer_statuses: [
+    { layer: 'foundry_iq', label: 'Foundry IQ', enabled: true, state: 'grounded', source: 'foundry_iq', used_in_verdict: true, note: '', sent_queries: [] },
+    { layer: 'fabric_iq', label: 'Fabric IQ', enabled: true, state: 'grounded', source: 'fabric_iq', used_in_verdict: true, note: '', sent_queries: [FABRIC_QUERY] },
+    { layer: 'work_iq', label: 'Work IQ', enabled: true, state: 'grounded', source: 'work_iq', used_in_verdict: true, note: '', sent_queries: [] },
+    { layer: 'web_iq', label: 'Web IQ', enabled: true, state: 'disclosed', source: 'web_iq', used_in_verdict: false, note: '', sent_queries: ['Web IQ: 不動産広告 規制動向'] },
+  ],
+  findings: [
+    {
+      ...REAL_ESTATE_CASE.findings[0],
+      evidence_source: 'master_data',
+      // 旧サーバーは source を返さない。Fabric のテーブル名と案件の取得元から Fabric IQ と判定する
+      master_citation: { ...PRICE_CITATION, filename: 'Fabric:property_master', sheet_name: 'Fabric:property_master', cell_ref: 'Row 4 / Col 6' },
+    },
+    {
+      ...REAL_ESTATE_CASE.findings[1],
+      evidence_source: 'master_data',
+      master_citation: { ...PRICE_CITATION, cell_ref: 'H9', source: 'master_data' },
+    },
+    REAL_ESTATE_CASE.findings[3],
+  ],
+}
+const tJa = (key: string) => translations.ja[key] ?? key
+const renderedFindingOrder = () =>
+  Array.from(document.querySelectorAll('article[data-finding-id]')).map((el) => el.getAttribute('data-finding-id'))
+const sampleReturning = (sampleCase: unknown, extra?: FetchHandler): FetchHandler => (url, init) => {
+  if (url.endsWith(SAMPLE_CASE_URL) && init?.method === 'POST') {
+    return new Response(JSON.stringify({ case: sampleCase }), { status: 201 })
+  }
+  return extra?.(url, init)
+}
+
+describe('ReviewWorkbench rubber-duck Round 1 fixes', () => {
+  beforeEach(() => {
+    mockFetch.mockReset()
+  })
+
+  it('prefills the raw ledger cell, blocks unchanged or non-numeric edits, and describes each cell editor uniquely (B1 / N9)', async () => {
+    mockWorkbenchApi(
+      PHASE3_DOMAINS,
+      sampleReturning(CELL_EDIT_CASE, (url, init) =>
+        url.endsWith('/api/workbench/cases/case-re/master-cell') && init?.method === 'PATCH'
+          ? new Response(JSON.stringify({ case: { ...CELL_EDIT_CASE, revision: 3 } }), { status: 200 })
+          : undefined,
+      ),
+    )
+
+    render(<ReviewWorkbench t={t} />)
+    await waitForPacks()
+    loadSample()
+    await findFindingId('REV-001')
+
+    const walkCard = findingCard('REV-001')
+    const legacyCard = findingCard('REV-002')
+    fireEvent.click(within(walkCard).getByRole('button', { name: 'workbench.master_cell.open' }))
+    fireEvent.click(within(legacyCard).getByRole('button', { name: 'workbench.master_cell.open' }))
+    const walkForm = within(walkCard).getByRole('form', { name: 'workbench.master_cell.form_label' })
+    const walkInput = within(walkForm).getByLabelText('workbench.master_cell.value_label')
+    const legacyInput = within(within(legacyCard).getByRole('form', { name: 'workbench.master_cell.form_label' })).getByLabelText(
+      'workbench.master_cell.value_label',
+    )
+
+    // 初期値は表示用の「道路距離 640m → 徒歩 8分」ではなく正本セルの生値。生値のない旧サーバーの表示値は初期値にしない
+    expect(walkInput).toHaveValue('640')
+    expect(walkInput).toHaveAttribute('inputmode', 'decimal')
+    expect(legacyInput).toHaveValue('')
+
+    // 対象シート・セル座標・入力ガイドを aria-describedby で関連付け、複数カードでもどのセルか一意に読み上げる
+    expect(walkInput).toHaveAccessibleDescription(/住戸価格!G5/)
+    expect(walkInput).toHaveAccessibleDescription(/workbench\.master_cell\.number_guide/)
+    expect(walkInput).toHaveAccessibleDescription(/workbench\.master_cell\.value_hint/)
+    expect(legacyInput).toHaveAccessibleDescription(/住戸価格!F9/)
+    expect(legacyInput).not.toHaveAccessibleDescription(/住戸価格!G5/)
+    expect(legacyInput).not.toHaveAccessibleDescription(/number_guide/)
+    expect(walkInput.getAttribute('aria-describedby')).not.toEqual(legacyInput.getAttribute('aria-describedby'))
+
+    // 未変更（前後の空白の違いだけを含む）のままは送信できない
+    const walkSubmit = within(walkForm).getByRole('button', { name: 'workbench.master_cell.submit' })
+    expect(walkSubmit).toBeDisabled()
+    expect(within(walkForm).getByText('workbench.master_cell.unchanged')).toBeInTheDocument()
+    expect(walkInput).toHaveAccessibleDescription(/workbench\.master_cell\.unchanged/)
+    fireEvent.change(walkInput, { target: { value: ' 640 ' } })
+    expect(walkSubmit).toBeDisabled()
+    fireEvent.submit(walkForm)
+
+    // 数値セルへ単位付きの値は送らない
+    fireEvent.change(walkInput, { target: { value: '8分' } })
+    expect(walkSubmit).toBeEnabled()
+    expect(within(walkForm).queryByText('workbench.master_cell.unchanged')).not.toBeInTheDocument()
+    fireEvent.click(walkSubmit)
+    expect(within(walkForm).getByRole('alert')).toHaveTextContent('workbench.master_cell.number_invalid')
+    expect(mockFetch.mock.calls.some((c) => (c[1] as RequestInit | undefined)?.method === 'PATCH')).toBe(false)
+
+    fireEvent.change(walkInput, { target: { value: '560' } })
+    fireEvent.click(walkSubmit)
+    await waitFor(() => expect(mockFetch.mock.calls.some((c) => (c[1] as RequestInit | undefined)?.method === 'PATCH')).toBe(true))
+    const patchCall = mockFetch.mock.calls.find((c) => (c[1] as RequestInit | undefined)?.method === 'PATCH')
+    expect(JSON.parse(String((patchCall?.[1] as RequestInit).body))).toMatchObject({
+      sheet_name: '住戸価格',
+      cell_ref: 'G5',
+      new_value: '560',
+    })
+  })
+
+  it('labels the 4IQ layers by what actually ran: local Excel, demo meeting note and e-Gov without Web IQ (B8)', async () => {
+    mockWorkbenchApi(PHASE3_DOMAINS, sampleReturning(REAL_ESTATE_CASE))
+
+    render(<ReviewWorkbench t={tJa} />)
+    const packSelect = await screen.findByRole('combobox', { name: translations.ja['workbench.domains.label'] })
+    await waitFor(() => expect(packSelect).toHaveValue('real_estate'))
+    fireEvent.click(screen.getByRole('button', { name: translations.ja['workbench.intake.try_sample_word'] }))
+    await screen.findByText('REV-001', findingIdQuery('REV-001'))
+
+    const bar = screen.getByRole('group', { name: translations.ja['workbench.iq_layer.group_label'] })
+    expect(within(bar).getAllByRole('button').map((button) => button.getAttribute('data-iq-label-key'))).toEqual([
+      'workbench.iq_layer.foundry_only',
+      'workbench.iq_layer.foundry_fabric_excel',
+      'workbench.iq_layer.foundry_fabric_work_demo',
+      'workbench.iq_layer.full_4iq',
+    ])
+    expect(bar).toHaveTextContent('② ＋正本台帳（Excel）')
+    expect(bar).toHaveTextContent('③ ＋会議メモ（デモ）')
+    expect(bar).toHaveTextContent('④ ＋現行法令（e-Gov）')
+    // 動いていない Fabric IQ・ライブ Work IQ・Web IQ を名乗らない
+    expect(bar).not.toHaveTextContent('全 4IQ')
+    expect(bar).not.toHaveTextContent('＋Fabric IQ')
+    expect(bar).not.toHaveTextContent('＋Work IQ')
+    expect(bar).not.toHaveTextContent('＋法令・Web IQ')
+    expect(screen.queryByText(/全 4IQ/)).not.toBeInTheDocument()
+  })
+
+  it('keeps the Web IQ intent across foundry_only and a page reload, but labels ④ only by what ran (B8 / R2-N3 / R2-N4)', async () => {
+    // ① だけの再審査では Web IQ を実行しないため、結果に Web IQ の根拠・送信クエリは残らない
+    const foundryOnlyCase = {
+      ...LIVE_4IQ_CASE,
+      revision: 3,
+      iq_layer_mode: 'foundry_only',
+      evidence_sources: [],
+      iq_layer_statuses: LIVE_4IQ_CASE.iq_layer_statuses.map((status) =>
+        status.layer === 'foundry_iq' ? status : { ...status, enabled: false, state: 'disabled', source: 'none', sent_queries: [] },
+      ),
+    }
+    const reviewBodies: Record<string, unknown>[] = []
+    mockWorkbenchApi(
+      PHASE3_DOMAINS,
+      sampleReturning(LIVE_4IQ_CASE, (url, init) => {
+        if (url.endsWith('/api/workbench/cases') && !init?.method) {
+          return new Response(
+            JSON.stringify({ cases: [{ ...CASE_LIST_ITEM, case_id: 'case-live', domain_id: 'real_estate', title: PROPERTY_TITLE }] }),
+            { status: 200 },
+          )
+        }
+        // 再読込後に開き直すと、サーバーは enable_web_iq を記録しておらず ① の結果だけを返す
+        if (url.endsWith('/api/workbench/cases/case-live') && !init?.method) {
+          return new Response(JSON.stringify({ case: foundryOnlyCase }), { status: 200 })
+        }
+        if (!url.endsWith('/api/workbench/cases/case-live/review') || init?.method !== 'POST') return undefined
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>
+        reviewBodies.push(body)
+        const next = body.iq_layer_mode === 'foundry_only' ? foundryOnlyCase : { ...LIVE_4IQ_CASE, revision: 4 }
+        return new Response(JSON.stringify({ case: next }), { status: 200 })
+      }),
+    )
+    const fourthLabelKey = (bar: HTMLElement) => within(bar).getAllByRole('button')[3].getAttribute('data-iq-label-key')
+
+    const { unmount } = render(<ReviewWorkbench t={t} />)
+    await waitForPacks()
+    loadSample()
+    await findFindingId('REV-001')
+
+    const bar = screen.getByRole('group', { name: 'workbench.iq_layer.group_label' })
+    expect(within(bar).getAllByRole('button').map((button) => button.getAttribute('data-iq-label-key'))).toEqual([
+      'workbench.iq_layer.foundry_only',
+      'workbench.iq_layer.foundry_fabric_live',
+      'workbench.iq_layer.foundry_fabric_work_live',
+      'workbench.iq_layer.full_4iq_web',
+    ])
+    expect(iqLayerButton(bar, 'full_4iq_web')).toHaveAttribute('title', 'workbench.iq_layer.full_4iq_web_hint')
+
+    // Web IQ で審査した案件は、Web IQ を使わない段へ切り替えても Web IQ を有効にする意図を黙って外さない
+    fireEvent.click(iqLayerButton(bar, 'foundry_only'))
+    await waitFor(() => expect(iqLayerButton(bar, 'foundry_only')).toHaveAttribute('aria-pressed', 'true'))
+    expect(reviewBodies[0]).toMatchObject({ iq_layer_mode: 'foundry_only', enable_web_iq: true })
+    // ただし ④ のラベルは実行実績どおり。① の結果には Web IQ の実行がないため「＋現行法令（e-Gov）」に戻す
+    expect(fourthLabelKey(bar)).toBe('workbench.iq_layer.full_4iq_web_idle')
+    expect(iqLayerButton(bar, 'full_4iq_web_idle')).toHaveAttribute('title', 'workbench.iq_layer.full_4iq_web_idle_hint')
+
+    // ページを再読込して案件を開き直しても、④ の再審査で Web IQ を引き継ぐ
+    unmount()
+    render(<ReviewWorkbench t={t} />)
+    await waitForPacks()
+    fireEvent.change(await screen.findByLabelText('workbench.recent.label'), { target: { value: 'case-live' } })
+    const reloadedBar = await screen.findByRole('group', { name: 'workbench.iq_layer.group_label' })
+    await waitFor(() => expect(iqLayerButton(reloadedBar, 'foundry_only')).toHaveAttribute('aria-pressed', 'true'))
+    expect(fourthLabelKey(reloadedBar)).toBe('workbench.iq_layer.full_4iq_web_idle')
+
+    fireEvent.click(iqLayerButton(reloadedBar, 'full_4iq_web_idle'))
+    await waitFor(() => expect(reviewBodies).toHaveLength(2))
+    expect(reviewBodies[1]).toMatchObject({ iq_layer_mode: 'full_4iq', enable_web_iq: true })
+    // Web IQ が実際に外部照会した結果を受け取ってから「＋法令・Web IQ」と表示する
+    await waitFor(() => expect(fourthLabelKey(reloadedBar)).toBe('workbench.iq_layer.full_4iq_web'))
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('workbench.iq_layer.announce'))
+  })
+
+  it('sends enable_web_iq only when Web IQ is enabled by the admin host, without claiming Web IQ ran (B8 / R2-N4)', async () => {
+    mockWorkbenchApi(PHASE3_DOMAINS, sampleReturning(REAL_ESTATE_CASE))
+
+    render(<ReviewWorkbench t={t} enableWebIq />)
+    await waitForPacks()
+    loadSample()
+    await findFindingId('REV-001')
+
+    expect(findJsonBody(SAMPLE_CASE_URL)).toEqual({ ...REAL_ESTATE_SAMPLE_BODY, enable_web_iq: true })
+    const bar = screen.getByRole('group', { name: 'workbench.iq_layer.group_label' })
+    // 有効にしても審査結果に Web IQ の外部照会の実績がなければ、④ は「＋現行法令（e-Gov）」に留める
+    expect(iqLayerButton(bar, 'full_4iq_web_idle')).toHaveAttribute('aria-pressed', 'true')
+    expect(within(bar).getAllByRole('button').map((button) => button.getAttribute('data-iq-label-key'))).not.toContain(
+      'workbench.iq_layer.full_4iq_web',
+    )
+  })
+
+  it('forwards a silently acquired Work IQ delegated token only on review requests (B8)', async () => {
+    vi.mocked(getDelegatedApiAuth).mockClear()
+    vi.mocked(getDelegatedApiAuth).mockImplementation(async (options) => ({
+      headers: {
+        Authorization: 'Bearer test-token',
+        ...(options?.includeWorkIqGraph ? { 'X-Work-IQ-Graph-Authorization': 'Bearer graph-token' } : {}),
+      },
+      status: 'ok',
+    }))
+    mockWorkbenchApi(
+      PHASE3_DOMAINS,
+      sampleReturning(REAL_ESTATE_CASE, (url, init) =>
+        url.endsWith('/api/workbench/cases/case-re/review') && init?.method === 'POST'
+          ? new Response(JSON.stringify({ case: { ...REAL_ESTATE_CASE, revision: 3, iq_layer_mode: 'foundry_only' } }), {
+              status: 200,
+            })
+          : undefined,
+      ),
+    )
+
+    try {
+      render(<ReviewWorkbench t={t} />)
+      await waitForPacks()
+      loadSample()
+      await findFindingId('REV-001')
+      fireEvent.click(iqLayerButton(screen.getByRole('group', { name: 'workbench.iq_layer.group_label' }), 'foundry_only'))
+      await waitFor(() => expect(findJsonBody('/api/workbench/cases/case-re/review')).toBeTruthy())
+
+      const headersOf = (suffix: string, method?: string) =>
+        (mockFetch.mock.calls.find(
+          (c) => String(c[0]).endsWith(suffix) && (method === undefined || (c[1] as RequestInit | undefined)?.method === method),
+        )?.[1] as RequestInit | undefined)?.headers as Record<string, string> | undefined
+      expect(headersOf(SAMPLE_CASE_URL, 'POST')).toMatchObject({
+        Authorization: 'Bearer test-token',
+        'X-Work-IQ-Graph-Authorization': 'Bearer graph-token',
+      })
+      expect(headersOf('/api/workbench/cases/case-re/review', 'POST')).toMatchObject({
+        'X-Work-IQ-Graph-Authorization': 'Bearer graph-token',
+      })
+      // 審査を実行しない要求（Pack 一覧）には Work IQ のトークンを付けない
+      expect(headersOf('/api/domains')).not.toHaveProperty('X-Work-IQ-Graph-Authorization')
+      // トークンは常に非対話で取得し、サインイン画面へ遷移させない
+      for (const call of vi.mocked(getDelegatedApiAuth).mock.calls) expect(call[0]?.interactive).toBe(false)
+    } finally {
+      vi.mocked(getDelegatedApiAuth).mockImplementation(async () => SIGNED_IN_AUTH)
+    }
+  })
+
+  it('discloses every query sent per 4IQ layer, including a zero-hit Foundry IQ search, without duplicates (N4)', async () => {
+    const foundryQuery = 'Azure AI Search regulations-index: 価格表示 おとり広告'
+    const egovQuery = 'e-Gov 法令 API v2: 327AC1000000176'
+    const zeroHitCase = {
+      ...REAL_ESTATE_CASE,
+      evidence_sources: REAL_ESTATE_CASE.evidence_sources.filter((src) => src.source !== 'foundry_iq'),
+      iq_layer_statuses: [
+        { layer: 'foundry_iq', label: 'Foundry IQ', enabled: true, state: 'fallback', source: 'foundry_iq', used_in_verdict: false, note: '一致 0 件', sent_queries: [foundryQuery] },
+        ...REAL_ESTATE_CASE.iq_layer_statuses.slice(1, 3),
+        { layer: 'web_iq', label: 'Web IQ', enabled: true, state: 'disclosed', source: 'web_iq', used_in_verdict: false, note: '', sent_queries: [egovQuery] },
+      ],
+    }
+    mockWorkbenchApi(PHASE3_DOMAINS, sampleReturning(zeroHitCase))
+
+    render(<ReviewWorkbench t={t} />)
+    await waitForPacks()
+    loadSample()
+    await findFindingId('REV-001')
+
+    const details = screen.getByText('workbench.sources.summary').closest('details') as HTMLDetailsElement
+    fireEvent.click(screen.getByText('workbench.sources.summary'))
+    const queries = within(details).getByRole('list', { name: 'workbench.sources.queries_title' })
+    const items = within(queries).getAllByRole('listitem')
+    expect(items).toHaveLength(2)
+    expect(items[0]).toHaveTextContent(egovQuery)
+    expect(items[1]).toHaveTextContent('Foundry IQ')
+    expect(items[1]).toHaveTextContent(foundryQuery)
+    expect(within(details).queryByText('workbench.sources.queries_none')).not.toBeInTheDocument()
+  })
+
+  it('labels a Work IQ query that ran but matched nothing as queried (no matches), not as unused (R4-N2)', async () => {
+    const workIqQuery = 'Work IQ（Microsoft Graph Copilot Chat）: 物件 P-001 パークテラス中原 について…'
+    const workIqRecord = {
+      source: 'work_iq',
+      state: 'fallback',
+      title: 'Work IQ（関連する会議メモ・メールなし）',
+      excerpt: 'Microsoft 365（会議メモ・メール・Teams）を照会しましたが、対象案件に該当する合意メモは見つかりませんでした',
+      used_in_verdict: false,
+      sent_queries: [workIqQuery],
+    }
+    const statusFor = (state: string) => ({
+      layer: 'work_iq',
+      label: 'Work IQ',
+      enabled: true,
+      state,
+      source: state === 'no_match' ? 'work_iq' : 'none',
+      used_in_verdict: false,
+      note: '',
+      sent_queries: [workIqQuery],
+    })
+    const caseFor = (state: string) => ({
+      ...REAL_ESTATE_CASE,
+      meeting_context_text: '',
+      evidence_sources: [...REAL_ESTATE_CASE.evidence_sources.filter((src) => src.source !== 'work_iq_demo_note'), workIqRecord],
+      iq_layer_statuses: REAL_ESTATE_CASE.iq_layer_statuses.map((status) => (status.layer === 'work_iq' ? statusFor(state) : status)),
+    })
+
+    for (const [state, expected, unexpected] of [
+      ['no_match', 'workbench.evidence.work_iq_no_match', 'workbench.evidence.work_iq_unused'],
+      ['unavailable', 'workbench.evidence.work_iq_unused', 'workbench.evidence.work_iq_no_match'],
+    ] as const) {
+      mockFetch.mockReset()
+      mockWorkbenchApi(PHASE3_DOMAINS, sampleReturning(caseFor(state)))
+      const { unmount } = render(<ReviewWorkbench t={t} />)
+      await waitForPacks()
+      loadSample()
+      await findFindingId('REV-001')
+
+      const details = screen.getByText('workbench.sources.summary').closest('details') as HTMLDetailsElement
+      fireEvent.click(screen.getByText('workbench.sources.summary'))
+      const queries = within(details).getByRole('list', { name: 'workbench.sources.queries_title' })
+      const workIqItem = within(queries)
+        .getAllByRole('listitem')
+        .find((item) => item.textContent?.includes(workIqQuery)) as HTMLElement
+      expect(workIqItem).toHaveTextContent(expected)
+      expect(workIqItem).not.toHaveTextContent(unexpected)
+      const chip = within(screen.getByRole('list', { name: 'workbench.evidence.sources_label' }))
+        .getByText('Work IQ（関連する会議メモ・メールなし）')
+        .closest('li')
+      expect(chip).toHaveTextContent(expected)
+      unmount()
+    }
+  })
+
+  it('labels each ledger finding by its real source: Fabric IQ (structured) vs local ledger Excel (N6)', async () => {
+    mockWorkbenchApi(PHASE3_DOMAINS, sampleReturning(LIVE_4IQ_CASE))
+
+    render(<ReviewWorkbench t={t} />)
+    await waitForPacks()
+    loadSample()
+    await findFindingId('REV-001')
+
+    expect(findingCard('REV-001')).toHaveTextContent('workbench.evidence.fabric_iq_master')
+    expect(findingCard('REV-001')).not.toHaveTextContent('workbench.evidence.master_data')
+    expect(findingCard('REV-002')).toHaveTextContent('workbench.evidence.master_data')
+    expect(findingCard('REV-002')).not.toHaveTextContent('workbench.evidence.fabric_iq_master')
+    // Fabric IQ の構造化正本はライブ編集の対象にしない
+    expect(screen.queryByRole('button', { name: 'workbench.master_cell.open' })).not.toBeInTheDocument()
+  })
+
+  it('re-sorts a rejected finding into 参考 without renumbering and clears the Work IQ hold badge (N8)', async () => {
+    let current = REAL_ESTATE_CASE
+    const reject = (findingId: string, staleBucket?: string) => {
+      current = {
+        ...current,
+        revision: current.revision + 1,
+        findings: current.findings.map((finding) =>
+          finding.finding_id === findingId
+            ? { ...finding, decision: 'rejected', decision_bucket: staleBucket ?? 'reference' }
+            : finding,
+        ),
+      }
+      return new Response(JSON.stringify({ case: current }), { status: 200 })
+    }
+    mockWorkbenchApi(
+      PHASE3_DOMAINS,
+      sampleReturning(REAL_ESTATE_CASE, (url, init) => {
+        if (init?.method === undefined || init.method === 'GET') return undefined
+        if (url.endsWith('/findings/REV-001')) return reject('REV-001')
+        // 古いサーバーが却下後も要確認のバケットを返しても「参考」として扱う
+        if (url.endsWith('/findings/REV-003')) return reject('REV-003', 'needs_review')
+        return undefined
+      }),
+    )
+
+    render(<ReviewWorkbench t={t} />)
+    await waitForPacks()
+    loadSample()
+    await findFindingId('REV-001')
+    expect(renderedFindingOrder()).toEqual(['REV-001', 'REV-002', 'REV-003', 'REV-004'])
+    expect(within(findingCard('REV-003')).getByText('workbench.decision_bucket.work_iq_hold')).toBeInTheDocument()
+
+    fireEvent.click(within(findingCard('REV-001')).getByRole('button', { name: 'workbench.decision.reject' }))
+    await waitFor(() => expect(renderedFindingOrder()).toEqual(['REV-002', 'REV-003', 'REV-001', 'REV-004']))
+    expect(findingCard('REV-001')).toHaveAttribute('data-decision-bucket', 'reference')
+
+    fireEvent.click(within(findingCard('REV-003')).getByRole('button', { name: 'workbench.decision.reject' }))
+    await waitFor(() => expect(renderedFindingOrder()).toEqual(['REV-002', 'REV-001', 'REV-003', 'REV-004']))
+    const workIqCard = findingCard('REV-003')
+    expect(workIqCard).toHaveAttribute('data-decision-bucket', 'reference')
+    expect(within(workIqCard).getByText('workbench.decision_bucket.work_iq_hold_rejected')).toBeInTheDocument()
+    expect(within(workIqCard).queryByText('workbench.decision_bucket.work_iq_hold')).not.toBeInTheDocument()
+    const filters = screen.getByRole('group', { name: 'workbench.filter.group_label' })
+    expect(within(filters).getByRole('button', { name: 'workbench.decision_bucket.reference3' })).toBeInTheDocument()
+    expect(within(filters).getByRole('button', { name: 'workbench.decision_bucket.block_publish1' })).toBeInTheDocument()
+  })
+})
+
+describe('ReviewWorkbench rubber-duck Round 2 fixes', () => {
+  beforeEach(() => {
+    mockFetch.mockReset()
+  })
+
+  it('forwards the silently acquired Work IQ delegated token when a typed draft is created and reviewed at once (R2-B7)', async () => {
+    vi.mocked(getDelegatedApiAuth).mockClear()
+    vi.mocked(getDelegatedApiAuth).mockImplementation(async (options) => ({
+      headers: {
+        Authorization: 'Bearer test-token',
+        ...(options?.includeWorkIqGraph ? { 'X-Work-IQ-Graph-Authorization': 'Bearer graph-token' } : {}),
+      },
+      status: 'ok',
+    }))
+    mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) =>
+      url.endsWith('/api/workbench/cases') && init?.method === 'POST'
+        ? new Response(JSON.stringify({ case: SAMPLE_CASE }), { status: 201 })
+        : undefined,
+    )
+
+    try {
+      render(<ReviewWorkbench t={t} />)
+      await waitForPacks()
+      fireEvent.change(screen.getByLabelText('workbench.document.label'), { target: { value: '自社の提案原稿' } })
+      fireEvent.click(screen.getByRole('button', { name: 'workbench.action.run_review' }))
+      await waitFor(() => expect(findJsonBody('/api/workbench/cases')).toBeTruthy())
+
+      expect(findJsonBody('/api/workbench/cases')).toMatchObject({ auto_review: true, document: '自社の提案原稿' })
+      const createCall = mockFetch.mock.calls.find(
+        (c) => String(c[0]).endsWith('/api/workbench/cases') && (c[1] as RequestInit | undefined)?.method === 'POST',
+      )
+      expect((createCall?.[1] as RequestInit).headers).toMatchObject({
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer test-token',
+        'X-Work-IQ-Graph-Authorization': 'Bearer graph-token',
+      })
+      expect(vi.mocked(getDelegatedApiAuth)).toHaveBeenCalledWith(
+        expect.objectContaining({ interactive: false, includeWorkIqGraph: true }),
+      )
+      // トークンは常に非対話で取得し、サインイン画面へ遷移させない
+      for (const call of vi.mocked(getDelegatedApiAuth).mock.calls) expect(call[0]?.interactive).toBe(false)
+    } finally {
+      vi.mocked(getDelegatedApiAuth).mockImplementation(async () => SIGNED_IN_AUTH)
+    }
+  })
+
+  it('locks live editing of percent-formatted ledger cells and points to Excel instead (R2-B6)', async () => {
+    const percentCitation = {
+      ...PRICE_CITATION,
+      cell_ref: 'J2',
+      field_name: '手付金割合',
+      expected_value: '5%',
+      observed_value: '10%',
+      raw_cell_value: '0.05',
+      cell_kind: 'percent',
+    }
+    const percentCase = {
+      ...REAL_ESTATE_CASE,
+      findings: [{ ...REAL_ESTATE_CASE.findings[0], master_citation: percentCitation }, ...REAL_ESTATE_CASE.findings.slice(1)],
+    }
+    mockWorkbenchApi(PHASE3_DOMAINS, sampleReturning(percentCase))
+
+    render(<ReviewWorkbench t={t} />)
+    await waitForPacks()
+    loadSample()
+    await findFindingId('REV-001')
+
+    // 内部値 0.05 のセルへ「5」と書き込んで 500% にする事故を防ぐため、編集ボタンを無効にして Excel 側での編集を案内する
+    const percentCard = findingCard('REV-001')
+    const lockedButton = within(percentCard).getByRole('button', { name: 'workbench.master_cell.open' })
+    expect(lockedButton).toBeDisabled()
+    expect(lockedButton).toHaveAccessibleDescription('workbench.master_cell.percent_locked')
+    expect(within(percentCard).getByText('workbench.master_cell.percent_locked')).toBeInTheDocument()
+    fireEvent.click(lockedButton)
+    expect(within(percentCard).queryByRole('form', { name: 'workbench.master_cell.form_label' })).not.toBeInTheDocument()
+
+    // パーセント書式でない正本セルは従来どおり書き換えられる
+    const textCard = findingCard('REV-002')
+    expect(within(textCard).getByRole('button', { name: 'workbench.master_cell.open' })).toBeEnabled()
+    expect(within(textCard).queryByText('workbench.master_cell.percent_locked')).not.toBeInTheDocument()
+    expect(mockFetch.mock.calls.some((c) => (c[1] as RequestInit | undefined)?.method === 'PATCH')).toBe(false)
   })
 })

@@ -23,7 +23,7 @@ import logging
 import posixpath
 import re
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -329,13 +329,55 @@ class _PatchTarget:
 _DOCX_RUN_TEXT_XPATH = "w:br | w:cr | w:noBreakHyphen | w:ptab | w:t | w:tab"
 
 
+DocxGridSlotKind = Literal["origin", "span", "vmerge", "before"]
+
+
+@dataclass(frozen=True, slots=True)
+class DocxGridSlot:
+    """Word 表の 1 行の論理グリッドの 1 列（`gridSpan`・`vMerge` を展開した列位置）。
+
+    - origin: この行に属する物理セル（`w:tc`）の先頭列（テキストを出力し、書き換え対象にする唯一の位置）
+    - span: 横結合（`w:gridSpan`）の 2 列目以降（空セルとして列位置だけを保つ）
+    - vmerge: 縦結合の継続セル（`w:vMerge` が restart 以外）。上段の起点セルのテキストを継承して表示し、物理セルは上段の
+      1 つだけのため、複数の論理行が共有する物理セルとして書き換え時に衝突判定する（全行が同じ置換の場合だけ 1 回書き込む）
+    - before: 行頭の空きグリッド（`w:gridBefore`）
+    """
+
+    cell: Any | None
+    kind: DocxGridSlotKind
+
+
+def iter_docx_logical_cells(row: Any) -> list[DocxGridSlot]:
+    """Word 表の 1 行を論理グリッドの列順（`w:gridBefore`・`w:gridSpan`・`w:vMerge` を展開）に返す。
+
+    2 段見出しの表（1 段目: 物件ID・住戸番号を縦結合、販売条件を 2 列に横結合 / 2 段目: 販売価格・販売状況）でも
+    全行の列位置がそろうため、列見出しとデータ行のセルの対応がずれない（`_extract_docx_text` と `_DocxSession` の
+    共通の走査規則）。物理セルの重複を除くのは書き換え時だけで、列の抽出では列位置を決して詰めない。
+    1 行全体を 1 つの物理セルが横結合している行（結合タイトル行）は、列位置の対応がないため 1 セルとして返す。
+    """
+    slots: list[DocxGridSlot] = [DocxGridSlot(None, "before") for _ in range(int(getattr(row, "grid_cols_before", 0) or 0))]
+    seen: list[Any] = []
+    for cell in row.cells:
+        tc = cell._tc
+        if any(tc is prior for prior in seen):
+            slots.append(DocxGridSlot(cell, "span"))
+            continue
+        seen.append(tc)
+        owned = tc.getparent() is row._tr and tc.vMerge != "continue"
+        slots.append(DocxGridSlot(cell, "origin" if owned else "vmerge"))
+    if len(seen) == 1 and not any(slot.kind in {"before", "vmerge"} for slot in slots):
+        return [slots[0]]
+    return slots
+
+
 def iter_docx_physical_cells(row: Any) -> list[Any]:
-    """Word 表の 1 行から物理セル（`w:tc`）を 1 回ずつ返す（`_extract_docx_text` と共通の走査規則）。
+    """Word 表の 1 行から物理セル（`w:tc`）を 1 回ずつ返す（論理グリッド導入前に作成した案件原文の再現用）。
 
     python-docx の `row.cells` は横結合（gridSpan）のセルを同一 `_tc` でグリッド列数ぶん繰り返し、
     縦結合の継続セル（`vMerge` が restart 以外）では上段の起点セルを返すため、そのまま連結すると
     結合セルのテキストが論理グリッド位置ごとに重複出現する。同一行で既出の `_tc` と、この行に属さない
     （＝縦結合継続として上段から解決された）`_tc` を除外し、物理セル単位で 1 回だけ出力する。
+    現行の抽出は列位置を保つ `iter_docx_logical_cells` を使う（この関数は列を詰めるため列見出しとずれる）。
     """
     seen: list[Any] = []
     cells: list[Any] = []
@@ -1209,6 +1251,8 @@ class _OfficeSession:
     def __init__(self) -> None:
         self.targets: list[_PatchTarget] = []
         self.lines: list[list[_PChar]] = []
+        # 複数の論理的なデータ行が共有する物理要素（縦結合した Word の w:tc の段落）: パッチ対象 → 共有する論理行の数
+        self.shared_targets: dict[int, int] = {}
 
     def _add_target(self, target: _PatchTarget) -> int:
         self.targets.append(target)
@@ -1265,24 +1309,42 @@ class _DocxDocumentSession(_OfficeSession):
 class _DocxSession(_DocxDocumentSession):
     """`_extract_docx_text` と同じ本文順（段落 → 表 `[表 N]` + 行 → 補助領域）で再構築する。
 
-    `dedupe_merged_cells=False` は結合セルを論理グリッド位置ごとに重複出力していた旧抽出器の再現で、
-    旧形式で作成済みの案件原文と行を対応付けるためだけに使う（重複出現は別名参照として衝突判定する）。
+    `cell_mode` は表の行の走査規則:
+    - "logical"（現行）: `iter_docx_logical_cells` の論理グリッド（横結合の 2 列目以降は空セル、縦結合の継続セルは
+      上段の起点セルのテキストを継承）。継続セルの文字も起点セル（同じ物理セル `w:tc`）の書き込み先を指すため、
+      複数の論理行に表示される同じ物理セルへの書き込みは共有セルとして衝突判定する（1 行だけの修正で他の行の値を
+      黙って書き換えない）
+    - "physical": 物理セル単位で 1 回だけ出力していた抽出器（論理グリッド導入前に作成した案件原文の再現）
+    - "legacy": 結合セルを論理グリッド位置ごとに重複出力していた旧抽出器の再現で、旧形式で作成済みの案件原文と行を
+      対応付けるためだけに使う（重複出現は別名参照として衝突判定する）
+    `dedupe_merged_cells=False` は "legacy" の別名（互換用）。
     `include_supplementary=True` はヘッダー・フッター・脚注・テキストボックスを本文の後ろへ追記する現行抽出器の
     再現で、補助領域の行は書き込み先を持たない（採用指摘は unmapped として手動対応を明示する）。
+    走査規則によらず、縦結合で複数の論理行が共有する物理セル（`w:tc`）の段落は `shared_targets` に記録する。
     """
 
-    def __init__(self, raw: bytes, *, dedupe_merged_cells: bool = True, include_supplementary: bool = True) -> None:
+    def __init__(
+        self,
+        raw: bytes,
+        *,
+        dedupe_merged_cells: bool = True,
+        include_supplementary: bool = True,
+        cell_mode: Literal["logical", "physical", "legacy"] | None = None,
+    ) -> None:
         from docx import Document
         from docx.table import Table
         from docx.text.paragraph import Paragraph
 
         super().__init__(Document(io.BytesIO(raw)))
+        mode = cell_mode or ("logical" if dedupe_merged_cells else "legacy")
         self._paragraph_index: dict[Any, int] = {}
         extractor_lines: list[list[_PChar]] = []
         table_count = 0
+        # 物理セル（w:tc）→ そのセルを表示する論理行（表の通し番号, 行番号）
+        cell_rows: dict[Any, set[tuple[int, int]]] = {}
         body = self._doc.element.body
         if body is not None:
-            for child in body.iterchildren():
+            for table_seq, child in enumerate(body.iterchildren()):
                 tag = child.tag.rsplit("}", 1)[-1]
                 if tag == "p":
                     chars = _pstrip(self._paragraph_chars(Paragraph(child, self._doc)))
@@ -1291,9 +1353,11 @@ class _DocxSession(_DocxDocumentSession):
                 elif tag == "tbl":
                     table = Table(child, self._doc)
                     table_rows: list[list[_PChar]] = []
-                    for row in table.rows:
-                        row_cells = iter_docx_physical_cells(row) if dedupe_merged_cells else list(row.cells)
-                        cells = [self._cell_chars(cell) for cell in row_cells]
+                    for row_idx, row in enumerate(table.rows):
+                        cells = self._row_cells(row, mode)
+                        for slot in iter_docx_logical_cells(row):
+                            if slot.kind in {"origin", "vmerge"} and slot.cell is not None:
+                                cell_rows.setdefault(slot.cell._tc, set()).add((table_seq, row_idx))
                         if any(cells):
                             table_rows.append(_pjoin(cells, " | "))
                     if table_rows:
@@ -1303,6 +1367,28 @@ class _DocxSession(_DocxDocumentSession):
         if include_supplementary:
             extractor_lines.extend(_pchars(line, None) for line in docx_supplementary_lines(raw))
         self.lines = _psplitlines(_normalize_like_case(_pjoin(extractor_lines, "\n")))
+        for tc, rows in cell_rows.items():
+            if len(rows) < 2:
+                continue
+            for p_elem in tc.iterchildren(_w("p")):
+                index = self._paragraph_index.get(p_elem)
+                if index is not None:
+                    self.shared_targets[index] = len(rows)
+
+    def _row_cells(self, row: Any, mode: str) -> list[list[_PChar]]:
+        """表の 1 行のセル文字列（provenance 付き）を走査規則ごとに返す。"""
+        if mode == "legacy":
+            return [self._cell_chars(cell) for cell in row.cells]
+        if mode == "physical":
+            return [self._cell_chars(cell) for cell in iter_docx_physical_cells(row)]
+        cells: list[list[_PChar]] = []
+        for slot in iter_docx_logical_cells(row):
+            if slot.kind in {"origin", "vmerge"}:
+                # 縦結合の継続セルは上段の起点セル（同じ物理セル）のテキストと書き込み先をそのまま継承する
+                cells.append(self._cell_chars(slot.cell))
+            else:
+                cells.append([])
+        return cells
 
     def _paragraph_chars(self, paragraph: Any) -> list[_PChar]:
         text = paragraph.text
@@ -1471,9 +1557,142 @@ class _PptxSession(_OfficeSession):
         return buffer.getvalue()
 
 
+def xlsx_row_columns(rows: list[list[str]]) -> list[tuple[int, ...]]:
+    """Excel シートの各行で抽出するセルの列番号（0 始まり。`_extract_xlsx_text` と書式保持パッチの再構築で共通の列の投影）。
+
+    `rows` は走査した各行のセルの文字列（前後の空白を除いた値。空セルは空文字）。空行は空タプル（抽出しない。空行の後に
+    新しい表の列見出し行が続く場合だけ `xlsx_table_break_rows` で空行を 1 行残す）。
+    空行で区切った連続行のうち、2 セル以上が埋まった最初の行から最後の行までを表のブロックとし、ブロック内の各行はブロックの
+    最も左から最も右の埋まった列まで、空セルも含めて全列を返す（空欄の備考・途中の空セルで列がずれない。表の上のタイトル行・
+    下の注記行は埋まったセルだけ）。
+
+    - 表の列見出し行の直前（空行なし）に続く項目と値の組の行（`物件ID | P-001`・`物件名 | パークテラス中原`）は表のブロックに
+      含めず（後ろの表の列数へ広げない）、列見出し行から表のブロックを始める
+    - 表のブロックの後ろの空行の後に、列見出し行・項目と値の組の行ではない 2 セル以上の行が表の列の範囲内で続く場合は、
+      表の途中の空行とみなして同じ列の範囲を引き継ぐ（空行の後の `704 | 販売中 |` の空の備考を詰めない）
+    行の種類の判定は原稿の表の構造化（`workbench_master_reconcile.parse_document_tables`）と同じ規則を使う（列見出し行は
+    `is_table_header_row` の列見出しの語の完全一致。備考「QRコードで予約」の英字住戸の行は部分一致だけのため列見出し行にしない）。
+    """
+    # 循環 import を避けるため実行時に読み込む（workbench_master_reconcile → workbench → workbench_office_patch）
+    from src.workbench_master_reconcile import is_key_value_row, is_table_header_row
+
+    filled = [tuple(col for col, text in enumerate(row) if text) for row in rows]
+    values = [[text for text in row if text] for row in rows]
+    layout = list(filled)
+    active: tuple[int, int] | None = None
+    index = 0
+    while index < len(filled):
+        if not filled[index]:
+            index += 1
+            continue
+        run_end = index
+        while run_end < len(filled) and filled[run_end]:
+            run_end += 1
+        headers = {row for row in range(index, run_end) if is_table_header_row(values[row])}
+        key_values = {row for row in range(index, run_end) if is_key_value_row(values[row])}
+        pieces: list[range] = []
+        piece_start = row = index
+        while row < run_end:
+            if row not in key_values:
+                row += 1
+                continue
+            block_end = row
+            while block_end < run_end and block_end in key_values:
+                block_end += 1
+            if block_end < run_end and block_end in headers:
+                pieces.append(range(piece_start, row))
+                piece_start = block_end
+            row = block_end
+        pieces.append(range(piece_start, run_end))
+        active_next: tuple[int, int] | None = None
+        for piece in pieces:
+            multi = [row for row in piece if len(filled[row]) >= 2]
+            if not multi:
+                active_next = None
+                continue
+            block = range(multi[0], multi[-1] + 1)
+            left = min(filled[row][0] for row in block)
+            right = max(filled[row][-1] for row in block)
+            continues_table = (
+                active is not None
+                and multi[0] == index
+                and index not in headers
+                and index not in key_values
+                and active[0] <= left
+                and right <= active[1]
+            )
+            if continues_table and active is not None:
+                left, right = active
+            for row in block:
+                layout[row] = tuple(range(left, right + 1))
+            active_next = (left, right) if block[-1] == run_end - 1 else None
+        active = active_next
+        index = run_end
+    return layout
+
+
+def xlsx_table_break_rows(rows: list[list[str]]) -> frozenset[int]:
+    """空行の後で新しい表のブロックが始まる行の位置（0 始まり。`_extract_xlsx_text` と書式保持パッチの再構築で共通）。
+
+    空行の後の最初の行が列見出し行（`住戸番号 | 備考 | 販売状況`）か、列見出し行の直前に続く項目と値の組の行
+    （`物件ID | P-002`）の場合だけ、抽出テキストでその行の前に空行を 1 行残して前の表と区切る（空行を落とすと新しい表の
+    列見出し行が前の表のデータ行として読まれ、列の並びが違う表のおとり広告を見逃す）。シートの最初のブロックと、表の途中の
+    空行の後のデータ行（`704 | 販売中 |`・見出し語の部分一致だけの `A | 販売中 | QRコードで予約`）の前には残さない（空行で
+    区切った別の表のない原稿の抽出テキストは変えない）。列見出し行は原稿の表の構造化と同じ `is_table_header_row` で判定する。
+    """
+    # 循環 import を避けるため実行時に読み込む（workbench_master_reconcile → workbench → workbench_office_patch）
+    from src.workbench_master_reconcile import is_key_value_row, is_table_header_row
+
+    values = [[text for text in row if text] for row in rows]
+    breaks: set[int] = set()
+    seen_content = False
+    index = 0
+    while index < len(values):
+        if not values[index]:
+            index += 1
+            continue
+        if seen_content and not values[index - 1]:
+            cursor = index
+            while cursor < len(values) and values[cursor] and is_key_value_row(values[cursor]):
+                cursor += 1
+            if cursor < len(values) and is_table_header_row(values[cursor]):
+                breaks.add(index)
+        seen_content = True
+        while index < len(values) and values[index]:
+            index += 1
+    return frozenset(breaks)
+
+
+def _legacy_xlsx_row_columns(filled: list[tuple[int, ...]]) -> list[tuple[int, ...]]:
+    """項目と値の組の行・表の途中の空行を区別していなかった旧抽出形式の列の投影（保存済みの案件の原文との対応付けに使う）。"""
+    layout = list(filled)
+    index = 0
+    while index < len(filled):
+        if not filled[index]:
+            index += 1
+            continue
+        run_end = index
+        while run_end < len(filled) and filled[run_end]:
+            run_end += 1
+        multi = [row for row in range(index, run_end) if len(filled[row]) >= 2]
+        if multi:
+            block = range(multi[0], multi[-1] + 1)
+            left = min(filled[row][0] for row in block)
+            right = max(filled[row][-1] for row in block)
+            for row in block:
+                layout[row] = tuple(range(left, right + 1))
+        index = run_end
+    return layout
+
+
 class _XlsxSession(_OfficeSession):
-    """`_extract_xlsx_text` と同じ読み取り（read_only + data_only）で行を再構築し、
-    書き込みは OOXML パッケージを直接局所編集して数式・キャッシュ値・書式・結合・図形・グラフを保持する。"""
+    """`_extract_xlsx_text` と同じ読み取り（read_only + data_only）・同じ列の投影（`xlsx_row_columns`）・同じ表の区切りの空行
+    （`xlsx_table_break_rows`）で行を再構築し、書き込みは OOXML パッケージを直接局所編集して数式・キャッシュ値・書式・結合・
+    図形・グラフを保持する。
+
+    空行の後の新しい表の前に区切りの空行を残していなかった旧抽出形式の案件、表の空セルを詰めて抽出していた旧抽出形式の案件と、
+    項目と値の組の行・表の途中の空行を区別せずに列を投影していた旧抽出形式の案件のために、同じパッチ対象を指す旧形式の再構築
+    （`unseparated_lines` / `previous_lines` / `compact_lines`）も保持する。"""
 
     ext = ".xlsx"
 
@@ -1484,13 +1703,21 @@ class _XlsxSession(_OfficeSession):
         self._package = _XlsxPackage(raw)
         view = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
         try:
-            extractor_lines = self._mirror_extract(view)
+            aligned, unseparated, previous, compact = self._mirror_extract(view)
         finally:
             view.close()
-        self.lines = _psplitlines(_normalize_like_case(_pstrip(_pjoin(extractor_lines, "\n"))))
+        self.lines = _psplitlines(_normalize_like_case(_pstrip(_pjoin(aligned, "\n"))))
+        self.unseparated_lines = _psplitlines(_normalize_like_case(_pstrip(_pjoin(unseparated, "\n"))))
+        self.previous_lines = _psplitlines(_normalize_like_case(_pstrip(_pjoin(previous, "\n"))))
+        self.compact_lines = _psplitlines(_normalize_like_case(_pstrip(_pjoin(compact, "\n"))))
 
-    def _mirror_extract(self, view: Any) -> list[list[_PChar]]:
-        lines: list[list[_PChar]] = []
+    def _mirror_extract(
+        self, view: Any
+    ) -> tuple[list[list[_PChar]], list[list[_PChar]], list[list[_PChar]], list[list[_PChar]]]:
+        aligned: list[list[_PChar]] = []
+        unseparated: list[list[_PChar]] = []
+        previous: list[list[_PChar]] = []
+        compact: list[list[_PChar]] = []
         total_visited_cells = 0
         for sheet_name in view.sheetnames:
             ws = view[sheet_name]
@@ -1501,7 +1728,7 @@ class _XlsxSession(_OfficeSession):
             if decl_rows * decl_cols > MAX_EXCEL_TOTAL_CELLS:
                 raise ValueError(f"シート「{sheet_name}」のセル総数が安全上限を超えています。")
 
-            sheet_lines: list[list[_PChar]] = []
+            sheet_rows: list[list[list[_PChar]]] = []
             nonempty_rows = 0
             for row_offset, row in enumerate(ws.iter_rows(values_only=True)):
                 if row_offset + 1 > MAX_EXCEL_SCAN_ROWS:
@@ -1513,26 +1740,42 @@ class _XlsxSession(_OfficeSession):
                     raise ValueError("ワークブックの総セル走査数が安全上限を超えています。")
                 cells: list[list[_PChar]] = []
                 for col_offset, value in enumerate(row):
-                    if value is None:
-                        continue
-                    display = str(value)
+                    display = "" if value is None else str(value)
                     if not display.strip():
+                        cells.append([])
                         continue
                     # iter_rows() は A1 起点で行・列を欠番なく返すため、位置から座標を復元できる
                     index = self._add_target(
                         _XlsxCellTarget(self._package, sheet_name, row_offset + 1, col_offset + 1, display)
                     )
                     cells.append(_pstrip(_pchars(display, index)))
-                if cells:
+                if any(cells):
                     nonempty_rows += 1
                     if nonempty_rows > MAX_EXCEL_ROWS_PER_SHEET:
                         raise ValueError(f"シート「{sheet_name}」の有効行数が上限を超えています。")
-                    sheet_lines.append(_pjoin(cells, " | "))
-            if sheet_lines:
-                lines.append(_pchars(f"## [シート: {sheet_name}]", None))
-                lines.extend(sheet_lines)
-                lines.append([])
-        return lines
+                sheet_rows.append(cells)
+            filled = [tuple(col for col, chars in enumerate(cells) if chars) for cells in sheet_rows]
+            texts = [[_ptext(chars) for chars in cells] for cells in sheet_rows]
+            current = xlsx_row_columns(texts)
+            no_breaks: frozenset[int] = frozenset()
+            for lines, layout, breaks in (
+                (aligned, current, xlsx_table_break_rows(texts)),
+                (unseparated, current, no_breaks),
+                (previous, _legacy_xlsx_row_columns(filled), no_breaks),
+                (compact, filled, no_breaks),
+            ):
+                sheet_lines: list[list[_PChar]] = []
+                for row_index, (cells, columns) in enumerate(zip(sheet_rows, layout, strict=True)):
+                    if not columns:
+                        continue
+                    if row_index in breaks:
+                        sheet_lines.append([])
+                    sheet_lines.append(_pjoin([cells[col] if col < len(cells) else [] for col in columns], " | "))
+                if sheet_lines:
+                    lines.append(_pchars(f"## [シート: {sheet_name}]", None))
+                    lines.extend(sheet_lines)
+                    lines.append([])
+        return aligned, unseparated, previous, compact
 
     def append_notes(self, notes: list[tuple[str, str]]) -> int:
         self._package.add_notes_sheet(XLSX_NOTES_SHEET_TITLE, notes)
@@ -1575,6 +1818,12 @@ class _PlannedEdit:
     op_start: int
     op_end: int
     text: str
+    # 同じ物理セルを共有する他の論理行で、まったく同じ置換を採用した指摘（1 回の書き込みで同時に反映済みとして報告する）
+    co_finding_ids: tuple[str, ...] = ()
+
+    @property
+    def finding_ids(self) -> list[str]:
+        return [self.finding_id, *self.co_finding_ids]
 
 
 def _resolve_target_span(line_chars: list[_PChar], start: int, end: int) -> tuple[int, int, int] | None:
@@ -1651,6 +1900,31 @@ def _is_aliased_rendering(counts: dict[tuple[int, int], int], target: int, start
     return any(counts.get((target, offset), 0) > 1 for offset in offsets)
 
 
+def _merge_shared_cell_edits(
+    items: list[tuple[int, _PlannedEdit]], row_count: int, render_counts: dict[tuple[int, int], int], target_index: int
+) -> list[_PlannedEdit] | None:
+    """複数の論理行が共有する物理セル（縦結合した w:tc）への編集を、全行が同じ置換の場合だけ 1 回の書き込みにまとめる。
+
+    物理セル内の同じ文字範囲ごとに、共有する論理行の数（かつ再構築テキスト上の表示回数）だけの異なる行から同じ置換
+    （削除範囲・挿入文字列）の採用指摘がそろっている場合だけ 1 件の編集にまとめる（他の行の指摘は `co_finding_ids`）。
+    1 行でも欠ける・置換が異なる場合は None（共有セルの衝突。物理セルを書き換えない）を返す。
+    """
+    by_claim: dict[tuple[int, int], list[tuple[int, _PlannedEdit]]] = {}
+    for line_no, edit in items:
+        by_claim.setdefault((edit.claim_start, edit.claim_end), []).append((line_no, edit))
+    merged: list[_PlannedEdit] = []
+    for (claim_start, claim_end), group in by_claim.items():
+        offsets = range(claim_start, claim_end) if claim_start < claim_end else (claim_start - 1, claim_start)
+        rendered = max((render_counts.get((target_index, offset), 0) for offset in offsets), default=0)
+        operations = {(edit.op_start, edit.op_end, edit.text) for _line_no, edit in group}
+        lines = {line_no for line_no, _edit in group}
+        if len(operations) != 1 or len(lines) != len(group) or len(lines) < max(row_count, rendered):
+            return None
+        first = group[0][1]
+        merged.append(replace(first, co_finding_ids=tuple(edit.finding_id for _line_no, edit in group[1:])))
+    return merged
+
+
 @dataclass(slots=True)
 class _PatchPlan:
     """採用指摘を原本要素へ対応付けた適用計画（衝突・数式・対応付け不能は適用前に確定）。
@@ -1708,6 +1982,9 @@ def _plan_patch(
             doc_level.append(finding)
 
     render_counts = _render_counts(session) if aligned else {}
+    shared_targets = session.shared_targets if aligned else {}
+    # 複数の論理行が共有する物理セル（縦結合）への編集: パッチ対象 → (原文の行番号, 計画した編集)
+    shared_edits: dict[int, list[tuple[int, _PlannedEdit]]] = {}
     edits_by_target: dict[int, list[_PlannedEdit]] = {}
     for line_no, group in sorted(line_grouped.items()):
         idx = line_no - 1
@@ -1738,7 +2015,8 @@ def _plan_patch(
                 and not (claim.line_no == line_no and _spans_overlap(claim.line_span, (start, end)))
                 for claim in unaccepted_claims.get(target_index, [])
             )
-            if aliased_unaccepted or _is_aliased_rendering(render_counts, target_index, t_start, t_end):
+            shared = target_index in shared_targets
+            if aliased_unaccepted or (not shared and _is_aliased_rendering(render_counts, target_index, t_start, t_end)):
                 # 同じ物理要素（結合セル等）が別の論理位置にも出現しているため、1 か所だけの修正として書き込めない
                 conflicted_ids.append(f.finding_id)
                 continue
@@ -1765,9 +2043,20 @@ def _plan_patch(
                     # 根拠確認マーカーは原文を残したまま直後へ挿入する（原文側の書式を保持）
                     marker = f"【要根拠確認 {f.finding_id}: {f.reviewer_comment or '審査確認待ち'}】"
                     op_start, op_end, text = t_end, t_end, target.prepare(marker)
-            edits_by_target.setdefault(target_index, []).append(
-                _PlannedEdit(f.finding_id, t_start, t_end, op_start, op_end, text)
-            )
+            edit = _PlannedEdit(f.finding_id, t_start, t_end, op_start, op_end, text)
+            if shared:
+                shared_edits.setdefault(target_index, []).append((line_no, edit))
+                continue
+            edits_by_target.setdefault(target_index, []).append(edit)
+
+    for target_index, items in shared_edits.items():
+        merged = _merge_shared_cell_edits(items, shared_targets[target_index], render_counts, target_index)
+        if merged is None:
+            # 縦結合で複数の論理行（301 号室と 704 号室 等）が共有する物理セルを、全行が同じ置換でないまま書き換えると
+            # 別の行の値まで黙って書き換わるため、共有セルの衝突として書き込まない
+            conflicted_ids.extend(edit.finding_id for _line_no, edit in items)
+            continue
+        edits_by_target.setdefault(target_index, []).extend(merged)
 
     # 同一要素への重なる編集は衝突扱いにし、右から左へ適用する
     for target_index, edits in edits_by_target.items():
@@ -1777,7 +2066,7 @@ def _plan_patch(
         planned: list[_PlannedEdit] = []
         for edit in edits:
             if last_claim_start is not None and edit.claim_end > last_claim_start:
-                conflicted_ids.append(edit.finding_id)
+                conflicted_ids.extend(edit.finding_ids)
                 continue
             planned.append(edit)
             last_claim_start = edit.claim_start
@@ -1790,7 +2079,7 @@ def _plan_patch(
             if final_length > limit:
                 # 上限超過のまま書き込むと Excel が修復・切り捨てを行うため、対象セルの指摘はすべて未反映とする
                 logger.warning("Excel セルの修正後文字数 %d が上限 %d を超えるため書き込みません", final_length, limit)
-                unmapped_ids.extend(edit.finding_id for edit in planned)
+                unmapped_ids.extend(finding_id for edit in planned for finding_id in edit.finding_ids)
                 continue
         if planned:
             plan.edits_by_target[target_index] = planned
@@ -1812,7 +2101,7 @@ def _run_patch(
         target = session.targets[target_index]
         for edit in edits:
             target.apply(edit.op_start, edit.op_end, edit.text)
-            patched_ids.append(edit.finding_id)
+            patched_ids.extend(edit.finding_ids)
 
     patched_ids.extend(finding_id for finding_id, _ in plan.notes)
     appended = session.append_notes(plan.notes) if plan.notes else 0
@@ -1856,16 +2145,42 @@ def _validate_office_input(
 def _open_aligned_docx_session(raw_bytes: bytes, original_document: str) -> _DocxSession:
     """案件原文と対応付く Word セッションを開く。
 
-    現行抽出（補助領域あり）→ 補助領域抽出の導入前に作成した案件（本文のみ）→ 結合セルを重複出力していた
-    旧抽出器の案件、の順に原文と一致する再構築を選ぶ（いずれも一致しなければ現行抽出のセッションを返す）。
+    現行抽出（論理グリッド・補助領域あり）→ 論理グリッド導入前の物理セル単位の抽出（補助領域あり / 本文のみ）→
+    結合セルを重複出力していた旧抽出器の案件、の順に原文と一致する再構築を選ぶ（いずれも一致しなければ現行抽出の
+    セッションを返す）。結合セルのない文書はどの規則でも同じ原文になる。
     """
     sessions: list[_DocxSession] = []
-    for dedupe, supplementary in ((True, True), (True, False), (False, False)):
-        session = _DocxSession(raw_bytes, dedupe_merged_cells=dedupe, include_supplementary=supplementary)
+    variants: tuple[tuple[Literal["logical", "physical", "legacy"], bool], ...] = (
+        ("logical", True),
+        ("physical", True),
+        ("physical", False),
+        ("legacy", False),
+    )
+    for mode, supplementary in variants:
+        session = _DocxSession(raw_bytes, cell_mode=mode, include_supplementary=supplementary)
         if _session_matches(session, original_document):
             return session
         sessions.append(session)
     return sessions[0]
+
+
+def _open_aligned_xlsx_session(raw_bytes: bytes, original_document: str) -> _XlsxSession:
+    """案件原文と対応付く Excel セッションを開く。
+
+    現行抽出（表のブロックの空セルを含む全列。項目と値の組の行は広げず、表の途中の空行の後も同じ列の範囲。空行の後の新しい表の
+    前に区切りの空行を残す）→ 区切りの空行を残していなかった旧抽出形式 → 項目と値の組の行・表の途中の空行を区別せずに列を
+    投影していた旧抽出形式 → 表の空セルを詰めていた旧抽出形式の案件、の順に原文と一致する再構築を選ぶ（どれも一致しなければ
+    現行抽出のまま返し、行単位の指摘は未反映として報告する）。空セル・空行で区切った別の表のない表はどれも同じ原文になる。
+    """
+    session = _XlsxSession(raw_bytes)
+    if _session_matches(session, original_document):
+        return session
+    expected = original_document.splitlines()
+    for variant in (session.unseparated_lines, session.previous_lines, session.compact_lines):
+        if ["".join(ch for ch, _ in line) for line in variant] == expected:
+            session.lines = variant
+            break
+    return session
 
 
 def patch_office_binary(
@@ -1885,6 +2200,8 @@ def patch_office_binary(
     try:
         if normalized_ext == ".docx":
             session: _OfficeSession = _open_aligned_docx_session(raw_bytes, original_document)
+        elif normalized_ext == ".xlsx":
+            session = _open_aligned_xlsx_session(raw_bytes, original_document)
         else:
             session = _open_session(normalized_ext, raw_bytes)
         patched, conflicted, skipped_formula, unmapped, appended = _run_patch(session, original_document, findings)
@@ -2315,9 +2632,9 @@ def _redline_session(
         for edit in edits:
             finding = plan.findings_by_id[edit.finding_id]
             if isinstance(target, _DocxParagraphTarget) and _redline_docx_edit(writer, target.p_elem, edit, finding):
-                patched_ids.append(edit.finding_id)
+                patched_ids.extend(edit.finding_ids)
             else:
-                unmapped_ids.append(edit.finding_id)
+                unmapped_ids.extend(edit.finding_ids)
 
     appended = _append_redline_notes(writer, session, plan) if plan.notes else 0
     patched_ids.extend(finding_id for finding_id, _ in plan.notes)

@@ -15,6 +15,8 @@ interface WorkbenchDomainTabsProps {
   groupLabels?: Partial<Record<PackTier, string>>
   /** 組織共有 Pack のタブに付けるバッジ文言 */
   organizationBadgeLabel?: string
+  /** タブのツールチップに添える Pack の版の表示（例: 「ルール版 1.0.1」）。生のバージョン文字列はタブに出さない */
+  versionLabel?: (version: string) => string
 }
 
 const HEX_COLOR = /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i
@@ -40,6 +42,7 @@ export function WorkbenchDomainTabs({
   panelId,
   groupLabels,
   organizationBadgeLabel = '組織共有',
+  versionLabel,
 }: WorkbenchDomainTabsProps) {
   const scrollerRef = useRef<HTMLDivElement>(null)
   const groupIdPrefix = useId()
@@ -142,6 +145,7 @@ export function WorkbenchDomainTabs({
                   data-pack-tier={tier}
                   tabIndex={isSelected || (!hasSelected && pack.id === firstTabId) ? 0 : -1}
                   onClick={() => onSelect(pack.id)}
+                  title={versionLabel ? `${pack.name}（${versionLabel(pack.version)}）` : pack.name}
                   style={{ '--pack-accent': accent } as CSSProperties}
                   className={`wb-domain-tab inline-flex items-center gap-2 rounded-t-xl px-3.5 pb-2.5 pt-2 text-xs font-semibold transition-colors ${
                     isSelected
@@ -164,18 +168,14 @@ export function WorkbenchDomainTabs({
                       </span>
                     )
                   )}
-                  <span
-                    aria-hidden="true"
-                    className="rounded-full border border-[var(--panel-border)] px-1.5 font-mono text-[10px] font-medium leading-4 text-[var(--text-muted)]"
-                  >
-                    v{pack.version}
-                  </span>
                 </button>
               )
             })}
           </Fragment>
         )
       })}
+      {/* 右端のフェード（--fade-size）と同じ幅の余白。最後のタブをスクロールしきったときにフェードの下に隠さない */}
+      <span aria-hidden="true" className="w-9 shrink-0" />
     </div>
   )
 }

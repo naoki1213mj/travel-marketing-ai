@@ -18,7 +18,7 @@ from urllib.parse import urlparse
 
 from agent_framework import tool
 from azure.core.exceptions import ClientAuthenticationError
-from azure.identity import DefaultAzureCredential, get_bearer_token_provider
+from azure.identity import get_bearer_token_provider
 from openai import (
     APIConnectionError,
     APIStatusError,
@@ -1236,8 +1236,8 @@ async def generate_banner_image(
 async def analyze_existing_brochure(pdf_path: str) -> str:
     """既存のパンフレット PDF を解析し、レイアウト・トーンを参考情報として取得する。
 
-    Content Understanding API（prebuilt-document-rag アナライザー）を使用して
-    PDF の構造・テキスト・レイアウト情報を抽出する。
+    Content Understanding GA（`api-version=2025-11-01`・`prebuilt-layout`）の共通クライアントで
+    PDF の本文・表構造（`[表 N]` + `セル | セル` 形式）を抽出する。
 
     Args:
         pdf_path: 解析対象の PDF ファイルパス
@@ -1267,57 +1267,35 @@ async def analyze_existing_brochure(pdf_path: str) -> str:
         except OSError as exc:
             return f"❌ ファイル読み込みエラー: {exc}"
 
-        # Content Understanding API でドキュメント解析
-        try:
-            credential = DefaultAzureCredential()
-            token = await asyncio.to_thread(credential.get_token, "https://cognitiveservices.azure.com/.default")
+        from src.content_understanding import analyze_binary_with_content_understanding
 
-            analyze_url = (
-                f"{endpoint.rstrip('/')}/contentunderstanding/analyzers/"
-                f"prebuilt-document-rag:analyze?api-version=2025-05-01-preview"
+        result = await analyze_binary_with_content_understanding(
+            pdf_bytes, content_type="application/pdf", endpoint=endpoint
+        )
+        if result.status == "unavailable":
+            return "⚠️ PDF 解析は現在利用できません。CONTENT_UNDERSTANDING_ENDPOINT 環境変数を設定してください。"
+        if result.status == "failed":
+            logger.warning("Content Understanding による PDF 解析に失敗しました: %s", result.error)
+            return f"❌ PDF 解析 API エラー: {result.error or 'unknown'}"
+
+        lines = [line for line in result.text.splitlines() if line.strip()]
+        if result.status != "completed" or not lines:
+            # 解析は成功しても本文を 1 文字も抽出できなかった（画像のみ・白紙の PDF 等）場合は成功扱いにしない
+            return (
+                f"⚠️ PDF を解析しましたが本文を抽出できませんでした: {pdf_path}"
+                f"（ページ数: {result.page_count}。画像のみ・白紙の PDF の可能性があります。参考情報として使用しないでください）"
             )
-
-            request = urllib.request.Request(
-                analyze_url,
-                data=pdf_bytes,
-                headers={
-                    "Authorization": f"Bearer {token.token}",
-                    "Content-Type": "application/pdf",
-                },
-                method="POST",
-            )
-
-            with urllib.request.urlopen(request, timeout=60) as resp:
-                result = json.loads(resp.read().decode("utf-8"))
-
-            # 解析結果からレイアウト・テキスト情報を構造化して返す
-            pages = result.get("pages", [])
-            paragraphs = result.get("paragraphs", [])
-
-            summary_parts: list[str] = [
-                f"📄 PDF 解析結果: {pdf_path}",
-                f"  ページ数: {len(pages)}",
-                "",
-                "--- 抽出テキスト ---",
-            ]
-
-            for i, para in enumerate(paragraphs[:30]):
-                role = para.get("role", "text")
-                content = para.get("content", "").strip()
-                if content:
-                    summary_parts.append(f"[{role}] {content}")
-
-            if len(paragraphs) > 30:
-                summary_parts.append(f"... 他 {len(paragraphs) - 30} 段落省略")
-
-            return "\n".join(summary_parts)
-
-        except urllib.error.URLError as exc:
-            logger.exception("Content Understanding API 呼び出しに失敗しました")
-            return f"❌ PDF 解析 API エラー: {exc}"
-        except Exception as exc:
-            logger.exception("PDF 解析中に予期しないエラーが発生しました")
-            return f"❌ PDF 解析エラー: {exc}"
+        summary_parts: list[str] = [
+            f"📄 PDF 解析結果: {pdf_path}",
+            f"  ページ数: {result.page_count}",
+            f"  表の数: {result.table_count}",
+            "",
+            "--- 抽出テキスト ---",
+            *lines[:30],
+        ]
+        if len(lines) > 30:
+            summary_parts.append(f"... 他 {len(lines) - 30} 行省略")
+        return "\n".join(summary_parts)
 
 
 INSTRUCTIONS = get_pipeline_header("**販促物生成エージェント**") + """\

@@ -4,14 +4,15 @@
 - GET  /api/architecture/summary                       : アーキテクチャ表示用の非機密ランタイム情報
 - GET  /api/workbench/cases                            : 所有者の審査案件一覧
 - POST /api/workbench/cases                            : テキストから新規案件作成（domain_id 固定）
-- POST /api/workbench/cases/upload                     : Office (.docx/.pptx/.xlsx) / PDF / MD / TXT アップロード作成（正本 .xlsx/.csv 任意添付）
-- POST /api/workbench/cases/sample                     : 「サンプルで体験」（同梱 Word 原本・物件台帳を実アップロード経路で取り込み即時審査）
+- POST /api/workbench/cases/upload                     : Office (.docx/.pptx/.xlsx) / PDF / 画像 (.png/.jpg) / MD / TXT アップロード作成（画像 PDF・画像は Content Understanding GA で OCR、正本 .xlsx/.csv 任意添付）
+- POST /api/workbench/cases/sample                     : 「サンプルで体験」（同梱 Word 原本 or 画像マイソク PDF・物件台帳を実アップロード経路で取り込み即時審査）
 - GET  /api/workbench/cases/{case_id}                  : 案件詳細取得
 - DELETE /api/workbench/cases/{case_id}                : 案件と保管済み原本・正本・承認版・2 稿目の完全削除
 - POST /api/workbench/cases/{case_id}/review           : 二層審査（決定的 + 正本突合 / 全文チャンク AI 確認候補）実行（修正版の非破壊再検査を含む）
 - PATCH /api/workbench/cases/{case_id}/findings/{fid}  : 指摘単位の採用/却下/コメント更新
 - POST /api/workbench/cases/{case_id}/apply            : 採用分のみの局所差分パッチ適用
 - POST /api/workbench/cases/{case_id}/master-data      : 構造化正本（物件台帳・価格表・商品マスター）の添付・差し替えと再審査
+- PATCH /api/workbench/cases/{case_id}/master-cell     : 添付済み正本 Excel の 1 セルのライブ編集と即時再審査
 - POST /api/workbench/cases/{case_id}/request-approval : 承認者への回付（承認者リンク発行・変更ロック）
 - POST /api/workbench/cases/{case_id}/withdraw-approval: 回付の取下げ（承認者リンクの即時失効）
 - GET  /api/workbench/cases/{case_id}/review-portal     : 承認者ポータルの案件閲覧（X-Reviewer-Token ヘッダー必須）
@@ -80,9 +81,11 @@ from src.request_identity import RequestIdentity, RequestIdentityError, extract_
 from src.workbench import (
     MAX_APPROVAL_COMMENT_CHARS,
     MAX_CUSTOM_REGULATION_CHARS,
+    MAX_MEETING_CONTEXT_CHARS,
     MAX_UPLOAD_BYTES,
     CaseLockedError,
     FindingDecision,
+    IqLayerMode,
     ItemTooLargeError,
     OfficePatchAuditSummary,
     ReviewCase,
@@ -102,15 +105,19 @@ from src.workbench import (
     export_case_original_office,
     export_case_pptx,
     export_case_xlsx,
+    extract_document_text_async,
     extract_text_from_upload,
     extract_upload_with_coverage,
     get_review_case,
     list_review_case_summaries,
     master_key_columns_for_pack,
+    normalize_master_sheet_name,
+    normalize_meeting_context_text,
     redline_mode_for_case,
     resolve_case_pack_sync,
     resolve_pack_for_owner_sync,
     run_review_for_case,
+    update_case_master_cell,
     update_finding_decision,
     verify_approval_chain,
 )
@@ -191,6 +198,8 @@ class CreateCaseRequest(BaseModel):
     enable_llm_review: bool = Field(default=True)
     enable_web_iq: bool = Field(default=False)
     review_model: str | None = Field(default=None, max_length=80)
+    iq_layer_mode: IqLayerMode = Field(default="full_4iq")
+    meeting_context_text: str = Field(default="", max_length=MAX_MEETING_CONTEXT_CHARS)
 
 
 class UpdateFindingRequest(BaseModel):
@@ -219,6 +228,8 @@ class ExpectedRevisionRequest(BaseModel):
     `target_source="revised"` は審査エンドポイントで局所反映済み修正版の非破壊再検査を行う（適用エンドポイントでは無視）。
     `enable_llm_review` は全文チャンク AI 確認候補（Layer 2）の実行可否で既定 ON（Foundry 未接続時は自動フォールバック）。
     `selected_master_row_index` は正本の対象行（1 始まり）の手動指定で、0 は手動指定の解除（自動同定）を表す。
+    `iq_layer_mode`（4IQ の積み上げ）・`master_sheet_name`（正本の主テーブルのシート。空文字は自動選択）・
+    `meeting_context_text`（Work IQ 検証用の添付会議メモ）は指定時だけ案件の設定を更新する（未指定は案件の設定）。
     """
 
     expected_revision: int | None = Field(default=None, ge=1)
@@ -228,9 +239,26 @@ class ExpectedRevisionRequest(BaseModel):
     target_source: Literal["original", "revised"] = Field(default="original")
     migrate_to_latest_pack: bool = Field(default=False)
     selected_master_row_index: int | None = Field(default=None, ge=0, le=100_000)
+    iq_layer_mode: IqLayerMode | None = Field(default=None)
+    master_sheet_name: str | None = Field(default=None, max_length=60)
+    meeting_context_text: str | None = Field(default=None, max_length=MAX_MEETING_CONTEXT_CHARS)
 
 
 RunReviewRequest = ExpectedRevisionRequest
+ReviewCaseRequest = ExpectedRevisionRequest
+
+
+class UpdateMasterCellRequest(BaseModel):
+    """添付済み正本 Excel の 1 セルのライブ編集と即時再審査のリクエスト（閲覧済みリビジョンの明示が必須）。"""
+
+    sheet_name: str = Field(..., min_length=1, max_length=60)
+    cell_ref: str = Field(..., min_length=2, max_length=8)
+    new_value: str = Field(..., min_length=1, max_length=500)
+    expected_revision: int = Field(..., ge=1)
+    iq_layer_mode: IqLayerMode | None = Field(default=None)
+    enable_llm_review: bool = Field(default=True)
+    enable_web_iq: bool = Field(default=False)
+    review_model: str | None = Field(default=None, max_length=80)
 
 
 class RequestApprovalRequest(BaseModel):
@@ -331,11 +359,20 @@ class PackStudioSaveRequest(BaseModel):
 
 
 class CreateSampleCaseRequest(BaseModel):
-    """「サンプルで体験」の 1 クリック案件作成リクエスト（同梱の Word 原本・正本台帳があれば実アップロード経路で取り込む）。"""
+    """「サンプルで体験」の 1 クリック案件作成リクエスト（同梱の Word 原本・正本台帳があれば実アップロード経路で取り込む）。
+
+    `sample_variant="pdf_image"`（不動産のみ）は同梱の画像マイソク PDF を Content Understanding GA で OCR・表構造抽出し、
+    物件台帳 .xlsx と複数住戸を突合する。`include_demo_meeting_note=True`（不動産のみ）はデモ検証用の販売戦略定例メモを
+    添付会議メモ（`work_iq_demo_note`・ライブ Work IQ ではない）として渡し、会議合意と台帳の矛盾による公開保留を実演する。
+    """
 
     domain_id: str = Field(..., min_length=1, max_length=40)
     enable_llm_review: bool = Field(default=True)
+    enable_web_iq: bool = Field(default=False)
     review_model: str | None = Field(default=None, max_length=80)
+    sample_variant: Literal["docx", "pdf_image"] = Field(default="docx")
+    iq_layer_mode: IqLayerMode = Field(default="full_4iq")
+    include_demo_meeting_note: bool = Field(default=False)
 
 
 class DocxGapAnalysisRequest(BaseModel):
@@ -388,6 +425,40 @@ def _is_delegated(identity: RequestIdentity | None) -> bool:
 
 def _publisher_name(identity: RequestIdentity) -> str:
     return identity.get("upn") or f"EntraID:{identity.get('oid') or identity.get('user_id', '')}"
+
+
+_IQ_LAYER_MODES: tuple[str, ...] = ("foundry_only", "foundry_fabric", "foundry_fabric_work", "full_4iq")
+_WORK_IQ_GRAPH_TOKEN_HEADER = "x-work-iq-graph-authorization"
+_MAX_DELEGATED_TOKEN_CHARS = 16_384
+
+
+def _parse_iq_layer_mode_form(value: str | None) -> IqLayerMode | None:
+    """フォーム入力の 4IQ モードを検証する（未指定・空は None、未知の値は 400）。"""
+    if value is None or not value.strip():
+        return None
+    mode = value.strip().lower()
+    if mode not in _IQ_LAYER_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"iq_layer_mode は {' / '.join(_IQ_LAYER_MODES)} のいずれかを指定してください。",
+        )
+    return mode  # type: ignore[return-value]
+
+
+def _work_iq_graph_token(request: Request, identity: RequestIdentity | None) -> str:
+    """Entra サインイン済み利用者の Work IQ（Microsoft Graph）委任トークンを返す（匿名・未送信は空文字。保存しない）。
+
+    無人フロー（Power Automate・MCP）は OBO の Work IQ を使わず、ブラウザが `X-Work-IQ-Graph-Authorization: Bearer ...`
+    で明示的に渡した場合だけ使う（Foundry 向けの Authorization ヘッダーは流用しない）。
+    """
+    if not _is_delegated(identity):
+        return ""
+    header = (request.headers.get(_WORK_IQ_GRAPH_TOKEN_HEADER) or "").strip()
+    scheme, _, token = header.partition(" ")
+    token = token.strip()
+    if scheme.lower() != "bearer" or not token or len(token) > _MAX_DELEGATED_TOKEN_CHARS or any(ch.isspace() for ch in token):
+        return ""
+    return token
 
 
 def _custom_pack_summary(
@@ -515,8 +586,13 @@ async def get_cases(request: Request) -> dict[str, object]:
 @router.post("/api/workbench/cases", status_code=201)
 @limiter.limit("60/minute")
 async def create_case(payload: CreateCaseRequest, request: Request) -> dict[str, object]:
-    """既存原稿テキストから新規審査案件を作成し、既定で即時審査を実行する。"""
-    owner_id = _resolve_owner(request)
+    """既存原稿テキストから新規審査案件を作成し、既定で即時審査を実行する。
+
+    初回の自動審査でも、アップロード・再審査と同じく Entra サインイン済みの利用者が `X-Work-IQ-Graph-Authorization` を
+    送った場合だけライブ Work IQ（OBO）で会議合意と正本の矛盾を検知する（委任トークンは保存しない）。
+    """
+    identity = _resolve_identity(request)
+    owner_id = identity["user_id"]
     if payload.review_model and payload.review_model.strip():
         try:
             resolve_model_deployment(payload.review_model.strip())
@@ -530,6 +606,8 @@ async def create_case(payload: CreateCaseRequest, request: Request) -> dict[str,
             document=payload.document,
             custom_regulations=payload.custom_regulations,
             source_filename=payload.source_filename,
+            iq_layer_mode=payload.iq_layer_mode,
+            meeting_context_text=payload.meeting_context_text,
         )
         if payload.auto_review:
             case = await run_review_for_case(
@@ -538,6 +616,7 @@ async def create_case(payload: CreateCaseRequest, request: Request) -> dict[str,
                 enable_llm_review=payload.enable_llm_review,
                 enable_web_iq=payload.enable_web_iq,
                 review_model=payload.review_model,
+                delegated_user_access_token=_work_iq_graph_token(request, identity),
             )
     except RevisionConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
@@ -617,17 +696,25 @@ async def _create_case_from_office_bytes(
     enable_web_iq: bool = False,
     review_model: str | None = None,
     discard_on_review_failure: bool = False,
+    iq_layer_mode: IqLayerMode = "full_4iq",
+    meeting_context_text: str = "",
+    master_sheet_name: str | None = None,
+    delegated_user_access_token: str = "",
 ) -> ReviewCase:
     """取り込んだファイル（原本・正本）から案件を作成し審査する（アップロード API と 1 クリックサンプルで共通の経路）。
 
     抽出・正本検証は案件作成前に行い、不正な正本で中途半端な案件を残さない。正本の添付に失敗した場合は、この要求で
     作成した下書き案件だけを削除する。`discard_on_review_failure=True`（1 クリックサンプル）の場合は、正本添付・審査が
     どの例外で失敗しても同様に下書きを削除する。HTTP エラーは呼び出し側と同じ規約（400 / 409 / 413 / 503）で送出する。
+    .pdf / .png / .jpg / .jpeg は `extract_document_text_async`（画像 PDF・画像は Content Understanding GA で OCR）で抽出する。
     """
     try:
-        extracted_doc, coverage = await extract_upload_with_coverage(filename or "document.txt", raw_bytes)
+        cleaned_meeting = normalize_meeting_context_text(meeting_context_text)
+        cleaned_sheet = normalize_master_sheet_name(master_sheet_name)
+        extraction = await extract_document_text_async(filename or "document.txt", raw_bytes)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
+    extracted_doc, coverage = extraction.text, extraction.coverage
 
     if master_bytes is not None:
         try:
@@ -636,7 +723,11 @@ async def _create_case_from_office_bytes(
             # Pack の正本列突合ルールのキー列（「管理No」等）も識別キー列として扱う（未登録の Pack は案件作成時に 400）
             pack = await asyncio.to_thread(resolve_pack_for_owner_sync, domain_id, owner_id)
             table = await asyncio.to_thread(
-                parse_master_table, master_bytes, master_name, extra_key_columns=master_key_columns_for_pack(pack)
+                parse_master_table,
+                master_bytes,
+                master_name,
+                extra_key_columns=master_key_columns_for_pack(pack),
+                preferred_sheet=cleaned_sheet,
             )
             validate_selected_row_index(table, selected_master_row_index or None)
         except ItemTooLargeError as exc:
@@ -645,6 +736,8 @@ async def _create_case_from_office_bytes(
             raise HTTPException(status_code=503, detail=str(exc)) from None
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=f"正本ファイルの読込に失敗: {exc}") from None
+    elif cleaned_sheet is not None:
+        raise HTTPException(status_code=400, detail="正本ファイルを添付しない場合はシートを指定できません。")
 
     try:
         case = await create_review_case(
@@ -656,6 +749,9 @@ async def _create_case_from_office_bytes(
             source_filename=filename,
             source_binary=raw_bytes,
             coverage=coverage,
+            iq_layer_mode=iq_layer_mode,
+            meeting_context_text=cleaned_meeting,
+            master_sheet_name=cleaned_sheet,
         )
         created = case
         try:
@@ -671,6 +767,8 @@ async def _create_case_from_office_bytes(
                     enable_llm_review=enable_llm_review,
                     enable_web_iq=enable_web_iq,
                     review_model=review_model,
+                    master_sheet_name=cleaned_sheet,
+                    delegated_user_access_token=delegated_user_access_token,
                 )
             elif auto_review:
                 case = await run_review_for_case(
@@ -679,6 +777,7 @@ async def _create_case_from_office_bytes(
                     enable_llm_review=enable_llm_review,
                     enable_web_iq=enable_web_iq,
                     review_model=review_model,
+                    delegated_user_access_token=delegated_user_access_token,
                 )
         except BaseException as exc:
             # 正本の添付に失敗した場合（サンプルでは審査の失敗・要求のキャンセルも）は、この要求で作成した下書き案件
@@ -709,9 +808,19 @@ async def upload_case(
     regulation_file: UploadFile | None = File(default=None),
     master_file: UploadFile | None = File(default=None),
     selected_master_row_index: int | None = Form(default=None, ge=0, le=100_000),
+    iq_layer_mode: str = Form(default="full_4iq"),
+    master_sheet_name: str = Form(default="", max_length=60),
+    meeting_context_text: str = Form(default="", max_length=MAX_MEETING_CONTEXT_CHARS),
 ) -> dict[str, object]:
-    """Office (.docx/.pptx/.xlsx) / PDF / MD / TXT を取り込んで新規審査案件を作成する（正本 .xlsx / .csv を任意添付）。"""
-    owner_id = _resolve_owner(request)
+    """Office (.docx/.pptx/.xlsx) / PDF / 画像 (.png/.jpg) / MD / TXT を取り込んで新規審査案件を作成する（正本 .xlsx / .csv を任意添付）。
+
+    画像 PDF・画像は Content Understanding GA（prebuilt-layout）で OCR・表構造抽出する（未設定時は理由付きで 400）。
+    `iq_layer_mode` は 4IQ の積み上げ、`master_sheet_name` は正本の主テーブルとして突合するシート（空は自動選択）、
+    `meeting_context_text` は Work IQ 検証用の添付会議メモ（ライブ Work IQ ではない）。
+    """
+    identity = _resolve_identity(request)
+    owner_id = identity["user_id"]
+    mode = _parse_iq_layer_mode_form(iq_layer_mode) or "full_4iq"
     if review_model and review_model.strip():
         try:
             resolve_model_deployment(review_model.strip())
@@ -754,21 +863,37 @@ async def upload_case(
         enable_llm_review=enable_llm_review,
         enable_web_iq=enable_web_iq,
         review_model=review_model.strip() or None,
+        iq_layer_mode=mode,
+        meeting_context_text=meeting_context_text,
+        master_sheet_name=master_sheet_name or None,
+        delegated_user_access_token=_work_iq_graph_token(request, identity),
     )
     return {"case": case.public_dict()}
 
 
-# 「サンプルで体験」で実アップロード経路と同じコードで取り込む同梱 Office サンプル（Domain Pack ID → 原本 .docx, 正本 .xlsx）
+# 「サンプルで体験」で実アップロード経路と同じコードで取り込む同梱サンプル（(Domain Pack ID, 種類) → 原本, 正本 .xlsx）
 _WORKBENCH_SAMPLES_DIR = Path(__file__).resolve().parents[2] / "data" / "workbench_samples"
 _OFFICE_SAMPLE_BUNDLES: dict[str, tuple[str, str | None]] = {
     "real_estate": ("sample_brochure_draft.docx", "sample_property_master.xlsx"),
     "legal_regulatory": ("sample_terms_draft.docx", None),
 }
+_IMAGE_PDF_SAMPLE_BUNDLES: dict[str, tuple[str, str | None]] = {
+    "real_estate": ("sample_maisoku_image.pdf", "sample_property_master.xlsx"),
+}
+# デモ検証用の会議メモ（ライブ Work IQ ではない。案件には `work_iq_demo_note` として正直に記録する）
+DEMO_MEETING_NOTES: dict[str, str] = {
+    "real_estate": (
+        "12/15 販売戦略定例 議事録メモ（パークテラス中原 第2期・デモ検証用）\n"
+        "・502号室の販売価格を9,680万円から9,480万円へ見直すことで合意（基幹台帳は12/25反映予定）\n"
+        "・502号室の管理費を改定することで合意（改定額は基幹台帳へ12/25反映予定）"
+    ),
+}
 
 
-def _load_office_sample_bundle(domain_id: str) -> tuple[str, bytes, str, bytes | None] | None:
-    """許可リストの Domain Pack に同梱した Office サンプル（原本・正本）を読み込む（未同梱・読込失敗は None）。"""
-    bundle = _OFFICE_SAMPLE_BUNDLES.get(domain_id)
+def _load_office_sample_bundle(domain_id: str, variant: str = "docx") -> tuple[str, bytes, str, bytes | None] | None:
+    """許可リストの Domain Pack に同梱したサンプル（原本・正本）を読み込む（未同梱・読込失敗は None）。"""
+    bundles = _IMAGE_PDF_SAMPLE_BUNDLES if variant == "pdf_image" else _OFFICE_SAMPLE_BUNDLES
+    bundle = bundles.get(domain_id)
     if bundle is None:
         return None
     docx_name, master_name = bundle
@@ -777,7 +902,7 @@ def _load_office_sample_bundle(domain_id: str) -> tuple[str, bytes, str, bytes |
         docx_bytes = (sample_dir / docx_name).read_bytes()
         master_bytes = (sample_dir / master_name).read_bytes() if master_name else None
     except OSError as exc:
-        logger.warning("同梱 Office サンプル（%s）を読み込めないためテキストサンプルで作成します: %s", domain_id, exc)
+        logger.warning("同梱サンプル（%s / %s）を読み込めません: %s", domain_id, variant, exc)
         return None
     return docx_name, docx_bytes, master_name or "", master_bytes
 
@@ -789,7 +914,9 @@ async def create_sample_case(payload: CreateSampleCaseRequest, request: Request)
 
     重点パック（不動産広告・法令/規程/約款）は同梱の Word 原本（不動産は物件台帳 .xlsx も）をアップロード API と
     同じ経路で取り込み、原本書式維持・Word 変更履歴出力・正本突合まで 1 回で完走させる。それ以外の Pack は
-    Pack のサンプル原稿・持ち込み規程から作成する。
+    Pack のサンプル原稿・持ち込み規程から作成する。不動産の `sample_variant="pdf_image"` は画像マイソク PDF を
+    Content Understanding GA で OCR して複数住戸を突合し、`include_demo_meeting_note=True` はデモ検証用の会議メモで
+    会議合意と台帳の矛盾（公開保留）を実演する。
     """
     identity = _resolve_identity(request)
     owner_id = identity["user_id"]
@@ -800,7 +927,17 @@ async def create_sample_case(payload: CreateSampleCaseRequest, request: Request)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
     pack = await _resolve_pack_for_request(payload.domain_id, owner_id, include_org_packs=_is_delegated(identity))
-    bundle = _load_office_sample_bundle(pack.id) if get_domain_pack(pack.id) is not None else None
+    builtin = get_domain_pack(pack.id) is not None
+    if payload.sample_variant == "pdf_image" and not (builtin and pack.id in _IMAGE_PDF_SAMPLE_BUNDLES):
+        raise HTTPException(status_code=400, detail="画像 PDF サンプルは不動産広告（real_estate）Pack だけで利用できます。")
+    meeting_note = ""
+    if payload.include_demo_meeting_note:
+        if not builtin or pack.id not in DEMO_MEETING_NOTES:
+            raise HTTPException(status_code=400, detail="デモ会議メモは不動産広告（real_estate）Pack だけで利用できます。")
+        meeting_note = DEMO_MEETING_NOTES[pack.id]
+    bundle = _load_office_sample_bundle(pack.id, payload.sample_variant) if builtin else None
+    if bundle is None and payload.sample_variant == "pdf_image":
+        raise HTTPException(status_code=503, detail="同梱の画像 PDF サンプルを読み込めませんでした。")
     if bundle is not None:
         docx_name, docx_bytes, master_name, master_bytes = bundle
         case = await _create_case_from_office_bytes(
@@ -813,10 +950,20 @@ async def create_sample_case(payload: CreateSampleCaseRequest, request: Request)
             master_bytes=master_bytes,
             master_name=master_name,
             enable_llm_review=payload.enable_llm_review,
+            enable_web_iq=payload.enable_web_iq,
             review_model=model,
             discard_on_review_failure=True,
+            iq_layer_mode=payload.iq_layer_mode,
+            meeting_context_text=meeting_note,
+            delegated_user_access_token=_work_iq_graph_token(request, identity),
         )
-        return {"case": case.public_dict(), "used_office_sample": True, "used_master_sample": master_bytes is not None}
+        return {
+            "case": case.public_dict(),
+            "used_office_sample": True,
+            "used_master_sample": master_bytes is not None,
+            "sample_variant": payload.sample_variant,
+            "used_demo_meeting_note": bool(meeting_note),
+        }
 
     try:
         created = await create_review_case(
@@ -825,12 +972,14 @@ async def create_sample_case(payload: CreateSampleCaseRequest, request: Request)
             title=pack.sample_title,
             document=pack.sample_document,
             custom_regulations=pack.sample_custom_regulation,
+            iq_layer_mode=payload.iq_layer_mode,
         )
         try:
             case = await run_review_for_case(
                 created.case_id,
                 owner_id,
                 enable_llm_review=payload.enable_llm_review,
+                enable_web_iq=payload.enable_web_iq,
                 review_model=model,
             )
         except BaseException:
@@ -839,7 +988,13 @@ async def create_sample_case(payload: CreateSampleCaseRequest, request: Request)
             raise
     except _CASE_CREATION_ERRORS as exc:
         raise _case_creation_http_error(exc) from None
-    return {"case": case.public_dict(), "used_office_sample": False, "used_master_sample": False}
+    return {
+        "case": case.public_dict(),
+        "used_office_sample": False,
+        "used_master_sample": False,
+        "sample_variant": "docx",
+        "used_demo_meeting_note": False,
+    }
 
 
 @router.get("/api/workbench/cases/{case_id}")
@@ -886,8 +1041,13 @@ async def run_case_review_endpoint(
     request: Request,
     payload: ExpectedRevisionRequest | None = None,
 ) -> dict[str, object]:
-    """案件に対して二層審査を再実行する（`target_source="revised"` は修正版の非破壊再検査）。"""
-    owner_id = _resolve_owner(request)
+    """案件に対して二層審査を再実行する（`target_source="revised"` は修正版の非破壊再検査）。
+
+    `iq_layer_mode` / `master_sheet_name` / `meeting_context_text` は指定時だけ案件の設定を更新する。Entra サインイン済みの
+    利用者が `X-Work-IQ-Graph-Authorization` を送った場合だけライブ Work IQ（OBO）で会議合意と正本の矛盾を検知する。
+    """
+    identity = _resolve_identity(request)
+    owner_id = identity["user_id"]
     try:
         case = await run_review_for_case(
             case_id,
@@ -899,6 +1059,10 @@ async def run_case_review_endpoint(
             target_source=payload.target_source if payload else "original",
             migrate_to_latest_pack=payload.migrate_to_latest_pack if payload else False,
             selected_master_row_index=payload.selected_master_row_index if payload else None,
+            iq_layer_mode=payload.iq_layer_mode if payload else None,
+            meeting_context_text=payload.meeting_context_text if payload else None,
+            master_sheet_name=payload.master_sheet_name if payload else None,
+            delegated_user_access_token=_work_iq_graph_token(request, identity),
         )
     except KeyError:
         raise HTTPException(status_code=404, detail="指定された審査案件が見つかりません。") from None
@@ -1125,12 +1289,19 @@ async def attach_master_data_endpoint(
     enable_llm_review: bool = Form(default=True),
     enable_web_iq: bool = Form(default=False),
     review_model: str | None = Form(default=None),
+    iq_layer_mode: str | None = Form(default=None),
+    master_sheet_name: str | None = Form(default=None, max_length=60),
+    meeting_context_text: str | None = Form(default=None, max_length=MAX_MEETING_CONTEXT_CHARS),
 ) -> dict[str, object]:
     """既存案件へ正本（物件台帳・価格表・商品マスター .xlsx / .csv）を添付・差し替えし、二層審査を再実行する。
 
     `enable_llm_review`（既定 ON）と `review_model`（サーバー側 allowlist で検証）は再審査の AI 文脈審査へ渡す。
+    `master_sheet_name` は主テーブルとして突合するシート（未指定・空は自動選択）、`iq_layer_mode` /
+    `meeting_context_text` は指定時だけ案件の設定を更新する。
     """
-    owner_id = _resolve_owner(request)
+    identity = _resolve_identity(request)
+    owner_id = identity["user_id"]
+    mode = _parse_iq_layer_mode_form(iq_layer_mode)
     upload = master_file if master_file is not None and master_file.filename else file
     if upload is None or not upload.filename:
         raise HTTPException(status_code=400, detail="正本ファイル（.xlsx / .csv）を指定してください。")
@@ -1152,6 +1323,62 @@ async def attach_master_data_endpoint(
             enable_llm_review=enable_llm_review,
             enable_web_iq=enable_web_iq,
             review_model=model,
+            iq_layer_mode=mode,
+            master_sheet_name=master_sheet_name,
+            meeting_context_text=meeting_context_text,
+            delegated_user_access_token=_work_iq_graph_token(request, identity),
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="指定された審査案件が見つかりません。") from None
+    except CaseLockedError as exc:
+        return _locked_response(exc)
+    except RevisionConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except ItemTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except StorageUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    return {"case": case.public_dict()}
+
+
+@router.patch("/api/workbench/cases/{case_id}/master-cell")
+@limiter.limit("30/minute")
+async def update_master_cell_endpoint(
+    case_id: str,
+    payload: UpdateMasterCellRequest,
+    request: Request,
+) -> dict[str, object]:
+    """添付済みの正本 Excel の 1 セル（例: `住戸価格!F2`）を書き換え、即座に二層審査 + 4IQ を再実行する。
+
+    数式インジェクション・数式セル・結合セル・不正なセル座標・存在しないシート・CSV 正本は 400、承認者へ回付中は 409
+    （`CASE_LOCKED_PENDING_REVIEW`）、`expected_revision` の不一致は 409。編集はシート・セル・旧値・新値・正本の SHA-256 と
+    ともに案件の `master_cell_edit_history` へ記録し、適用済みの修正版と有効な承認は失効させる。
+    """
+    identity = _resolve_identity(request)
+    owner_id = identity["user_id"]
+    model = (payload.review_model or "").strip() or None
+    if model:
+        try:
+            resolve_model_deployment(model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+    editor = _publisher_name(identity) if _is_delegated(identity) else "ローカル編集者 (demo)"
+    try:
+        case = await update_case_master_cell(
+            case_id,
+            owner_id,
+            sheet_name=payload.sheet_name,
+            cell_ref=payload.cell_ref,
+            new_value=payload.new_value,
+            expected_revision=payload.expected_revision,
+            iq_layer_mode=payload.iq_layer_mode,
+            enable_llm_review=payload.enable_llm_review,
+            enable_web_iq=payload.enable_web_iq,
+            review_model=model,
+            delegated_user_access_token=_work_iq_graph_token(request, identity),
+            edited_by=editor,
         )
     except KeyError:
         raise HTTPException(status_code=404, detail="指定された審査案件が見つかりません。") from None
