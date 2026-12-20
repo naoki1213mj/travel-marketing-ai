@@ -3132,7 +3132,7 @@ export function ReviewWorkbench({
                   sha256:{approvedArtifactSha.slice(0, 16)}…
                 </p>
               </div>
-              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
                 {/* Office 原本・テキスト原稿のどちらの承認案件でも、承認時に固定保存した提出版そのものを取り出せる */}
                 <button
                   type="button"
@@ -3964,7 +3964,7 @@ export function ReviewWorkbench({
                       )}
                     </div>
                   </div>
-                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                  <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
                     {isRealEstateShowcase(selectedPack) ? (
                       <>
                         {/* 不動産広告: 販売図面 Word（全4ページ・50 住戸 5 シートの物件一覧・デモ会議メモ付きで ① → ④ を積み上げ）を主導線に、画像 PDF の OCR を副導線に置く */}
@@ -4027,9 +4027,9 @@ export function ReviewWorkbench({
                       )}
                     </div>
                   </div>
-                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                  <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
                     {masterFile && (
-                      <span className="inline-flex max-w-[260px] items-center gap-1 rounded-full border border-teal-600/40 bg-teal-500/12 px-2.5 py-0.5 text-[11px] font-medium text-teal-800 dark:text-teal-200">
+                      <span className="inline-flex min-w-0 max-w-[min(260px,100%)] items-center gap-1 rounded-full border border-teal-600/40 bg-teal-500/12 px-2.5 py-0.5 text-[11px] font-medium text-teal-800 dark:text-teal-200">
                         <span className="min-w-0 truncate">
                           {fillTemplate(t('workbench.master.selected'), { name: masterFile.name })}
                         </span>
