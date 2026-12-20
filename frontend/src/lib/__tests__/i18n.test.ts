@@ -70,4 +70,24 @@ describe('i18n translations', () => {
       expect(missing, `Missing tool status translations in locale "${locale}"`).toEqual([])
     }
   })
+
+  it('keeps misleading page-count abbreviations and ledger jargon out of Japanese and Chinese UI strings', () => {
+    // 「4P」「2P」は「全4ページ」のように書き、「正本」「台帳」は「マスター」（中国語は「主数据」）にそろえる
+    const forbidden = /\b[24]P\b|正本|台帳|台账|突合|回付|決定論/
+    for (const locale of ['ja', 'zh'] as const) {
+      const offending = Object.entries(translations[locale]).filter(([, value]) => forbidden.test(value))
+      expect(offending, `Jargon found in locale "${locale}"`).toEqual([])
+    }
+    expect(translations.ja['workbench.intake.try_sample_word']).toBe('販売図面 Word（全4ページ）で試す')
+    expect(translations.ja['workbench.intake.try_sample_pdf']).toBe('画像マイソク PDF（全2ページ・OCR）')
+    expect(translations.zh['workbench.master.intake_label']).toContain('主数据')
+  })
+
+  it('keeps status emoji out of artifact verification labels so screen readers read plain text', () => {
+    for (const locale of locales) {
+      for (const key of ['workbench.artifact.matched', 'workbench.artifact.mismatched', 'workbench.artifact.invalid_approval']) {
+        expect(translations[locale][key]).not.toMatch(/\p{Extended_Pictographic}/u)
+      }
+    }
+  })
 })

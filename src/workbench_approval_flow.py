@@ -210,9 +210,9 @@ async def request_case_approval(
         raise RevisionConflictError("他の操作により案件が更新されました。最新状態を読み込んで再実行してください。")
     ensure_case_not_pending_review(case)
     if case.status == "approved":
-        raise ValueError("既に承認済みの案件です。修正版を回付する場合は 2 稿目を取り込むか新しい案件として作成してください。")
+        raise ValueError("既に承認済みの案件です。修正版の承認を依頼する場合は 2 稿目を取り込むか新しい案件として作成してください。")
 
-    safe_comment = normalize_approval_comment(request_comment, label="回付コメント")
+    safe_comment = normalize_approval_comment(request_comment, label="承認依頼コメント")
     email = sanitize_xml_text(reviewer_email or "").strip()[:254]
     if email and not _EMAIL_RE.fullmatch(email):
         raise ValueError("承認者のメールアドレスの形式が正しくありません。")
@@ -221,7 +221,7 @@ async def request_case_approval(
         acknowledge_open_high=acknowledge_open_high,
         acknowledge_office_exceptions=acknowledge_office_exceptions,
         comment=safe_comment,
-        comment_label="回付コメント（未解決事項の説明）",
+        comment_label="承認依頼コメント（未解決事項の説明）",
     )
 
     requested_by_id, requested_by_name, created_by_auth_mode = _requester(identity, owner_id, requester_name)
@@ -271,7 +271,7 @@ async def request_case_approval(
         try:
             await asyncio.to_thread(delete_review_token_lookup_sync, token_sha256)
         except StorageUnavailableError as cleanup_exc:
-            logger.error("回付失敗後の承認者トークン削除に失敗しました（TTL で失効）: %s", cleanup_exc)
+            logger.error("承認依頼の失敗後に承認者トークンを削除できませんでした（TTL で失効）: %s", cleanup_exc)
         raise
 
     # 回付中（pending_review）の確定後にだけ通知ワークフローを呼ぶ（CAS に敗れた要求の通知・未確定リンクの配布を防ぐ）
@@ -312,7 +312,7 @@ async def _record_workflow_delivery(case: ReviewCase, etag: str | None) -> None:
     try:
         await asyncio.to_thread(_save_case_atomic, updated, expected_revision=case.revision, expected_etag=etag)
     except (RevisionConflictError, StorageUnavailableError, ItemTooLargeError) as exc:
-        logger.warning("案件 %s の通知ワークフロー送付記録を保存できませんでした（回付は確定済み）: %s", case.case_id, exc)
+        logger.warning("案件 %s の通知ワークフロー送付記録を保存できませんでした（承認依頼は確定済み）: %s", case.case_id, exc)
         return
     request.delivery_mode = "workflow"
 
@@ -333,7 +333,7 @@ async def withdraw_case_approval(*, case_id: str, owner_id: str, expected_revisi
     if case.revision != base_revision:
         raise RevisionConflictError("他の操作により案件が更新されました。最新状態を読み込んで再実行してください。")
     if case.status != "pending_review" or case.review_request is None:
-        raise ValueError("承認者へ回付中の案件ではないため取り下げできません。")
+        raise ValueError("承認依頼中の案件ではないため取り下げできません。")
     token_sha256 = case.review_request.reviewer_token_sha256
     case.review_request = None
     case.status = "applied"
@@ -361,11 +361,11 @@ class ReviewPortalAccess:
 
 
 def _link_not_found() -> WorkbenchCodedError:
-    return _coded(404, "REVIEW_LINK_NOT_FOUND", "承認者リンクが無効か、既に決裁・取り下げ済みです。作成者に再回付を依頼してください。")
+    return _coded(404, "REVIEW_LINK_NOT_FOUND", "承認者リンクが無効か、既に決裁・取り下げ済みです。作成者に承認依頼を出し直してもらってください。")
 
 
 def _expired() -> WorkbenchCodedError:
-    return _coded(410, "REVIEW_TOKEN_EXPIRED", "承認者リンクの有効期限（7 日）が切れています。作成者に再回付を依頼してください。")
+    return _coded(410, "REVIEW_TOKEN_EXPIRED", "承認者リンクの有効期限（7 日）が切れています。作成者に承認依頼を出し直してもらってください。")
 
 
 async def resolve_review_portal_access(case_id: str, token: str, identity: RequestIdentity) -> ReviewPortalAccess:
@@ -388,7 +388,7 @@ async def resolve_review_portal_access(case_id: str, token: str, identity: Reque
         raise _link_not_found()
     request = case.review_request
     if case.status != "pending_review" or request is None:
-        raise _coded(409, "REVIEW_NOT_PENDING", "この案件は現在承認者へ回付されていません（取り下げ済み・決裁済みの可能性）。")
+        raise _coded(409, "REVIEW_NOT_PENDING", "この案件は現在承認依頼中ではありません（取り下げ済み・決裁済みの可能性）。")
     if not hmac.compare_digest(request.reviewer_token_sha256, token_sha256) or not hmac.compare_digest(
         request.request_id, lookup.get("request_id", "")
     ):
@@ -460,7 +460,7 @@ async def decide_case_from_review_portal(
     if identity["auth_mode"] == "delegated":
         caller_oid = identity["oid"]
         if (caller_oid and hmac.compare_digest(caller_oid, request.requested_by_id)) or identity["user_id"] == case.owner_id:
-            raise _coded(403, "SELF_APPROVAL_FORBIDDEN", "作成者本人は自分が回付した案件を決裁できません（職務分掌）。")
+            raise _coded(403, "SELF_APPROVAL_FORBIDDEN", "作成者本人は自分が承認を依頼した案件を決裁できません（職務分掌）。")
         approver_id = caller_oid or identity["user_id"]
         reviewer_display = (identity["upn"] or f"EntraID:{caller_oid}")[:120]
         auth_mode: Literal["reviewer_link_delegated", "reviewer_link_demo"] = "reviewer_link_delegated"
@@ -503,7 +503,7 @@ async def decide_case_from_review_portal(
     if base_revision != request.submitted_revision or not hmac.compare_digest(
         _sha256_text(_effective_document(case)), request.submitted_document_sha256
     ):
-        raise _coded(409, "REVIEW_CONTENT_CHANGED", "回付後に案件の内容が変更されたため承認できません。作成者に再回付を依頼してください。")
+        raise _coded(409, "REVIEW_CONTENT_CHANGED", "承認依頼の後に案件の内容が変更されたため承認できません。作成者に承認依頼を出し直してもらってください。")
     gates = evaluate_approval_gates(
         case,
         acknowledge_open_high=acknowledge_open_high,

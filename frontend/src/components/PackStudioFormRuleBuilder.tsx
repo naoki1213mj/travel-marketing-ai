@@ -35,7 +35,7 @@ const RULE_TYPES: ReadonlyArray<{ value: StructuredRuleType; fallback: string }>
   { value: 'prohibited_phrases', fallback: '禁止表現' },
   { value: 'required_disclosure', fallback: '必須記載' },
   { value: 'numeric_limit', fallback: '数値・割引上限' },
-  { value: 'master_column_check', fallback: '正本列突合' },
+  { value: 'master_column_check', fallback: 'マスター列の照合' },
   { value: 'ai_context_guideline', fallback: 'AI 文脈チェック観点' },
 ]
 
@@ -105,7 +105,7 @@ function parseKeywordGroups(raw: string, unnamedLabel: (index: number) => string
 
 /**
  * Pack Studio v2: 法務・業務担当者が正規表現を書かずにルールを足すためのフォーム。
- * 入力はサーバーの compile_structured_rule が ReDoS 安全な検査ルール・必須記載・正本列突合ルール・AI 文脈チェック観点へ決定的に変換する。
+ * 入力はサーバーの compile_structured_rule が ReDoS 安全な検査ルール・必須記載・マスター列の照合ルール・AI 文脈チェック観点へ決定的に変換する。
  */
 export function PackStudioFormRuleBuilder({ idPrefix, tx, onSubmit }: PackStudioFormRuleBuilderProps) {
   const [form, setForm] = useState<FormState>(INITIAL_FORM)
@@ -148,7 +148,7 @@ export function PackStudioFormRuleBuilder({ idPrefix, tx, onSubmit }: PackStudio
       const targetColumn = form.targetColumn.trim()
       if (!keyColumn || !targetColumn) {
         return {
-          error: tx('workbench.pack_studio.form.error.columns', '正本のキー列名と比較対象の列名を入力してください。'),
+          error: tx('workbench.pack_studio.form.error.columns', 'マスターのキー列名と比較対象の列名を入力してください。'),
         }
       }
       const tolerancePercent = Number(form.tolerancePercent)
@@ -170,10 +170,10 @@ export function PackStudioFormRuleBuilder({ idPrefix, tx, onSubmit }: PackStudio
       return {
         input: {
           ...base,
-          title: title || fillTemplate(tx('workbench.pack_studio.form.master_title_default', '正本「{target}」列の突合'), columns),
+          title: title || fillTemplate(tx('workbench.pack_studio.form.master_title_default', 'マスター「{target}」列の照合'), columns),
           citation:
             citation ||
-            fillTemplate(tx('workbench.pack_studio.form.master_citation_default', '正本台帳（{key} → {target}）'), columns),
+            fillTemplate(tx('workbench.pack_studio.form.master_citation_default', 'マスター（{key} → {target}）'), columns),
           master_key_column: keyColumn,
           master_target_column: targetColumn,
           tolerance_percent: tolerancePercent,
@@ -502,7 +502,7 @@ export function PackStudioFormRuleBuilder({ idPrefix, tx, onSubmit }: PackStudio
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <div className="min-w-0 space-y-1">
               <label htmlFor={fieldId('key-column')} className={LABEL}>
-                {tx('workbench.pack_studio.form.key_column', '正本のキー列名')}
+                {tx('workbench.pack_studio.form.key_column', 'マスターのキー列名')}
               </label>
               <input
                 id={fieldId('key-column')}
@@ -551,7 +551,7 @@ export function PackStudioFormRuleBuilder({ idPrefix, tx, onSubmit }: PackStudio
             <p id={fieldId('tolerance-hint')} className="text-[10px] leading-relaxed text-[var(--text-muted)]">
               {tx(
                 'workbench.pack_studio.form.tolerance_hint',
-                '価格・面積などの数値列で、正本の値からこの割合までの差を一致とみなします（0〜50%）。',
+                '価格・面積などの数値列で、マスターの値からこの割合までの差を一致とみなします（0〜50%）。',
               )}
             </p>
           </div>

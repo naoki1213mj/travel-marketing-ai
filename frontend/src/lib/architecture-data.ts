@@ -198,7 +198,7 @@ export const ARCH_TEXT: Record<ArchLocale, ArchUiText> = {
     flowGroup: '図に重ねる処理の流れ',
     flows: {
       all: '全体',
-      review: '根拠付き審査・原本修正',
+      review: '審査・原本修正',
       assist: 'AI 文脈補助・Web IQ',
       governance: '承認・ハッシュ監査',
       pipeline: '生成パイプライン (4IQ)',
@@ -539,7 +539,7 @@ const demo: Architecture = {
       icon: 'cosmos',
       band: 'data',
       cell: [2, 3],
-      role: '審査案件（原稿・指摘・採否・承認履歴）と会話履歴を保存する唯一の正本。',
+      role: '審査案件（原稿・指摘・採否・承認履歴）と会話履歴を一元管理するデータベース。',
       points: [
         'デモ本番環境では公開ネットワークアクセスを無効化し、Private Endpoint 経由で接続する構成（Bicep では環境設定で切替可）',
         '更新は ETag による楽観的排他（CAS）で、同時編集の上書きを防ぐ',
@@ -575,7 +575,7 @@ const demo: Architecture = {
       points: [
         '取り込みはパブリックエンドポイント経由（Azure Monitor Private Link Scope は未構成）',
         'Log Analytics の保持期間は 30 日',
-        '承認・採否の正本は Cosmos DB のハッシュ連鎖。ログは補助的な監査証跡',
+        '承認・採否の記録は Cosmos DB のハッシュ連鎖で一元管理。ログは補助的な監査証跡',
       ],
       production: 'Azure Monitor Private Link Scope で閉域取り込みにし、保持期間を社内規程に合わせて延ばす。',
     },
@@ -864,7 +864,7 @@ const production: Architecture = {
       icon: 'cosmos',
       band: 'data',
       cell: [3, 3],
-      role: '案件・指摘・採否・承認履歴の正本。原本そのものは置かない。',
+      role: '案件・指摘・採否・承認履歴を一元管理するデータベース。原本そのものは置かない。',
       points: [
         'Private Endpoint 経由のみ・ゾーン冗長・継続バックアップ',
         '原本はここに置かず、Blob のパスと SHA-256 だけを持つ',

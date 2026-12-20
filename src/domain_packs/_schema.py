@@ -154,7 +154,7 @@ class MasterColumnRule(BaseModel):
 
     rule_id: str = Field(..., min_length=1, max_length=64)
     title: str = Field(..., min_length=1, max_length=120)
-    category: str = Field(default="正本突合（カスタム列）", min_length=1, max_length=64)
+    category: str = Field(default="マスター照合（カスタム列）", min_length=1, max_length=64)
     severity: Literal["high", "medium", "low"] = "high"
     citation: str = Field(..., min_length=1, max_length=200)
     key_column: str = Field(..., min_length=1, max_length=64)

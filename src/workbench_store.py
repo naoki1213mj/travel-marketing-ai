@@ -220,7 +220,7 @@ def insert_case_sqlite(conn: sqlite3.Connection, case: ReviewCase) -> None:
 
 
 _PENDING_REVIEW_STATUS = "pending_review"
-_DELETE_LOCKED_MESSAGE = "承認者へ回付中の案件は削除できません。先に回付を取り下げてください。"
+_DELETE_LOCKED_MESSAGE = "承認依頼中の案件は削除できません。先に承認依頼を取り下げてください。"
 _DELETE_CONFLICT_MESSAGE = "他の操作により案件が同時に更新されたため削除を中止しました。最新状態を再読込してください。"
 
 

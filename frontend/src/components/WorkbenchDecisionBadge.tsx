@@ -15,14 +15,14 @@ const BUCKET_ICONS: Record<DecisionBucket, LucideIcon> = {
 
 interface WorkbenchDecisionBadgeProps {
   bucket: DecisionBucket
-  /** 会議合意と正本台帳の矛盾（Work IQ）。自動修正せず公開保留であることを明示する */
+  /** 会議合意とマスターの矛盾（Work IQ）。自動修正せず公開保留であることを明示する */
   workIqHold?: boolean
   /** 指摘の採否。却下済み（確認済み）の Work IQ 矛盾は「公開保留」のまま残さない */
   decision?: FindingDecision
   t: (key: string) => string
 }
 
-/** 指摘カード左上の意思決定バッジ: 公開阻止（赤）/ 要確認（アンバー）/ 参考（スレート） */
+/** 指摘カード左上の意思決定バッジ: 公開不可（赤）/ 要確認（アンバー）/ 参考（スレート） */
 export function WorkbenchDecisionBadge({ bucket, workIqHold = false, decision, t }: WorkbenchDecisionBadgeProps) {
   const Icon = BUCKET_ICONS[bucket]
   const holdReviewed = workIqHold && decision === 'rejected'

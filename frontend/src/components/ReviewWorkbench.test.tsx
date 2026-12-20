@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getDelegatedApiAuth } from '../lib/api-auth'
 import { translations } from '../lib/i18n'
 import type { PackStudioDraft } from '../lib/workbench-client'
@@ -163,10 +163,10 @@ const findJsonBody = (suffix: string): Record<string, unknown> | undefined => {
 
 // 日常ビュー（Pack 選択 <select>）と管理・提案ビュー（業種タブ）のどちらでも Pack 一覧の読込完了を待てる
 const waitForPacks = () => waitFor(() => expect(screen.getAllByText('社内提案レビュー').length).toBeGreaterThan(0))
-// 不動産広告は「4P 販売図面 Word で体験」が主導線（それ以外の Pack は「サンプルで体験」）
+// 不動産広告は「販売図面 Word（全4ページ）で試す」が主導線（それ以外の Pack は「サンプルで体験」）
 const sampleButton = () => screen.getByRole('button', { name: /^workbench\.intake\.try_sample(_word)?$/ })
 const loadSample = () => fireEvent.click(sampleButton())
-// 不動産広告のサンプルは 4P Word・デモ会議メモ付きの全 4IQ で審査する
+// 不動産広告のサンプルは販売図面 Word（全4ページ）・デモ会議メモ付きの全 4IQ で審査する
 const REAL_ESTATE_SAMPLE_BODY = {
   domain_id: 'real_estate',
   enable_llm_review: true,
@@ -178,6 +178,12 @@ const openMoreExports = () => fireEvent.click(screen.getByRole('button', { name:
 const docTabButton = (tab: 'visual' | 'original' | 'revised' | 'diff') =>
   screen.getByRole('button', { name: `workbench.tab.${tab}` })
 const openCaseMenu = () => fireEvent.click(screen.getByRole('button', { name: 'その他の操作' }))
+// 読み上げ用のライブリージョン。コピーボタンの吹き出しも role="status" のため、それ以外のちょうど 1 つを返す
+const liveStatus = () => {
+  const regions = screen.getAllByRole('status').filter((element) => !element.classList.contains('wb-copy-tip'))
+  expect(regions).toHaveLength(1)
+  return regions[0]
+}
 const findingCard = (findingId: string) => document.getElementById(`wb-finding-${findingId}`) as HTMLElement
 // 赤入れビュー（既定）にも指摘 ID のマーカーが出るため、ID の検索は指摘カードの中に限定する
 const findingIdQuery = (findingId: string) => ({ selector: `#wb-finding-${findingId} *` })
@@ -374,7 +380,7 @@ describe('ReviewWorkbench', () => {
     })
 
     // サーバーが approval_chain_valid=false を返したら赤の警告バナーが表示され、緑の OK バッジは出ないこと
-    // 単独承認（デモ・例外）は主操作の「承認者へ回付」ではなく「⋯」メニューから開く
+    // 単独承認（デモ・例外）は主操作の「承認を依頼」ではなく「⋯」メニューから開く
     openCaseMenu()
     fireEvent.click(screen.getByRole('button', { name: 'workbench.dual.single_approve' }))
     fireEvent.click(screen.getByRole('button', { name: /workbench\.approval\.button/ }))
@@ -545,7 +551,7 @@ describe('ReviewWorkbench', () => {
       expect(summary).toHaveTextContent('1 notes appended')
       expect(summary).not.toHaveTextContent('unmapped')
       // 結果は集中ライブリージョン (role=status) からも読み上げられる
-      expect(screen.getByRole('status')).toHaveTextContent('Applied 3 directly')
+      expect(liveStatus()).toHaveTextContent('Applied 3 directly')
 
       const exportCall = mockFetch.mock.calls.find((c) => String(c[0]).includes('/export?format=original'))
       expect((exportCall?.[1] as RequestInit)?.headers).toMatchObject({ Authorization: 'Bearer test-token' })
@@ -1166,7 +1172,7 @@ describe('ReviewWorkbench Phase 3 hardening', () => {
       expect(firstCard).toHaveAttribute('aria-current', 'true')
       fireEvent.keyDown(firstCard, { key: 'j' })
       expect(secondCard).toHaveAttribute('aria-current', 'true')
-      expect(screen.getByRole('status')).toHaveTextContent('2/2 REV-002')
+      expect(liveStatus()).toHaveTextContent('2/2 REV-002')
       fireEvent.keyDown(document.body, { key: 'ArrowUp', altKey: true })
       expect(firstCard).toHaveAttribute('aria-current', 'true')
       fireEvent.keyDown(document.body, { key: 'ArrowDown', altKey: true })
@@ -1296,7 +1302,7 @@ describe('ReviewWorkbench Phase 3.5 practitioner upgrades', () => {
       expect(summary).toHaveTextContent('Redline 2 applied')
       expect(summary).toHaveTextContent('from text')
       expect(summary).toHaveTextContent('1 unmapped')
-      expect(screen.getByRole('status')).toHaveTextContent('Redline 2 applied (from text) / 1 unmapped')
+      expect(liveStatus()).toHaveTextContent('Redline 2 applied (from text) / 1 unmapped')
 
       const exportCall = mockFetch.mock.calls.find((c) => String(c[0]).includes('/export?format=docx_redline'))
       expect(String(exportCall?.[0])).toContain('/export?format=docx_redline&expected_revision=2')
@@ -1353,6 +1359,12 @@ describe('ReviewWorkbench Phase 3.5 practitioner upgrades', () => {
     const strip = await screen.findByRole('group', { name: 'workbench.coverage.label' })
     expect(strip).toHaveTextContent('21/24 pages read')
     expect(strip).toHaveTextContent('3 image-only pages skipped')
+    // 空・画像のみの件数ピルが出ているときは「審査対象外あり」を重ねて出さず、件数ピルから内訳を開く
+    expect(within(strip).queryByRole('button', { name: '審査対象外あり' })).not.toBeInTheDocument()
+    expect(within(strip).getByRole('button', { name: '3 image-only pages skipped' })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    )
     // 手動確認の件数は折りたたみ中も要約行のピルで必ず見える（内訳は詳細に移して重複表示しない）
     expect(within(strip).getByRole('button', { name: '手動確認 2 件' })).toBeInTheDocument()
     expect(strip).not.toHaveTextContent('auto 3 / manual 2')
@@ -1432,7 +1444,7 @@ describe('ReviewWorkbench Phase 3.5 practitioner upgrades', () => {
     const newFindings = within(banner).getByRole('list', { name: 'workbench.recheck.new_findings_label' })
     expect(newFindings).toHaveTextContent('修正で生じた新規リスク')
     expect(newFindings).not.toHaveTextContent('残存する旧表記')
-    expect(screen.getByRole('status')).toHaveTextContent('resolved 1 / remaining 1 / new 1')
+    expect(liveStatus()).toHaveTextContent('resolved 1 / remaining 1 / new 1')
 
     expect(findJsonBody('/api/workbench/cases/case-123/review')).toMatchObject({
       expected_revision: 4,
@@ -1506,7 +1518,7 @@ describe('ReviewWorkbench Phase 3.5 practitioner upgrades', () => {
       expect(deleteCalls()).toHaveLength(1)
       expect(String(deleteCalls()[0][0])).toMatch(/\/api\/workbench\/cases\/case-123$/)
       expect((deleteCalls()[0][1] as RequestInit).headers).toMatchObject({ Authorization: 'Bearer test-token' })
-      expect(screen.getByRole('status')).toHaveTextContent('Deleted 提案書ドラフト. Original removed.')
+      expect(liveStatus()).toHaveTextContent('Deleted 提案書ドラフト. Original removed.')
       // 読み上げ専用の領域だけでなく、晴眼の利用者にも見える削除の受領バナーを出す（閉じられる）
       const visibleReceipts = screen
         .getAllByText('Deleted 提案書ドラフト. Original removed.')
@@ -1607,8 +1619,8 @@ describe('ReviewWorkbench Phase 4 UI', () => {
     expect(opener).toHaveFocus()
   })
 
-  it('opens the ビジュアル赤入れ view by default after review and quick-accepts with exactly the drafted replacement', async () => {
-    const labels: Record<string, string> = { 'workbench.tab.visual': 'ビジュアル赤入れ' }
+  it('opens the 赤入れプレビュー view by default after review and quick-accepts with exactly the drafted replacement', async () => {
+    const labels: Record<string, string> = { 'workbench.tab.visual': '赤入れプレビュー' }
     const templatedT = (key: string) => labels[key] ?? key
     const drafted = 'Microsoft Foundry（正式名称）'
     const acceptedCase = {
@@ -1631,7 +1643,7 @@ describe('ReviewWorkbench Phase 4 UI', () => {
     loadSample()
     await findFindingId('REV-001')
 
-    const visualTab = screen.getByRole('button', { name: 'ビジュアル赤入れ' })
+    const visualTab = screen.getByRole('button', { name: '赤入れプレビュー' })
     expect(visualTab).toHaveAttribute('aria-pressed', 'true')
     const visual = screen.getByTestId('wb-visual-document')
 
@@ -2433,12 +2445,12 @@ describe('ReviewWorkbench Phase 5 daily view / presenter mode', () => {
 })
 
 const PHASE7B_TEMPLATES: Record<string, string> = {
-  'workbench.master.citation_values': '正本「{expected}」／原稿「{observed}」',
+  'workbench.master.citation_values': 'マスター「{expected}」／資料「{observed}」',
   'workbench.tier.confidence': 'confidence {level}',
-  'workbench.master.selected': '正本: {name}',
-  'workbench.master.matched': '正本突合済: {filename} ({key})',
+  'workbench.master.selected': 'マスター: {name}',
+  'workbench.master.matched': 'マスター照合済み: {filename} ({key})',
   'workbench.master.ambiguous': '候補 {n} 件から選択',
-  'workbench.dual.pending_title': '承認依頼中（第 {n} 回回付）',
+  'workbench.dual.pending_title': '承認依頼中（{n} 回目）',
   'workbench.dual.returned_meta': '{name} · {at} · 第 {rev} 版',
   'workbench.artifact.mismatched_detail': '照合 SHA-256: {sha}',
   'workbench.export.approved_artifact_summary': '承認版を取得（SHA-256: {sha}）',
@@ -2513,7 +2525,7 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
     mockFetch.mockReset()
   })
 
-  it('shows 確定 / 正本不一致 (with the master cell citation) / AI確認候補 tier badges, filters by tier, and never bulk-accepts AI candidates', async () => {
+  it('shows 確定 / マスターと不一致 (with the master cell citation) / AI確認候補 tier badges, filters by tier, and never bulk-accepts AI candidates', async () => {
     mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
       if (isCasesEndpoint(url) && init?.method === 'POST') {
         return new Response(JSON.stringify({ case: TIERED_CASE }), { status: 201 })
@@ -2540,13 +2552,13 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
     const citation = within(masterCard).getByRole('group', { name: 'workbench.master.citation_label' })
     expect(citation).toHaveTextContent('物件台帳.xlsx / Sheet1!E4')
     expect(citation).toHaveTextContent('販売価格')
-    expect(citation).toHaveTextContent('正本「5,280万円」／原稿「4,980万円」')
+    expect(citation).toHaveTextContent('マスター「5,280万円」／資料「4,980万円」')
 
     const llmCard = findingCard('LLM-001')
     expect(within(llmCard).getByText('workbench.tier.llm_candidate')).toBeInTheDocument()
     expect(llmCard).toHaveTextContent('confidence workbench.tier.confidence.medium')
 
-    // 一括採用は確定・正本の 2 件だけ（AI確認候補は人が個別に判断する）
+    // 一括採用は確定・マスターの 2 件だけ（AI確認候補は人が個別に判断する）
     fireEvent.click(screen.getByRole('button', { name: /workbench\.action\.accept_auto_fixable \(2\)/ }))
     await waitFor(() => expect(findJsonBody('/findings/bulk-decision')).toBeTruthy())
     expect(findJsonBody('/findings/bulk-decision')?.finding_ids).toEqual(['REV-001', 'MST-001'])
@@ -2673,7 +2685,7 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
     fireEvent.change(screen.getByLabelText('workbench.master.intake_label'), {
       target: { files: [new File(['xlsx-bytes'], '物件台帳.xlsx')] },
     })
-    expect(screen.getByText('正本: 物件台帳.xlsx')).toBeInTheDocument()
+    expect(screen.getByText('マスター: 物件台帳.xlsx')).toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
 
     // 正本を添付した原稿はファイル取込 API で送り、二層審査も既定 ON で送る
@@ -2700,7 +2712,7 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
     })
     await waitFor(() =>
       expect(screen.getByRole('group', { name: 'workbench.master.status_label' })).toHaveTextContent(
-        '正本突合済: 物件台帳.xlsx (P-003 パークタワー)',
+        'マスター照合済み: 物件台帳.xlsx (P-003 パークタワー)',
       ),
     )
     expect(screen.getByText('workbench.master.manual_suffix')).toBeInTheDocument()
@@ -2711,7 +2723,7 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
     })
     await waitFor(() =>
       expect(screen.getByRole('group', { name: 'workbench.master.status_label' })).toHaveTextContent(
-        '正本突合済: 価格表.csv (P-003 パークタワー)',
+        'マスター照合済み: 価格表.csv (P-003 パークタワー)',
       ),
     )
     const attachForm = formDataOf('/api/workbench/cases/case-123/master-data')
@@ -2770,7 +2782,7 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
         acknowledge_office_exceptions: false,
       })
 
-      const banner = await screen.findByRole('group', { name: '承認依頼中（第 1 回回付）' })
+      const banner = await screen.findByRole('group', { name: '承認依頼中（1 回目）' })
       expect(banner).toHaveTextContent('workbench.dual.pending_lock')
       const expectedUrl = `${window.location.origin}/?review_case_id=case-123#reviewer_token=tok-abc`
       expect(within(banner).getByLabelText('workbench.dual.link_label')).toHaveValue(expectedUrl)
@@ -2795,7 +2807,7 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
       fireEvent.click(within(banner).getByRole('button', { name: 'workbench.dual.withdraw' }))
       await waitFor(() => expect(findJsonBody('/withdraw-approval')).toEqual({ expected_revision: 5 }))
       await waitFor(() =>
-        expect(screen.queryByRole('group', { name: '承認依頼中（第 1 回回付）' })).not.toBeInTheDocument(),
+        expect(screen.queryByRole('group', { name: '承認依頼中（1 回目）' })).not.toBeInTheDocument(),
       )
       expect(within(findingCard('REV-001')).getByRole('button', { name: 'workbench.decision.reject' })).toBeEnabled()
       expect(screen.getByRole('button', { name: 'workbench.dual.request_button' })).toBeEnabled()
@@ -3158,7 +3170,7 @@ describe('ReviewWorkbench Phase 7B workbench core', () => {
     await findFindingId('REV-001')
 
     const masterStatus = screen.getByRole('group', { name: 'workbench.master.status_label' })
-    expect(masterStatus).toHaveTextContent('正本突合済: 物件台帳.xlsx (P-003 パークタワー)')
+    expect(masterStatus).toHaveTextContent('マスター照合済み: 物件台帳.xlsx (P-003 パークタワー)')
     expect(within(masterStatus).getByRole('combobox', { name: 'workbench.master.row_select_label' })).toBeEnabled()
     const rowNumber = within(masterStatus).getByRole('spinbutton', { name: 'workbench.master.row_number_label' })
     expect(rowNumber).toHaveAttribute('min', '1')
@@ -3307,12 +3319,12 @@ describe('ReviewWorkbench Phase 7C real-file sample and organization packs', () 
     expect(findJsonBody(SAMPLE_CASE_URL)).toEqual(REAL_ESTATE_SAMPLE_BODY)
     expect(createCaseCalls()).toHaveLength(1)
     expect(mockFetch.mock.calls.some((c) => String(c[0]).endsWith('/api/workbench/cases/upload'))).toBe(false)
-    expect(screen.getByRole('status')).toHaveTextContent('Word 原本・正本台帳サンプルを取り込んで審査しました。')
+    expect(liveStatus()).toHaveTextContent('Word 原本とマスターのサンプルを取り込んで審査しました。')
     expect(docTabButton('visual')).toHaveAttribute('aria-pressed', 'true')
 
     // 正本台帳とセル単位で突合済みで、取込済みの Word 原本は書式維持で出力できる
     expect(screen.getByRole('group', { name: 'workbench.master.status_label' })).toHaveTextContent(
-      '正本突合済: sample_property_master.xlsx (P-001)',
+      'マスター照合済み: sample_property_master.xlsx (P-001)',
     )
     openMoreExports()
     expect(screen.getByRole('button', { name: /workbench\.export\.original_button/ })).toBeInTheDocument()
@@ -3346,7 +3358,7 @@ describe('ReviewWorkbench Phase 7C real-file sample and organization packs', () 
     await waitFor(() => expect(packSelect).toHaveValue('real_estate'))
     loadSample()
     await findFindingId('REV-001')
-    expect(screen.getByRole('status')).toHaveTextContent('正本台帳サンプルを突合して審査しました。')
+    expect(liveStatus()).toHaveTextContent('マスターのサンプルと照合して審査しました。')
     // Word 原本を使わないテキストのサンプルでも、再編集ではキャッシュ済みの Pack 原稿ではなく、サーバーが審査した案件の本文に戻す
     openCaseMenu()
     fireEvent.click(screen.getByRole('button', { name: 'workbench.action.edit_original' }))
@@ -3354,7 +3366,7 @@ describe('ReviewWorkbench Phase 7C real-file sample and organization packs', () 
     expect(screen.getByLabelText('workbench.title.label')).toHaveValue(OFFICE_SAMPLE_CASE.title)
     expect(screen.getByLabelText('workbench.document.label')).not.toHaveValue('不動産広告 の審査対象原稿')
 
-    // 手元の正本を選んでいても、体験ボタン（4P Word・画像 PDF）は同梱サンプル専用 API だけを呼び、sample.md へ化けない
+    // 手元の正本を選んでいても、体験ボタン（販売図面 Word・画像 PDF）は同梱サンプル専用 API だけを呼び、sample.md へ化けない
     fireEvent.change(screen.getByLabelText('workbench.master.intake_label'), {
       target: { files: [new File(['xlsx-bytes'], '自社物件台帳.xlsx')] },
     })
@@ -3364,7 +3376,7 @@ describe('ReviewWorkbench Phase 7C real-file sample and organization packs', () 
     await findFindingId('REV-001')
     openCaseMenu()
     fireEvent.click(screen.getByRole('button', { name: 'workbench.action.edit_original' }))
-    expect(screen.getByText('正本: 自社物件台帳.xlsx')).toBeInTheDocument()
+    expect(screen.getByText('マスター: 自社物件台帳.xlsx')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'workbench.intake.try_sample_pdf' }))
     await waitFor(() => expect(createCaseCalls()).toHaveLength(3))
     const sampleBodies = mockFetch.mock.calls
@@ -3376,7 +3388,7 @@ describe('ReviewWorkbench Phase 7C real-file sample and organization packs', () 
     await findFindingId('REV-001')
     openCaseMenu()
     fireEvent.click(screen.getByRole('button', { name: 'workbench.action.edit_original' }))
-    expect(screen.getByText('正本: 自社物件台帳.xlsx')).toBeInTheDocument()
+    expect(screen.getByText('マスター: 自社物件台帳.xlsx')).toBeInTheDocument()
   })
 
   it('groups organization-shared packs right after the primary packs and badges them in the admin tabs', async () => {
@@ -3594,14 +3606,14 @@ describe('ReviewWorkbench Phase 8 live-demo UI', () => {
     const intakeInput = container.querySelector('input[type="file"].hidden') as HTMLInputElement
     expect(intakeInput.accept).toContain('.png,.jpg,.jpeg')
 
-    // 不動産広告は 4P 販売図面 Word を主導線、画像マイソク PDF（OCR）を副導線にした 1 行の体験ボタン
+    // 不動産広告は販売図面 Word（全4ページ）を主導線、画像マイソク PDF（OCR）を副導線にした 1 行の体験ボタン
     expect(screen.getByRole('button', { name: 'workbench.intake.try_sample_word' })).toBeEnabled()
     expect(screen.queryByRole('button', { name: 'workbench.intake.try_sample' })).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'workbench.intake.try_sample_pdf' }))
     await findFindingId('REV-001')
     expect(findJsonBody(SAMPLE_CASE_URL)).toEqual({ ...REAL_ESTATE_SAMPLE_BODY, sample_variant: 'pdf_image' })
-    expect(screen.getByRole('status')).toHaveTextContent('workbench.announce.sample_pdf_image')
-    expect(screen.getByRole('status')).toHaveTextContent('workbench.announce.sample_meeting_note')
+    expect(liveStatus()).toHaveTextContent('workbench.announce.sample_pdf_image')
+    expect(liveStatus()).toHaveTextContent('workbench.announce.sample_meeting_note')
 
     // 他の業種は従来どおり「サンプルで体験」だけを出し、画像 PDF サンプルは出さない
     fireEvent.change(packSelect, { target: { value: 'travel' } })
@@ -3653,7 +3665,7 @@ describe('ReviewWorkbench Phase 8 live-demo UI', () => {
     await waitFor(() => expect(iqLayerButton(bar, 'foundry_only')).toHaveAttribute('aria-pressed', 'true'))
     expect(queryFindingId('REV-001')).not.toBeInTheDocument()
     expect(getFindingId('REV-004')).toBeInTheDocument()
-    expect(screen.getByRole('status')).toHaveTextContent('workbench.iq_layer.announce')
+    expect(liveStatus()).toHaveTextContent('workbench.iq_layer.announce')
   })
 
   it('puts decision buckets first, keeps the server order, and tucks sources, sent queries and sheets into one disclosure', async () => {
@@ -4024,14 +4036,35 @@ describe('ReviewWorkbench rubber-duck Round 1 fixes', () => {
       'workbench.iq_layer.foundry_fabric_work_demo',
       'workbench.iq_layer.full_4iq',
     ])
-    expect(bar).toHaveTextContent('② ＋正本台帳（Excel）')
-    expect(bar).toHaveTextContent('③ ＋会議メモ（デモ）')
-    expect(bar).toHaveTextContent('④ ＋現行法令（e-Gov）')
-    // 動いていない Fabric IQ・ライブ Work IQ・Web IQ を名乗らない
+    const layerButtons = within(bar).getAllByRole('button')
+    // 段名は短く固定し、実際に使った取得元は副題で示す（添付 Excel・デモ用メモ・e-Gov API）
+    expect(layerButtons[1]).toHaveTextContent('② ＋マスター 添付 Excel')
+    expect(layerButtons[2]).toHaveTextContent('③ ＋会議メモ デモ用メモ')
+    expect(layerButtons[3]).toHaveTextContent('④ ＋現行法令 e-Gov API')
+    // 動いていない Fabric IQ・ライブ Work IQ・Web IQ を名乗らない（詳しい説明は title だけに出す）
     expect(bar).not.toHaveTextContent('全 4IQ')
-    expect(bar).not.toHaveTextContent('＋Fabric IQ')
-    expect(bar).not.toHaveTextContent('＋Work IQ')
-    expect(bar).not.toHaveTextContent('＋法令・Web IQ')
+    expect(bar).not.toHaveTextContent('Fabric IQ')
+    expect(bar).not.toHaveTextContent('Work IQ')
+    expect(bar).not.toHaveTextContent('Web IQ')
+    expect(layerButtons[1]).toHaveAttribute('title', translations.ja['workbench.iq_layer.foundry_fabric_excel_hint'])
+    // デスクトップで省略記号に切れないよう、どの段名・副題も短く保つ
+    const variants = [
+      'foundry_only',
+      'foundry_fabric',
+      'foundry_fabric_live',
+      'foundry_fabric_excel',
+      'foundry_fabric_csv',
+      'foundry_fabric_work',
+      'foundry_fabric_work_live',
+      'foundry_fabric_work_demo',
+      'full_4iq',
+      'full_4iq_web',
+      'full_4iq_web_idle',
+    ]
+    for (const variant of variants) {
+      expect(translations.ja[`workbench.iq_layer.${variant}`].length).toBeLessThanOrEqual(8)
+      expect(translations.ja[`workbench.iq_layer.${variant}_source`].length).toBeLessThanOrEqual(12)
+    }
     expect(screen.queryByText(/全 4IQ/)).not.toBeInTheDocument()
   })
 
@@ -4105,7 +4138,7 @@ describe('ReviewWorkbench rubber-duck Round 1 fixes', () => {
     expect(reviewBodies[1]).toMatchObject({ iq_layer_mode: 'full_4iq', enable_web_iq: true })
     // Web IQ が実際に外部照会した結果を受け取ってから「＋法令・Web IQ」と表示する
     await waitFor(() => expect(fourthLabelKey(reloadedBar)).toBe('workbench.iq_layer.full_4iq_web'))
-    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('workbench.iq_layer.announce'))
+    await waitFor(() => expect(liveStatus()).toHaveTextContent('workbench.iq_layer.announce'))
   })
 
   it('sends enable_web_iq only when Web IQ is enabled by the admin host, without claiming Web IQ ran (B8 / R2-N4)', async () => {
@@ -4402,5 +4435,540 @@ describe('ReviewWorkbench rubber-duck Round 2 fixes', () => {
     expect(within(textCard).getByRole('button', { name: 'workbench.master_cell.open' })).toBeEnabled()
     expect(within(textCard).queryByText('workbench.master_cell.percent_locked')).not.toBeInTheDocument()
     expect(mockFetch.mock.calls.some((c) => (c[1] as RequestInit | undefined)?.method === 'PATCH')).toBe(false)
+  })
+})
+
+const PRODUCTIVITY_CASE = {
+  ...SAMPLE_CASE,
+  title: '2027年春 販売図面',
+  findings: [
+    SAMPLE_CASE.findings[0],
+    {
+      ...SAMPLE_CASE.findings[0],
+      finding_id: 'REV-002',
+      rule_id: 'MASTER-PRICE-MISMATCH',
+      severity: 'high',
+      decision_bucket: 'block_publish',
+      detection_tier: 'master_data',
+      title: '販売価格がマスターと不一致',
+      location: 'L2',
+      line_number: 2,
+      original_excerpt: '4,980万円',
+      issue: '物件一覧の販売価格と異なります。',
+      suggested_replacement: '5,280万円',
+      evidence_source: 'master_data',
+      evidence_citation: '物件一覧 住戸価格!F2',
+      master_citation: {
+        filename: '物件一覧.xlsx',
+        sheet_name: '住戸価格',
+        cell_ref: 'F2',
+        record_key: '301',
+        field_name: '販売価格',
+        expected_value: '5,280万円',
+        observed_value: '4,980万円',
+      },
+    },
+    {
+      ...SAMPLE_CASE.findings[0],
+      finding_id: 'REV-003',
+      severity: 'low',
+      decision_bucket: 'reference',
+      title: 'ＡＢＣ表記の確認',
+      location: 'L2',
+      line_number: 2,
+      suggested_replacement: null,
+    },
+  ],
+}
+
+type PatchRecord = { id: string; decision: string }
+
+/** 3 件の指摘を持つ案件で審査を終え、採否の PATCH を記録しながら応答する（bodies を渡すと送信内容もすべて記録する） */
+const renderProductivityCase = async (options: { initialCase?: object; bodies?: Record<string, unknown>[] } = {}) => {
+  const patches: PatchRecord[] = []
+  let current = (options.initialCase ?? PRODUCTIVITY_CASE) as typeof PRODUCTIVITY_CASE
+  mockWorkbenchApi(SAMPLE_DOMAINS, (url, init) => {
+    if (isCasesEndpoint(url) && init?.method === 'POST') {
+      return new Response(JSON.stringify({ case: current }), { status: 201 })
+    }
+    if (url.includes('/findings/') && init?.method === 'PATCH') {
+      const id = decodeURIComponent(url.split('/findings/')[1] ?? '')
+      const body = JSON.parse(String(init.body)) as { decision: string }
+      patches.push({ id, decision: body.decision })
+      options.bodies?.push({ id, ...body })
+      current = {
+        ...current,
+        revision: current.revision + 1,
+        findings: current.findings.map((f) => (f.finding_id === id ? { ...f, decision: body.decision } : f)),
+      }
+      return new Response(JSON.stringify({ case: current }), { status: 200 })
+    }
+    return undefined
+  })
+  render(<ReviewWorkbench t={t} />)
+  await waitForPacks()
+  loadSample()
+  await findFindingId('REV-003')
+  return patches
+}
+
+const setClipboard = (writeText: ((text: string) => Promise<void>) | undefined) =>
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: writeText ? { writeText } : undefined })
+
+describe('ReviewWorkbench Phase 8.5 productivity features', () => {
+  beforeEach(() => {
+    mockFetch.mockReset()
+  })
+
+  afterEach(() => {
+    Reflect.deleteProperty(navigator, 'clipboard')
+  })
+
+  it('filters findings by NFKC keyword search with / to focus, Esc to clear, and a distinct no-results state', async () => {
+    await renderProductivityCase()
+    const search = screen.getByRole('searchbox', { name: '指摘を検索' })
+    expect(search).toHaveAttribute('aria-keyshortcuts', '/')
+
+    // / はワークベンチ内にフォーカスがあるときだけ検索欄へ移し、/ 自体は入力しない
+    const editButton = within(findingCard('REV-001')).getByRole('button', { name: '編集して採用' })
+    act(() => editButton.focus())
+    expect(fireEvent.keyDown(editButton, { key: '/' })).toBe(false)
+    expect(search).toHaveFocus()
+    expect(search).toHaveValue('')
+
+    // 全角・半角と大文字・小文字は NFKC 正規化でそろえる
+    fireEvent.change(search, { target: { value: 'abc' } })
+    expect(renderedFindingOrder()).toEqual(['REV-003'])
+    // マスターのセル値（期待値・記載値）や行番号・ID も検索対象。空白区切りは AND
+    fireEvent.change(search, { target: { value: '５，２８０万' } })
+    expect(renderedFindingOrder()).toEqual(['REV-002'])
+    fireEvent.change(search, { target: { value: 'rev-00 L2' } })
+    expect(renderedFindingOrder()).toEqual(['REV-002', 'REV-003'])
+
+    // 該当なしは「指摘なし」と区別して案内し、その場で検索をクリアできる
+    fireEvent.change(search, { target: { value: '存在しない語' } })
+    const noResults = screen.getByText('該当する指摘がありません').parentElement as HTMLElement
+    expect(noResults).toHaveTextContent('「存在しない語」に一致する指摘は見つかりませんでした。')
+    expect(screen.queryByText('workbench.findings.none')).not.toBeInTheDocument()
+    fireEvent.click(within(noResults).getByRole('button', { name: '検索をクリア' }))
+    expect(search).toHaveValue('')
+    expect(search).toHaveFocus()
+    expect(renderedFindingOrder()).toEqual(['REV-002', 'REV-001', 'REV-003'])
+
+    // Esc は入力があれば消去し、空なら検索欄から離れる
+    fireEvent.change(search, { target: { value: 'abc' } })
+    fireEvent.keyDown(search, { key: 'Escape' })
+    expect(search).toHaveValue('')
+    expect(search).toHaveFocus()
+    fireEvent.keyDown(search, { key: 'Escape' })
+    expect(search).not.toHaveFocus()
+  })
+
+  it('copies a readable summary and single findings, never disabling the buttons, with status bubbles and toasts', async () => {
+    const writeText = vi.fn(async (text: string) => {
+      void text
+    })
+    setClipboard(writeText)
+    await renderProductivityCase()
+
+    const copyAll = screen.getByRole('button', { name: '指摘をコピー' })
+    fireEvent.click(copyAll)
+    await waitFor(() => expect(copyAll).toHaveAttribute('data-copied'))
+    expect(copyAll).toBeEnabled()
+    const summary = writeText.mock.calls[0][0]
+    expect(summary.split('\n').slice(0, 2)).toEqual([
+      '審査結果：2027年春 販売図面（第 2 版）',
+      '指摘 3 件（公開不可 1 件 / 要確認 1 件 / 参考 1 件）・採用 0 件・未対応 3 件',
+    ])
+    expect(summary).toContain('1. 【公開不可】 L2 販売価格がマスターと不一致（REV-002）')
+    expect(summary).toContain('   マスター照合：マスター「5,280万円」／資料「4,980万円」（物件一覧.xlsx / 住戸価格!F2）')
+    expect(summary).not.toMatch(/workbench\.|[{}]/)
+    const bubble = copyAll.nextElementSibling as HTMLElement
+    expect(bubble).toHaveAttribute('role', 'status')
+    expect(bubble).toHaveTextContent('コピーしました')
+    const notifications = screen.getByRole('region', { name: '通知' })
+    expect(within(notifications).getByText('指摘 3 件の要約をコピーしました')).toBeInTheDocument()
+
+    // 同じ結果が続いても読み上げ直されるよう、直前と同じ文言には不可視のスペースを足す
+    const firstMessage = bubble.textContent
+    fireEvent.click(copyAll)
+    await waitFor(() => {
+      expect(bubble.textContent?.trim()).toBe('コピーしました')
+      expect(bubble.textContent).not.toBe(firstMessage)
+    })
+
+    // 指摘カードごとのコピーは対象の ID とタイトルを名前に含め、1 件分だけを書き込む
+    const cardCopy = within(findingCard('REV-002')).getByRole('button', {
+      name: 'REV-002「販売価格がマスターと不一致」をコピー',
+    })
+    fireEvent.click(cardCopy)
+    await waitFor(() => expect(cardCopy).toHaveAttribute('data-copied'))
+    const single = writeText.mock.calls.at(-1)?.[0] ?? ''
+    expect(single.split('\n')[0]).toBe('【公開不可】 L2 販売価格がマスターと不一致（REV-002）')
+    expect(single).toContain('修正案：「4,980万円」→「5,280万円」')
+    expect(single).not.toContain('REV-001')
+    expect(within(notifications).getByText('REV-002 をコピーしました')).toBeInTheDocument()
+
+    // 書き込みに失敗したら失敗を示し、再試行できるようボタンは有効のまま残す
+    writeText.mockRejectedValueOnce(new DOMException('denied', 'NotAllowedError'))
+    fireEvent.click(copyAll)
+    await waitFor(() => expect(copyAll).toHaveAttribute('data-failed'))
+    expect(copyAll).toBeEnabled()
+    expect(copyAll).not.toHaveAttribute('data-copied')
+    expect(bubble).toHaveTextContent('コピーできませんでした')
+    expect(
+      within(notifications).getByText('クリップボードに書き込めませんでした。ブラウザの権限を確認してください。'),
+    ).toBeInTheDocument()
+  })
+
+  it('accepts, rejects and edits with a / r / e only inside the findings pane and toggles the shortcut help with ?', async () => {
+    const patches = await renderProductivityCase()
+    const acceptButtonOf = (id: string) => within(findingCard(id)).getByRole('button', { name: 'workbench.decision.accept' })
+
+    // ペインの外・入力欄の中では単一キーのショートカットに反応しない
+    fireEvent.keyDown(document.body, { key: 'a' })
+    fireEvent.keyDown(screen.getByRole('searchbox', { name: '指摘を検索' }), { key: 'a' })
+    expect(patches).toEqual([])
+
+    // a: フォーカスのある指摘カードを採用し、そのカードを選択する
+    const firstEdit = within(findingCard('REV-001')).getByRole('button', { name: '編集して採用' })
+    act(() => firstEdit.focus())
+    expect(fireEvent.keyDown(firstEdit, { key: 'a' })).toBe(false)
+    await waitFor(() => expect(patches).toEqual([{ id: 'REV-001', decision: 'accepted' }]))
+    expect(findingCard('REV-001')).toHaveAttribute('aria-current', 'true')
+    await waitFor(() => expect(acceptButtonOf('REV-002')).toBeEnabled())
+
+    // r: 却下
+    const secondEdit = within(findingCard('REV-002')).getByRole('button', { name: '編集して採用' })
+    act(() => secondEdit.focus())
+    fireEvent.keyDown(secondEdit, { key: 'r' })
+    await waitFor(() => expect(patches.at(-1)).toEqual({ id: 'REV-002', decision: 'rejected' }))
+    await waitFor(() => expect(acceptButtonOf('REV-003')).toBeEnabled())
+
+    // e: 編集欄を開いて置換テキストへフォーカスを移す。入力中の e は編集欄を閉じない
+    const thirdEdit = within(findingCard('REV-003')).getByRole('button', { name: '編集して採用' })
+    act(() => thirdEdit.focus())
+    fireEvent.keyDown(thirdEdit, { key: 'e' })
+    const replacement = await screen.findByLabelText('REV-003 replacement')
+    await waitFor(() => expect(replacement).toHaveFocus())
+    fireEvent.keyDown(replacement, { key: 'e' })
+    expect(screen.getByLabelText('REV-003 replacement')).toBeInTheDocument()
+    expect(thirdEdit).toHaveAttribute('aria-expanded', 'true')
+
+    // ?: ショートカット一覧を開閉する（Esc・外側の押下でも閉じる）
+    const helpButton = screen.getByRole('button', { name: 'キーボードショートカット' })
+    act(() => thirdEdit.focus())
+    fireEvent.keyDown(thirdEdit, { key: '?' })
+    const help = screen.getByRole('group', { name: 'キーボードショートカット' })
+    expect(helpButton).toHaveAttribute('aria-expanded', 'true')
+    expect(within(help).getByText('選択中の指摘を採用')).toBeInTheDocument()
+    expect(within(help).getByText('指摘を検索')).toBeInTheDocument()
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+    expect(screen.queryByRole('group', { name: 'キーボードショートカット' })).not.toBeInTheDocument()
+    expect(helpButton).toHaveFocus()
+    fireEvent.click(helpButton)
+    expect(screen.getByRole('group', { name: 'キーボードショートカット' })).toBeInTheDocument()
+    fireEvent.pointerDown(document.body)
+    expect(screen.queryByRole('group', { name: 'キーボードショートカット' })).not.toBeInTheDocument()
+
+    // モーダルの <dialog> が開いている間は反応しない
+    const dialog = document.createElement('dialog')
+    dialog.setAttribute('open', '')
+    document.body.append(dialog)
+    try {
+      act(() => firstEdit.focus())
+      fireEvent.keyDown(firstEdit, { key: 'r' })
+      fireEvent.keyDown(firstEdit, { key: '?' })
+      expect(patches).toHaveLength(2)
+      expect(screen.queryByRole('group', { name: 'キーボードショートカット' })).not.toBeInTheDocument()
+    } finally {
+      dialog.remove()
+    }
+  })
+
+  it('keeps the card badge row lean, moves the review mode into the evidence disclosure, and adds a pane switcher and view toolbar', async () => {
+    await renderProductivityCase()
+
+    // 「公開不可」の隣に同じ意味の「重大」を重ねない（「要確認」の「注意」は残す）
+    expect(within(findingCard('REV-002')).queryByText('重大')).not.toBeInTheDocument()
+    expect(within(findingCard('REV-001')).getByText('注意')).toBeInTheDocument()
+
+    // 審査方式は指摘一覧の見出しではなく、根拠の折りたたみ（開閉アニメーション付き）の中で示す
+    const mode = document.querySelector('[data-review-mode]')
+    expect(mode?.closest('details')).toHaveClass('wb-disclosure')
+
+    // lg 未満の 1 列表示では資料と指摘一覧を切り替える
+    const switcher = screen.getByRole('group', { name: '表示するペイン' })
+    const documentButton = within(switcher).getByRole('button', { name: '資料' })
+    const findingsButton = within(switcher).getByRole('button', { name: '指摘一覧（3）' })
+    expect(documentButton).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(findingsButton)
+    expect(findingsButton).toHaveAttribute('aria-pressed', 'true')
+    expect(document.getElementById(documentButton.getAttribute('aria-controls') ?? '')).toHaveClass('max-lg:hidden')
+    expect(document.getElementById(findingsButton.getAttribute('aria-controls') ?? '')).not.toHaveClass('max-lg:hidden')
+
+    // 資料の表示切替は toolbar。focusgroup 非対応環境では矢印キーで移動する roving tabindex を入れる
+    const toolbar = screen.getByRole('toolbar', { name: 'workbench.doc.view_label' })
+    expect(toolbar).toHaveAttribute('focusgroup', 'toolbar wrap')
+    const tabs = within(toolbar).getAllByRole('button')
+    expect(tabs.map((tab) => tab.tabIndex)).toEqual([0, -1, -1, -1])
+    act(() => tabs[0].focus())
+    fireEvent.keyDown(tabs[0], { key: 'ArrowRight' })
+    expect(tabs[1]).toHaveFocus()
+    expect(tabs.map((tab) => tab.tabIndex)).toEqual([-1, 0, -1, -1])
+    fireEvent.keyDown(tabs[1], { key: 'End' })
+    expect(tabs[3]).toHaveFocus()
+    fireEvent.keyDown(tabs[3], { key: 'ArrowRight' })
+    expect(tabs[0]).toHaveFocus()
+    fireEvent.keyDown(tabs[0], { key: 'ArrowLeft' })
+    expect(tabs[3]).toHaveFocus()
+    fireEvent.keyDown(tabs[3], { key: 'Home' })
+    expect(tabs[0]).toHaveFocus()
+  })
+})
+
+const VALID_APPROVAL = {
+  approval_id: 'APR-0001',
+  approved_revision: 2,
+  approver_id: 'u1',
+  approver_name: '審査部長',
+  approver_auth_mode: 'local_demo',
+  approval_comment: '承認',
+  approved_at: '2026-12-16T00:05:00+00:00',
+  original_doc_sha256: 'a'.repeat(64),
+  revised_doc_sha256: 'b'.repeat(64),
+  findings_sha256: 'c'.repeat(64),
+  previous_chain_hash: 'GENESIS',
+  chain_hash: 'd'.repeat(64),
+  valid: true,
+  invalidated_reason: '',
+}
+
+describe('ReviewWorkbench rubber-duck Round 3 shortcut and copy fixes', () => {
+  beforeEach(() => {
+    mockFetch.mockReset()
+  })
+
+  afterEach(() => {
+    Reflect.deleteProperty(navigator, 'clipboard')
+    Reflect.deleteProperty(window, 'matchMedia')
+  })
+
+  const acceptButtonOf = (id: string) => within(findingCard(id)).getByRole('button', { name: 'workbench.decision.accept' })
+  const editButtonOf = (id: string) => within(findingCard(id)).getByRole('button', { name: '編集して採用' })
+
+  it('never runs a / r / e on a selected finding that the search hides (B1)', async () => {
+    const patches = await renderProductivityCase()
+    const search = screen.getByRole('searchbox', { name: '指摘を検索' })
+    fireEvent.click(findingCard('REV-002'))
+    expect(findingCard('REV-002')).toHaveAttribute('aria-current', 'true')
+
+    // 検索で 0 件にして「検索をクリア」へ移っても、隠れた REV-002 は却下・採用・編集しない（キーも消費しない）
+    fireEvent.change(search, { target: { value: '存在しない語' } })
+    expect(renderedFindingOrder()).toEqual([])
+    const noResults = screen.getByText('該当する指摘がありません').parentElement as HTMLElement
+    const clearButton = within(noResults).getByRole('button', { name: '検索をクリア' })
+    act(() => clearButton.focus())
+    expect(fireEvent.keyDown(clearButton, { key: 'r' })).toBe(true)
+    expect(fireEvent.keyDown(clearButton, { key: 'a' })).toBe(true)
+    expect(fireEvent.keyDown(clearButton, { key: 'e' })).toBe(true)
+
+    // 一部だけが表示されているときも、表示外の選択中の指摘には実行しない
+    fireEvent.change(search, { target: { value: 'abc' } })
+    expect(renderedFindingOrder()).toEqual(['REV-003'])
+    const inlineClear = within(search.parentElement as HTMLElement).getByRole('button', { name: '検索をクリア' })
+    act(() => inlineClear.focus())
+    expect(fireEvent.keyDown(inlineClear, { key: 'r' })).toBe(true)
+
+    await act(async () => {})
+    expect(patches).toEqual([])
+    fireEvent.change(search, { target: { value: '' } })
+    expect(findingCard('REV-002')).toHaveAttribute('aria-current', 'true')
+    expect(screen.queryByLabelText('REV-002 replacement')).not.toBeInTheDocument()
+  })
+
+  it('moves focus with the j / k selection so a always targets the visibly selected finding (B2)', async () => {
+    const patches = await renderProductivityCase()
+    const staleButton = editButtonOf('REV-002')
+    act(() => staleButton.focus())
+    // カード内へフォーカスが入ると、そのカードが選択される
+    expect(findingCard('REV-002')).toHaveAttribute('aria-current', 'true')
+
+    // 表示順（公開不可 → 要確認 → 参考）で次の REV-001 を選び、フォーカスもカードへ移す
+    expect(fireEvent.keyDown(staleButton, { key: 'j' })).toBe(false)
+    expect(findingCard('REV-001')).toHaveAttribute('aria-current', 'true')
+    expect(findingCard('REV-002')).not.toHaveAttribute('aria-current')
+    expect(findingCard('REV-001')).toHaveAttribute('tabindex', '-1')
+    expect(findingCard('REV-001')).toHaveFocus()
+
+    // 以前の不具合の再現（REV-002 のボタンを起点にした a）でも、選択表示どおり REV-001 を採用する
+    expect(fireEvent.keyDown(staleButton, { key: 'a' })).toBe(false)
+    await waitFor(() => expect(patches).toEqual([{ id: 'REV-001', decision: 'accepted' }]))
+    await waitFor(() => expect(acceptButtonOf('REV-002')).toBeEnabled())
+
+    // k で戻ると、フォーカスと選択がそろって REV-002 へ移り、a は REV-002 を採用する
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'k' })
+    expect(findingCard('REV-002')).toHaveFocus()
+    expect(findingCard('REV-002')).toHaveAttribute('aria-current', 'true')
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'a' })
+    await waitFor(() => expect(patches.at(-1)).toEqual({ id: 'REV-002', decision: 'accepted' }))
+  })
+
+  it('re-saves an edited replacement of an accepted finding with a, like the Accept button, and ignores e while saving (B3 / N1)', async () => {
+    const bodies: Record<string, unknown>[] = []
+    const acceptedCase = {
+      ...PRODUCTIVITY_CASE,
+      findings: PRODUCTIVITY_CASE.findings.map((f) => (f.finding_id === 'REV-001' ? { ...f, decision: 'accepted' } : f)),
+    }
+    const patches = await renderProductivityCase({ initialCase: acceptedCase, bodies })
+    const editButton = editButtonOf('REV-001')
+    act(() => editButton.focus())
+
+    // 変更のない採用済みの指摘は送り直さない
+    fireEvent.keyDown(editButton, { key: 'a' })
+    await act(async () => {})
+    expect(patches).toEqual([])
+
+    // 置換案を編集してからボタンへ移って a を押すと、「採用」ボタンと同じく編集内容を保存する
+    fireEvent.click(editButton)
+    fireEvent.change(screen.getByLabelText('REV-001 replacement'), { target: { value: 'Microsoft Foundry（正式名称）' } })
+    act(() => editButton.focus())
+    expect(fireEvent.keyDown(editButton, { key: 'a' })).toBe(false)
+    // 保存中（操作不可）の e では編集欄を閉じない
+    expect(fireEvent.keyDown(editButton, { key: 'e' })).toBe(true)
+    expect(editButton).toHaveAttribute('aria-expanded', 'true')
+    await waitFor(() => expect(patches).toEqual([{ id: 'REV-001', decision: 'accepted' }]))
+    expect(bodies[0]).toMatchObject({
+      id: 'REV-001',
+      decision: 'accepted',
+      custom_replacement: 'Microsoft Foundry（正式名称）',
+      delete_match: false,
+    })
+  })
+
+  it('ignores single-key a / r on an approved revision while keeping the buttons available (N1)', async () => {
+    const approvedCase = { ...PRODUCTIVITY_CASE, status: 'approved', approval_history: [VALID_APPROVAL] }
+    const patches = await renderProductivityCase({ initialCase: approvedCase })
+    const editButton = editButtonOf('REV-001')
+    act(() => editButton.focus())
+
+    expect(fireEvent.keyDown(editButton, { key: 'a' })).toBe(true)
+    expect(fireEvent.keyDown(editButton, { key: 'r' })).toBe(true)
+    await act(async () => {})
+    expect(patches).toEqual([])
+    // 意図して変更する場合はボタンから操作できる
+    expect(acceptButtonOf('REV-001')).toBeEnabled()
+  })
+
+  it('switches the narrow layout to the findings pane on / and focuses the visible search box (N2)', async () => {
+    await renderProductivityCase()
+    const switcher = screen.getByRole('group', { name: '表示するペイン' })
+    const documentButton = within(switcher).getByRole('button', { name: '資料' })
+    const findingsButton = within(switcher).getByRole('button', { name: '指摘一覧（3）' })
+    const findingsPane = document.getElementById(findingsButton.getAttribute('aria-controls') ?? '') as HTMLElement
+    const search = screen.getByRole('searchbox', { name: '指摘を検索' })
+    expect(documentButton).toHaveAttribute('aria-pressed', 'true')
+    expect(findingsPane).toHaveClass('max-lg:hidden')
+
+    const viewTab = within(screen.getByRole('toolbar', { name: 'workbench.doc.view_label' })).getAllByRole('button')[0]
+    act(() => viewTab.focus())
+    expect(fireEvent.keyDown(viewTab, { key: '/' })).toBe(false)
+    expect(findingsButton).toHaveAttribute('aria-pressed', 'true')
+    expect(findingsPane).not.toHaveClass('max-lg:hidden')
+    expect(search).toHaveFocus()
+
+    // lg 以上（2 ペイン表示）では表示中のペインを切り替えず、そのまま検索欄へ移る
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: (query: string) => ({ matches: query.includes('min-width'), media: query }),
+    })
+    fireEvent.click(documentButton)
+    act(() => viewTab.focus())
+    expect(fireEvent.keyDown(viewTab, { key: '/' })).toBe(false)
+    expect(documentButton).toHaveAttribute('aria-pressed', 'true')
+    expect(search).toHaveFocus()
+  })
+
+  it('switches the narrow layout to the findings pane on Alt+ArrowDown, focuses the selected card, and targets it with a (B2)', async () => {
+    const patches = await renderProductivityCase()
+    const switcher = screen.getByRole('group', { name: '表示するペイン' })
+    const documentButton = within(switcher).getByRole('button', { name: '資料' })
+    const findingsButton = within(switcher).getByRole('button', { name: '指摘一覧（3）' })
+    const findingsPane = document.getElementById(findingsButton.getAttribute('aria-controls') ?? '') as HTMLElement
+    const viewTab = within(screen.getByRole('toolbar', { name: 'workbench.doc.view_label' })).getAllByRole('button')[0]
+
+    expect(documentButton).toHaveAttribute('aria-pressed', 'true')
+    expect(findingsPane).toHaveClass('max-lg:hidden')
+
+    act(() => viewTab.focus())
+    expect(fireEvent.keyDown(viewTab, { key: 'ArrowDown', altKey: true })).toBe(false)
+    expect(documentButton).toHaveAttribute('aria-pressed', 'false')
+    expect(findingsButton).toHaveAttribute('aria-pressed', 'true')
+    expect(findingsPane).not.toHaveClass('max-lg:hidden')
+    const firstCard = findingCard('REV-002')
+    expect(firstCard).toHaveAttribute('aria-current', 'true')
+    expect(firstCard).toHaveFocus()
+
+    // そのまま a を押すと、表示・フォーカス中の REV-002 だけが採用 PATCH の対象になる
+    expect(fireEvent.keyDown(firstCard, { key: 'a' })).toBe(false)
+    await waitFor(() => expect(patches).toEqual([{ id: 'REV-002', decision: 'accepted' }]))
+
+    // 先頭の REV-002 を選択済みのまま資料ペインへ戻っても、Alt+ArrowUp で指摘ペインが再表示されカードへフォーカスする
+    fireEvent.click(documentButton)
+    expect(findingsPane).toHaveClass('max-lg:hidden')
+    act(() => viewTab.focus())
+    expect(fireEvent.keyDown(viewTab, { key: 'ArrowUp', altKey: true })).toBe(false)
+    expect(findingsButton).toHaveAttribute('aria-pressed', 'true')
+    expect(findingsPane).not.toHaveClass('max-lg:hidden')
+    expect(firstCard).toHaveFocus()
+  })
+
+  it('copies a clearly marked filtered summary when the search hides every finding (B4)', async () => {
+    const writeText = vi.fn(async (text: string) => {
+      void text
+    })
+    setClipboard(writeText)
+    await renderProductivityCase()
+    fireEvent.change(screen.getByRole('searchbox', { name: '指摘を検索' }), { target: { value: '存在しない語' } })
+
+    fireEvent.click(screen.getByRole('button', { name: '指摘をコピー' }))
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1))
+    const summary = writeText.mock.calls[0][0]
+    expect(summary.split('\n')[0]).toBe('審査結果：2027年春 販売図面（第 2 版） ［絞り込み表示：0 / 3 件］')
+    expect(summary).toContain('現在の絞り込み条件に該当する指摘はありません（案件全体では対応が必要な指摘が 3 件あります）。')
+    expect(summary).not.toContain('対応が必要な指摘はありません')
+  })
+
+  it('labels an attached CSV master as CSV on finding cards and evidence sources, matching the 4IQ bar (N6)', async () => {
+    const csvCase = {
+      ...REAL_ESTATE_CASE,
+      master_dataset: { ...REAL_ESTATE_CASE.master_dataset, filename: '価格表.csv', available_sheets: [] },
+      evidence_sources: REAL_ESTATE_CASE.evidence_sources.map((source) =>
+        source.source === 'master_data' ? { ...source, title: '正本突合: 添付 CSV（50 行）' } : source,
+      ),
+      findings: [
+        {
+          ...REAL_ESTATE_CASE.findings[0],
+          evidence_source: 'master_data',
+          master_citation: { ...PRICE_CITATION, filename: '価格表.csv' },
+        },
+        ...REAL_ESTATE_CASE.findings.slice(1),
+      ],
+    }
+    const tEvidence = (key: string) => (key.startsWith('workbench.evidence.') ? tJa(key) : key)
+    mockWorkbenchApi(PHASE3_DOMAINS, sampleReturning(csvCase))
+
+    render(<ReviewWorkbench t={tEvidence} />)
+    await waitForPacks()
+    loadSample()
+    await findFindingId('REV-001')
+
+    expect(findingCard('REV-001')).toHaveTextContent('添付 CSV（Fabric 未接続）')
+    expect(findingCard('REV-001')).not.toHaveTextContent('添付 Excel')
+    fireEvent.click(screen.getByText('workbench.sources.summary'))
+    const sources = screen.getByRole('list', { name: tJa('workbench.evidence.sources_label') })
+    expect(within(sources).getByText('正本突合: 添付 CSV（50 行）').closest('li')).toHaveTextContent(
+      '添付 CSV（Fabric 未接続）',
+    )
   })
 })

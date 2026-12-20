@@ -171,10 +171,10 @@ describe('WorkbenchReviewPortal', () => {
     expect(init.cache).toBe('no-store')
     expect(init.headers).toMatchObject({ 'X-Reviewer-Token': 'tok-secret', Authorization: 'Bearer reviewer-entra' })
 
-    const meta = screen.getByRole('group', { name: '回付の概要' })
+    const meta = screen.getByRole('group', { name: '承認依頼の概要' })
     expect(meta).toHaveTextContent('作成者 太郎')
     expect(meta).toHaveTextContent('第 5 版')
-    expect(meta).toHaveTextContent('第 2 回')
+    expect(meta).toHaveTextContent('2 回目')
     expect(screen.getByText('価格の修正を確認してください')).toBeInTheDocument()
 
     const history = screen.getByRole('region', { name: '過去の差し戻し履歴' })
@@ -188,11 +188,11 @@ describe('WorkbenchReviewPortal', () => {
 
     expect(screen.getByRole('region', { name: '審査範囲の開示' })).toHaveTextContent('画像内の文字')
     const findings = screen.getByRole('region', { name: '指摘と作成者の採否（2 件）' })
-    expect(within(findings).getByText('正本不一致')).toBeInTheDocument()
+    expect(within(findings).getByText('マスターと不一致')).toBeInTheDocument()
     expect(within(findings).getByText('AI確認候補')).toBeInTheDocument()
-    expect(within(findings).getByRole('group', { name: '正本セル' })).toHaveTextContent('物件台帳.xlsx / Sheet1!E4')
+    expect(within(findings).getByRole('group', { name: 'マスターのセル' })).toHaveTextContent('物件台帳.xlsx / Sheet1!E4')
     expect(findings).toHaveTextContent('→ 5,280万円')
-    // 例外がない回付では再確認ボックスを出さない
+    // 例外がない承認依頼では再確認ボックスを出さない
     expect(screen.queryByText('承認者による例外の再確認が必要です')).not.toBeInTheDocument()
   })
 
@@ -241,7 +241,7 @@ describe('WorkbenchReviewPortal', () => {
     fireEvent.click(within(exceptions).getByLabelText('Office 原本への未反映箇所を承認者として確認した'))
 
     fireEvent.click(approve)
-    expect(screen.getByRole('alert')).toHaveTextContent('例外を含む承認では、理由をコメントに記入してください。')
+    expect(screen.getByRole('alert')).toHaveTextContent('例外を含む承認では理由をコメントに記入してください。')
     expect(decisionCalls()).toHaveLength(0)
 
     fireEvent.change(screen.getByLabelText('コメント'), { target: { value: '数式セルは手動で確認済み' } })

@@ -1677,7 +1677,8 @@ def ensure_pack_regexes_safe(pack: DomainPack) -> None:
                 raise UnsafeRegexError(f"必須項目 {item.rule_id} の適用条件（applies_when_pattern）: {exc}") from exc
 
 
-_CONTEXT_GUIDELINE_LINE_RE = re.compile(r"^(?:AI 文脈チェック観点|正本突合観点)[:：]")
+# 「正本突合観点」は旧形式の下書きの接頭辞（読込互換のため残す）
+_CONTEXT_GUIDELINE_LINE_RE = re.compile(r"^(?:AI 文脈チェック観点|マスター照合観点|正本突合観点)[:：]")
 
 
 def collect_context_guidelines(draft: PackStudioDraft) -> list[str]:
@@ -1813,7 +1814,7 @@ def finalize_custom_pack(
         version = bump_minor_version(existing_pack.version)
     pack = draft_to_domain_pack(draft, version=version)
     if not pack.rules and not pack.required_items and not pack.context_guidelines and not pack.master_column_rules:
-        raise ValueError("有効なルール・必須確認項目・正本列突合ルール・AI 文脈チェック観点が 1 件もないため公開できません。")
+        raise ValueError("有効なルール・必須確認項目・マスター列の照合ルール・AI 文脈チェック観点が 1 件もないため公開できません。")
     return pack
 
 
@@ -1843,13 +1844,13 @@ _STRUCTURED_DEFAULT_CATEGORIES: dict[str, str] = {
     "prohibited_phrases": "組織基準（禁止表現）",
     "required_disclosure": "組織基準（必須記載）",
     "numeric_limit": "組織基準（数値・割引上限）",
-    "master_column_check": "正本突合（カスタム列）",
+    "master_column_check": "マスター照合（カスタム列）",
 }
 _STRUCTURED_TYPE_LABELS: dict[str, str] = {
     "prohibited_phrases": "禁止表現",
     "required_disclosure": "必須記載",
     "numeric_limit": "数値・割引上限",
-    "master_column_check": "正本突合列マッピング",
+    "master_column_check": "マスター列の照合",
     "ai_context_guideline": "AI 文脈チェック観点",
 }
 _MAX_CURRENCY_DIGITS = 12
@@ -2112,7 +2113,7 @@ def _compile_master_column_check(spec: StructuredRuleInput) -> dict[str, object]
     key = _single_line(spec.master_key_column)
     target = _single_line(spec.master_target_column)
     if not key or not target:
-        raise ValueError("正本のキー列名と比較対象の列名を入力してください。")
+        raise ValueError("マスターのキー列名と比較対象の列名を入力してください。")
     tolerance = float(spec.tolerance or 0.0)
     if tolerance > MAX_MASTER_TOLERANCE_PERCENT:
         raise ValueError(f"許容誤差は 0〜{MAX_MASTER_TOLERANCE_PERCENT:g}% で入力してください。")

@@ -80,13 +80,15 @@ const fourthLayerLabel = (
     { evidence_sources: evidence, iq_layer_statuses: statuses, master_dataset: null, meeting_context_text: '', enable_web_iq: enableWebIq },
     enabledByClient,
   )
-  return translations.ja[iqLayerLabelKey('full_4iq', provenance)]
+  // ボタンに並ぶ段の名前と取得元の副題（④ の段名は共通で、実行実績は副題で示す）
+  const key = iqLayerLabelKey('full_4iq', provenance)
+  return `${translations.ja[key]} / ${translations.ja[`${key}_source`]}`
 }
 const EGOV_QUERY = 'e-Gov 法令 API v2: 327AC1000000176'
 const WEB_IQ_QUERY = 'Web IQ: 不動産広告 規制動向'
 
 describe('④ label by what Web IQ actually ran (R2-N4)', () => {
-  it('stays on 現行法令（e-Gov） when Web IQ fell back without sending any query, or did not run', () => {
+  it('stays on the e-Gov API subtitle when Web IQ fell back without sending any query, or did not run', () => {
     // Foundry 未接続: Web IQ は有効でもフォールバックで送信 0 件 → 4IQ の実行状況は unused
     const fallback = resolveIqProvenance({
       evidence_sources: [webIqRecord('fallback', [])],
@@ -96,26 +98,26 @@ describe('④ label by what Web IQ actually ran (R2-N4)', () => {
     })
     expect(fallback).toMatchObject({ webIq: true, webIqExecuted: false })
     expect(iqLayerLabelKey('full_4iq', fallback)).not.toBe('workbench.iq_layer.full_4iq_web')
-    expect(translations.ja[iqLayerLabelKey('full_4iq', fallback)]).toBe('④ ＋現行法令（e-Gov）')
+    expect(translations.ja[`${iqLayerLabelKey('full_4iq', fallback)}_source`]).toBe('e-Gov API')
 
     // 根拠ソースのない旧形式でも、e-Gov の照会だけ・unused・disabled は Web IQ の実行とみなさない
-    expect(fourthLayerLabel([], [webIqStatus('disclosed', [EGOV_QUERY])], true)).toBe('④ ＋現行法令（e-Gov）')
-    expect(fourthLayerLabel([], [webIqStatus('unused', [])], true)).toBe('④ ＋現行法令（e-Gov）')
-    expect(fourthLayerLabel([], [webIqStatus('disabled', [WEB_IQ_QUERY], false)], true)).toBe('④ ＋現行法令（e-Gov）')
-    // 管理画面・端末の記憶で有効化の意図があるだけでは「＋法令・Web IQ」と表示しない
-    expect(fourthLayerLabel([], [], undefined, true)).toBe('④ ＋現行法令（e-Gov）')
+    expect(fourthLayerLabel([], [webIqStatus('disclosed', [EGOV_QUERY])], true)).toBe('④ ＋現行法令 / e-Gov API')
+    expect(fourthLayerLabel([], [webIqStatus('unused', [])], true)).toBe('④ ＋現行法令 / e-Gov API')
+    expect(fourthLayerLabel([], [webIqStatus('disabled', [WEB_IQ_QUERY], false)], true)).toBe('④ ＋現行法令 / e-Gov API')
+    // 管理画面・端末の記憶で有効化の意図があるだけでは「e-Gov＋Web IQ」と表示しない
+    expect(fourthLayerLabel([], [], undefined, true)).toBe('④ ＋現行法令 / e-Gov API')
   })
 
-  it('shows ＋法令・Web IQ only when Web IQ actually ran an external query', () => {
+  it('shows the e-Gov＋Web IQ subtitle only when Web IQ actually ran an external query', () => {
     expect(fourthLayerLabel([webIqRecord('grounded', [WEB_IQ_QUERY])], [webIqStatus('disclosed', [EGOV_QUERY, WEB_IQ_QUERY])])).toBe(
-      '④ ＋法令・Web IQ',
+      '④ ＋現行法令 / e-Gov＋Web IQ',
     )
     // 照会を送ったが応答がフォールバックになった場合も、外部へ照会した実績として示す
     expect(fourthLayerLabel([webIqRecord('fallback', [WEB_IQ_QUERY])], [webIqStatus('disclosed', [WEB_IQ_QUERY])])).toBe(
-      '④ ＋法令・Web IQ',
+      '④ ＋現行法令 / e-Gov＋Web IQ',
     )
     // 根拠ソースのない旧形式は、4IQ の実行状況に Web IQ の送信クエリがあるときだけ
-    expect(fourthLayerLabel([], [webIqStatus('disclosed', [WEB_IQ_QUERY])])).toBe('④ ＋法令・Web IQ')
+    expect(fourthLayerLabel([], [webIqStatus('disclosed', [WEB_IQ_QUERY])])).toBe('④ ＋現行法令 / e-Gov＋Web IQ')
   })
 })
 

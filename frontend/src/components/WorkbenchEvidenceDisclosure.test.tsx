@@ -54,4 +54,45 @@ describe('WorkbenchEvidenceDisclosure', () => {
     expect(label).not.toBe(translations[locale]['workbench.sources.iq_state.unused'])
     expect(label).not.toBe(translations[locale]['workbench.sources.iq_state.unavailable'])
   })
+
+  it('shows the review mode inside the disclosure with plain wording and the run detail as a tooltip', () => {
+    const tJa = (key: string) => translations.ja[key] ?? key
+    const { rerender } = render(
+      <WorkbenchEvidenceDisclosure
+        sources={[]}
+        iqStatuses={[]}
+        masterDataset={null}
+        masterSheetName={null}
+        meetingNoteAttached={false}
+        sheetDisabled={false}
+        onSelectSheet={vi.fn()}
+        sourceLabel={(source) => source.title}
+        reviewMode={{ twoTier: true, detail: 'Foundry gpt-5.4-mini（全 3 チャンク）' }}
+        t={tJa}
+      />,
+    )
+    const twoTier = document.querySelector('[data-review-mode]') as HTMLElement
+    expect(twoTier).toHaveAttribute('data-review-mode', 'two_tier')
+    expect(twoTier).toHaveTextContent('ルール判定＋AI確認候補')
+    expect(twoTier).toHaveAttribute('title', 'Foundry gpt-5.4-mini（全 3 チャンク）')
+    expect(twoTier).not.toHaveTextContent('二層審査')
+
+    rerender(
+      <WorkbenchEvidenceDisclosure
+        sources={[]}
+        iqStatuses={[]}
+        masterDataset={null}
+        masterSheetName={null}
+        meetingNoteAttached={false}
+        sheetDisabled={false}
+        onSelectSheet={vi.fn()}
+        sourceLabel={(source) => source.title}
+        reviewMode={{ twoTier: false }}
+        t={tJa}
+      />,
+    )
+    const rulesOnly = document.querySelector('[data-review-mode]') as HTMLElement
+    expect(rulesOnly).toHaveAttribute('data-review-mode', 'deterministic_only')
+    expect(rulesOnly).toHaveTextContent('ルール判定のみ（AI確認候補なし）')
+  })
 })

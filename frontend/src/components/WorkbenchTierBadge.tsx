@@ -19,7 +19,7 @@ interface WorkbenchTierBadgeProps {
   t: (key: string) => string
 }
 
-/** 二層審査の検出層バッジ: 確定（決定的ルール）/ 正本不一致（構造化正本突合）/ AI確認候補（LLM・確度付き） */
+/** 検出層バッジ: 確定（ルール判定）/ マスターと不一致（マスターとのセル照合）/ AI確認候補（LLM・確度付き） */
 export function WorkbenchTierBadge({ finding, t }: WorkbenchTierBadgeProps) {
   const tier = findingTier(finding)
   const confidence = findingConfidence(finding)

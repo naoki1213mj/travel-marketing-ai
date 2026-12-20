@@ -165,9 +165,22 @@ body {
   background: transparent;
 }
 
-/* スキップリンクのジャンプ先 (tabindex=-1) はプログラム的フォーカス時に枠線を出さない */
-main[tabindex="-1"]:focus-visible {
+/* スキップリンクのジャンプ先・ショートカットの受け口 (tabindex=-1) はプログラム的・ポインターのフォーカスで枠線を出さない */
+main[tabindex="-1"]:focus-visible,
+section[data-shortcut-scope][tabindex="-1"]:focus-visible {
   outline: none;
+}
+
+/* 指摘カード (tabindex=-1) はクリックでは枠線を出さず（選択の強調だけ）、j / k で移ったときはカードの内側に枠線を出す。
+   スクロール領域の端で切れないよう内側に描き、角丸もカードに合わせる */
+.wb-finding-card[tabindex="-1"]:focus {
+  outline: none;
+}
+
+.wb-finding-card[tabindex="-1"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 1rem;
 }
 
 /* スクロール連動フェード用カスタムプロパティ（登録しないと補間されずジャンプする） */
@@ -384,22 +397,172 @@ main[tabindex="-1"]:focus-visible {
     }
   }
 
-  .wb-kbd-hint {
-    display: none;
-  }
-
-  @media (pointer: fine) {
-    @container (min-width: 34rem) {
-      .wb-kbd-hint {
-        display: inline-flex;
-      }
-    }
-  }
-
   /* ---- 初期表示の折り返し以降にある指摘カードの描画を遅延 ---- */
   .wb-deferred-finding {
     content-visibility: auto;
     contain-intrinsic-size: auto none auto 220px;
+  }
+
+  /* ---- コピーボタン: 結果の吹き出し（role="status"）は opacity で出し入れし、読み上げ対象から外さない ---- */
+  .wb-copy {
+    position: relative;
+    display: inline-flex;
+  }
+
+  .wb-copy-tip {
+    position: absolute;
+    z-index: 10;
+    white-space: nowrap;
+    pointer-events: none;
+    opacity: 0;
+    border: 1px solid transparent;
+    border-radius: 0.5rem;
+    padding: 0.125rem 0.375rem;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.4;
+    /* 半透明の配色トークンを不透明な下地に重ね、下の文字が透けないようにする */
+    background: linear-gradient(var(--success-surface), var(--success-surface)) var(--app-bg);
+    color: var(--success-text);
+    transition: opacity 0.15s ease-out;
+
+    &[data-placement="below"] {
+      inset-block-start: calc(100% + 0.25rem);
+      inset-inline-end: 0;
+    }
+
+    &[data-placement="start"] {
+      inset-block-start: 50%;
+      inset-inline-end: calc(100% + 0.25rem);
+      translate: 0 -50%;
+    }
+  }
+
+  .wb-copy-button[data-copied] + .wb-copy-tip {
+    opacity: 1;
+    border-color: var(--success-border);
+  }
+
+  .wb-copy-button[data-failed] + .wb-copy-tip {
+    opacity: 1;
+    border-color: var(--danger-border);
+    background: linear-gradient(var(--danger-surface), var(--danger-surface)) var(--app-bg);
+    color: var(--danger-text);
+  }
+
+  /* トップレイヤーに出す通知・ショートカット一覧は、ダークテーマの半透明パネル色でも背面が透けない下地にする */
+  .wb-opaque-surface {
+    background: linear-gradient(var(--panel-strong), var(--panel-strong)) var(--app-bg);
+  }
+
+  /* 指摘カードのコピーはホバー・フォーカス・選択中に出す（ホバーの無いタッチ端末では常に表示） */
+  @media (hover: hover) {
+    .wb-finding-copy .wb-copy-button {
+      opacity: 0;
+      transition: opacity 0.15s ease-out;
+    }
+
+    .wb-finding-card:is(:hover, :focus-within, [aria-current="true"]) .wb-finding-copy .wb-copy-button,
+    .wb-finding-copy .wb-copy-button:is(:focus-visible, [data-copied], [data-failed]) {
+      opacity: 1;
+    }
+  }
+
+  /* ---- 指摘の検索欄: ブラウザ既定の消去ボタンは独自の × と重なるため隠す ---- */
+  .wb-search-input::-webkit-search-cancel-button {
+    appearance: none;
+  }
+
+  .wb-search-kbd {
+    display: none;
+  }
+
+  @media (pointer: fine) {
+    .wb-search-kbd {
+      display: inline-flex;
+    }
+  }
+
+  /* ---- <details> の開閉を内容の高さまで滑らかに伸縮（未対応ブラウザは従来どおり即時に開閉） ---- */
+  details.wb-disclosure::details-content {
+    block-size: 0;
+    overflow: clip;
+    opacity: 0;
+    transition:
+      block-size 0.24s ease-out,
+      opacity 0.2s ease-out,
+      content-visibility 0.24s allow-discrete;
+  }
+
+  details.wb-disclosure[open]::details-content {
+    block-size: auto;
+    opacity: 1;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    details.wb-disclosure::details-content {
+      transition: none;
+    }
+  }
+
+  /* ---- キーボードショートカットのパネル: ボタンの下に固定（アンカー配置の非対応環境は既定の中央表示） ---- */
+  .wb-shortcuts-trigger {
+    anchor-name: --wb-shortcuts-trigger;
+  }
+
+  /* Tailwind の Preflight が margin: 0 に戻すため、UA 既定の中央寄せ (margin: auto) を明示する。
+     これが無いとアンカー配置の非対応環境で左上 (0, 0) に張り付く */
+  .wb-shortcuts-panel[popover] {
+    margin: auto;
+  }
+
+  @supports (position-area: block-end) {
+    .wb-shortcuts-panel[popover] {
+      position-anchor: --wb-shortcuts-trigger;
+      inset: auto;
+      margin: 0;
+      margin-block-start: 0.375rem;
+      position-area: block-end span-inline-start;
+      position-try-fallbacks: flip-block, flip-inline;
+    }
+  }
+
+  /* ---- 通知（トースト）: popover="manual" でトップレイヤーへ出し、非対応環境は同じ位置へ固定配置する ---- */
+  .wb-toast-stack {
+    position: fixed;
+    inset: auto 1rem 1rem auto;
+    z-index: 60;
+    inline-size: min(24rem, calc(100vw - 2rem));
+    block-size: auto;
+    max-block-size: calc(100dvh - 2rem);
+    margin: 0;
+    padding: 0;
+    overflow: visible;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    pointer-events: none;
+  }
+
+  @media (max-width: 40rem) {
+    .wb-toast-stack {
+      inset: auto 1rem 1rem 1rem;
+      inline-size: auto;
+    }
+  }
+
+  /* lg 以上は作業中の 2 ペインと下部の操作バーを覆わないよう、余白の多いページ上部の中央に出す */
+  @media (min-width: 64rem) {
+    .wb-toast-stack {
+      inset: 0.75rem auto auto 50%;
+      translate: -50% 0;
+    }
+  }
+
+  .wb-toast {
+    transition:
+      opacity 0.2s ease-out,
+      translate 0.2s ease-out;
   }
 
   /* ---- 入力内容に合わせて伸縮するフォーム部品 ---- */
@@ -541,11 +704,17 @@ main[tabindex="-1"]:focus-visible {
     block-size: 0;
     opacity: 0;
   }
+
+  .wb-toast {
+    opacity: 0;
+    translate: 0 0.5rem;
+  }
 }
 
 /* サイズ・フェード系アニメーションは動きを減らす設定のユーザーには無効化する */
 @media (prefers-reduced-motion: reduce) {
   .wb-drawer,
+  .wb-toast,
   .animate-fade-slide-in,
   input[type="checkbox"][switch],
   input[type="checkbox"][switch]::before {

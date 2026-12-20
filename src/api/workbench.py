@@ -735,9 +735,9 @@ async def _create_case_from_office_bytes(
         except StorageUnavailableError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from None
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=f"正本ファイルの読込に失敗: {exc}") from None
+            raise HTTPException(status_code=400, detail=f"マスターファイルの読込に失敗: {exc}") from None
     elif cleaned_sheet is not None:
-        raise HTTPException(status_code=400, detail="正本ファイルを添付しない場合はシートを指定できません。")
+        raise HTTPException(status_code=400, detail="マスターファイルを添付しない場合はシートを指定できません。")
 
     try:
         case = await create_review_case(
@@ -1216,7 +1216,7 @@ async def approve_case_endpoint(
         return _coded_json(
             403,
             "DUAL_APPROVAL_REQUIRED",
-            "DUAL_APPROVAL_REQUIRED: この環境では作成者本人による単独承認は無効です。「承認者へ回付」から別の承認者に決裁を依頼してください。",
+            "DUAL_APPROVAL_REQUIRED: この環境では作成者本人による単独承認は無効です。別の承認者に承認を依頼してください。",
         )
     auth_mode: Literal["self_exception", "local_demo"] = "self_exception" if delegated else "local_demo"
     if delegated:
@@ -1304,7 +1304,7 @@ async def attach_master_data_endpoint(
     mode = _parse_iq_layer_mode_form(iq_layer_mode)
     upload = master_file if master_file is not None and master_file.filename else file
     if upload is None or not upload.filename:
-        raise HTTPException(status_code=400, detail="正本ファイル（.xlsx / .csv）を指定してください。")
+        raise HTTPException(status_code=400, detail="マスターファイル（.xlsx / .csv）を指定してください。")
     model = (review_model or "").strip() or None
     if model:
         try:

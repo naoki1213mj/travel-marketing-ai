@@ -1694,7 +1694,7 @@ def _suggest_rule_type(span: GroundTruthSpan) -> tuple[GapRuleType, str]:
 def _gap_disclaimer(include_llm: bool) -> str:
     text = (
         "実 Word 赤入れギャップ診断（docx_redline_gap）は、法務の変更履歴・コメントを正解スパンとして、審査指摘の原文抜粋と"
-        f"位置（±{GAP_LINE_TOLERANCE} 行以内）または抜粋の重複（{GAP_MIN_EXCERPT_OVERLAP} 文字以上）で 1 対 1 に突合した計測値です"
+        f"位置（±{GAP_LINE_TOLERANCE} 行以内）または抜粋の重複（{GAP_MIN_EXCERPT_OVERLAP} 文字以上）で 1 対 1 に照合した計測値です"
         f"（{GAP_MIN_EXCERPT_OVERLAP} 文字未満の短い抜粋は近接位置だけ、文書全体の指摘は対応ルール ID が一致する場合だけ対応付けます）。"
         "customer_poc の PoC 合否ゲート（再現率 90% 以上かつ正常原稿の誤報 0）とは独立した指標で、合否判定には使用しません。"
         "重大度が未設定（unknown）のスパンは High 見逃し件数に含めず別枠で集計しています。"

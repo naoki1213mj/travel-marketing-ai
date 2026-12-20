@@ -156,7 +156,7 @@ class CaseLockedError(RevisionConflictError):
             f"{self.code}: "
             + (
                 message
-                or "承認者へ回付中の案件は変更できません。修正が必要な場合は先に回付を取り下げてください。"
+                or "承認依頼中の案件は変更できません。修正が必要な場合は先に承認依頼を取り下げてください。"
             )
         )
 
@@ -1971,7 +1971,7 @@ def evaluate_case_document_sync(
     if len(findings) + len(reconciled.findings) > MAX_FINDINGS:
         raise ValueError(
             f"検出指摘総数が安全上限（{MAX_FINDINGS}件）を超えました。"
-            "切り捨てによる見落としを防ぐため、原稿または正本を分割して投入してください。"
+            "切り捨てによる見落としを防ぐため、原稿またはマスターを分割して投入してください。"
         )
     findings.extend(reconciled.findings)
     sort_and_renumber_findings(findings)
@@ -1981,10 +1981,10 @@ def evaluate_case_document_sync(
     record = EvidenceSourceRecord(
         source="master_data",
         state="deterministic",
-        title=f"正本突合: {summary.filename}（{summary.sheet_name}・{summary.row_count} 行）— {status_label}{key_text}",
+        title=f"マスター照合: {summary.filename}（{summary.sheet_name}・{summary.row_count} 行）／{status_label}{key_text}",
         excerpt=(
-            f"正本の識別キーで対象レコードを一意に特定した場合だけ、価格・面積・道路距離/徒歩・取引態様・免許番号・日付等を"
-            f"セル単位で決定的に突合します（正本突合指摘 {len(reconciled.findings)} 件・セル座標付き）。"
+            f"マスターの識別キーで対象レコードを一意に特定した場合だけ、価格・面積・道路距離/徒歩・取引態様・免許番号・日付等を"
+            f"セル単位で照合します（マスター照合の指摘 {len(reconciled.findings)} 件・セル座標付き）。"
         )[:280],
         used_in_verdict=True,
     )
@@ -3577,7 +3577,7 @@ def _load_master_table_for_case_sync(
     slot = case.master_binary_slot or CASE_SLOT_MASTER
     stored = load_case_slot_binary_sync(case.case_id, owner_id, slot, expected_sha256=case.master_binary_sha256)
     if stored is None:
-        raise ValueError("添付済みの正本ファイルが見つかりません。正本ファイルを再添付してから審査してください。")
+        raise ValueError("添付済みのマスターファイルが見つかりません。マスターファイルを再添付してから審査してください。")
     from src.workbench_master_reconcile import parse_master_table
 
     key_columns = (
@@ -4051,7 +4051,7 @@ def _work_iq_evidence_records(result: Any) -> list[EvidenceSourceRecord]:
             EvidenceSourceRecord(
                 source="work_iq",
                 state="grounded",
-                title=f"Work IQ（会議・メールの合意）× 正本台帳: 矛盾 {live_count} 件（自動修正せず公開保留）",
+                title=f"Work IQ（会議・メールの合意）× マスター: 矛盾 {live_count} 件（自動修正せず公開保留）",
                 excerpt=result.note[:480],
                 used_in_verdict=live_count > 0,
                 sent_queries=list(result.sent_queries),
@@ -4087,7 +4087,7 @@ def _work_iq_evidence_records(result: Any) -> list[EvidenceSourceRecord]:
             EvidenceSourceRecord(
                 source="work_iq_demo_note",
                 state="fallback",
-                title=f"添付会議メモ（デモ検証用・ライブ Work IQ ではありません）× 正本台帳: 矛盾 {demo_count} 件（公開保留）",
+                title=f"添付会議メモ（デモ検証用・ライブ Work IQ ではありません）× マスター: 矛盾 {demo_count} 件（公開保留）",
                 excerpt=result.note[:480],
                 used_in_verdict=demo_count > 0,
             )
@@ -4166,7 +4166,7 @@ async def compute_case_review(
         and tuple(getattr(master_table, "available_sheets", ()) or ()) != ("CSV",)
         and not _same_sheet_name(str(getattr(master_table, "sheet_name", "") or ""), requested_sheet)
     ):
-        raise ValueError(f"正本の主テーブル（{getattr(master_table, 'sheet_name', '')}）が指定シート「{requested_sheet}」と一致しません。")
+        raise ValueError(f"マスターの主テーブル（{getattr(master_table, 'sheet_name', '')}）が指定シート「{requested_sheet}」と一致しません。")
 
     pack, pack_warning = await asyncio.to_thread(
         resolve_case_pack_sync, case, owner_id, migrate_to_latest_pack=migrate_to_latest_pack
@@ -4209,7 +4209,7 @@ async def compute_case_review(
             state="deterministic",
             table=effective_master,
             used_in_verdict=True,
-            note=f"添付正本 Excel（{getattr(effective_master, 'filename', '')}）で決定論的に突合",
+            note=f"添付マスター Excel（{getattr(effective_master, 'filename', '')}）とセル単位で照合",
             row_count=len(getattr(effective_master, "rows", ()) or ()),
         )
 
@@ -4252,7 +4252,7 @@ async def compute_case_review(
         if len(findings) + len(work_findings) > MAX_FINDINGS:
             raise ValueError(
                 f"検出指摘総数が安全上限（{MAX_FINDINGS}件）を超えました。"
-                "切り捨てによる見落としを防ぐため、原稿または正本を分割して投入してください。"
+                "切り捨てによる見落としを防ぐため、原稿またはマスターを分割して投入してください。"
             )
         findings.extend(work_findings)
         # 公開保留（会議合意が台帳へ未反映）と同じ正本セル・原稿の範囲には、旧台帳の値へ戻す自動置換案を共存させない
@@ -4481,7 +4481,7 @@ async def run_review_for_case(
     sheet_changed = False
     if master_sheet_name is not None:
         if case.master_dataset is None:
-            raise ValueError("正本ファイルが添付されていないためシートを選択できません。先に正本を添付してください。")
+            raise ValueError("マスターファイルが添付されていないためシートを選択できません。先にマスターを添付してください。")
         requested_sheet = normalize_master_sheet_name(master_sheet_name)
         sheet_changed = requested_sheet != case.master_sheet_name
         case.master_sheet_name = requested_sheet
@@ -4489,7 +4489,7 @@ async def run_review_for_case(
             selected_row = None
     if selected_master_row_index is not None:
         if case.master_dataset is None:
-            raise ValueError("正本ファイルが添付されていないため対象行を選択できません。先に正本を添付してください。")
+            raise ValueError("マスターファイルが添付されていないため対象行を選択できません。先にマスターを添付してください。")
         selected_row = selected_master_row_index or None
 
     master_table = await asyncio.to_thread(
@@ -4549,11 +4549,11 @@ def ensure_master_binary_storable(size_bytes: int) -> None:
     limit = max_case_slot_bytes()
     if size_bytes > limit:
         raise ItemTooLargeError(
-            f"正本ファイル（{size_bytes:,} バイト）が保管ストアの上限（{limit / 1_000_000:.1f}MB）を超えています。"
+            f"マスターファイル（{size_bytes:,} バイト）が保管ストアの上限（{limit / 1_000_000:.1f}MB）を超えています。"
         )
 
 
-_MASTER_REPLACED_REASON = "正本ファイルを添付・差し替えしたため過去の承認が失効しました"
+_MASTER_REPLACED_REASON = "マスターファイルを添付・差し替えしたため過去の承認が失効しました"
 
 
 async def attach_case_master_data(
@@ -4706,7 +4706,7 @@ def _read_xlsx_cell_text(raw: bytes, sheet_name: str, cell_ref: str) -> str:
     return "" if value is None else sanitize_xml_text(str(value))[:200]
 
 
-_MASTER_CELL_EDITED_REASON = "正本セルをライブ編集したため過去の承認が失効しました"
+_MASTER_CELL_EDITED_REASON = "マスターのセルを編集したため過去の承認が失効しました"
 
 
 async def update_case_master_cell(
@@ -4751,10 +4751,10 @@ async def update_case_master_cell(
         raise RevisionConflictError("他の操作により案件が更新されました。最新状態を読み込んで再実行してください。")
     ensure_case_not_pending_review(case)
     if case.master_dataset is None:
-        raise ValueError("正本ファイルが添付されていないためセルを編集できません。先に正本（.xlsx）を添付してください。")
+        raise ValueError("マスターファイルが添付されていないためセルを編集できません。先にマスター（.xlsx）を添付してください。")
     master_filename = case.master_dataset.filename
     if Path(master_filename).suffix.lower() != ".xlsx":
-        raise ValueError("ライブ編集できる正本は Excel（.xlsx）だけです。CSV の正本は修正して再添付してください。")
+        raise ValueError("ライブ編集できるマスターは Excel（.xlsx）だけです。CSV のマスターは修正して再添付してください。")
 
     stored = await asyncio.to_thread(
         load_case_slot_binary_sync,
@@ -4764,7 +4764,7 @@ async def update_case_master_cell(
         expected_sha256=case.master_binary_sha256,
     )
     if stored is None:
-        raise ValueError("添付済みの正本ファイルが見つかりません。正本ファイルを再添付してから編集してください。")
+        raise ValueError("添付済みのマスターファイルが見つかりません。マスターファイルを再添付してから編集してください。")
     clean_sheet = sanitize_xml_text(sheet_name or "").strip()
     clean_ref = (cell_ref or "").strip().upper()
     previous_value = await asyncio.to_thread(_read_xlsx_cell_text, stored.payload, clean_sheet, clean_ref)
