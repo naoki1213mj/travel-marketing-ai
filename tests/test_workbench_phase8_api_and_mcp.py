@@ -527,7 +527,7 @@ class TestMcpEndpoints:
         body = resp.json()
         findings = body["findings"]
         assert [f["finding_id"] for f in findings] == [f"MCP-{i:03d}" for i in range(1, len(findings) + 1)]
-        assert findings[0]["rule_id"] == "MASTER-SOLD-OUT-BAIT" and findings[0]["decision_bucket_label"] == "公開阻止"
+        assert findings[0]["rule_id"] == "MASTER-SOLD-OUT-BAIT" and findings[0]["decision_bucket_label"] == "公開不可"
         summary = body["summary"]
         assert (summary["overall_decision"], summary["work_iq_conflict_count"], summary["document_text_sent"]) == ("block_publish", 1, False)
         assert summary["decision_bucket_counts"]["block_publish"] == sum(f["decision_bucket"] == "block_publish" for f in findings)

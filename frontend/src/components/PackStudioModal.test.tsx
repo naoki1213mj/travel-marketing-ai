@@ -494,7 +494,7 @@ describe('PackStudioModal v2 — form rule builder and organization scope', () =
             master_column_rule: {
               rule_id: 'PS-FORM-MST-001',
               title: input.title,
-              category: '組織基準（正本列突合）',
+              category: '組織基準（マスター列の照合）',
               severity: input.severity,
               citation: input.citation,
               key_column: input.master_key_column ?? '',
@@ -582,13 +582,13 @@ describe('PackStudioModal v2 — form rule builder and organization scope', () =
       expect.objectContaining({ rule_type: 'numeric_limit', category: '', max_value: 20, unit: '%' }),
     )
 
-    // 4. 正本列突合: ルール名・根拠条項を省略すると列名から補う
+    // 4. マスター列の照合: ルール名・根拠条項を省略すると列名から補う
     fireEvent.change(form.getByLabelText('ルールの種類'), { target: { value: 'master_column_check' } })
     fireEvent.change(form.getByLabelText('ルール名（任意）'), { target: { value: '' } })
     fireEvent.change(form.getByLabelText('根拠条項（任意）'), { target: { value: '' } })
     fireEvent.click(form.getByRole('button', { name: 'ルールを追加' }))
-    expect(form.getByRole('alert')).toHaveTextContent('正本のキー列名と比較対象の列名を入力してください。')
-    fireEvent.change(form.getByLabelText('正本のキー列名'), { target: { value: '物件ID' } })
+    expect(form.getByRole('alert')).toHaveTextContent('マスターのキー列名と比較対象の列名を入力してください。')
+    fireEvent.change(form.getByLabelText('マスターのキー列名'), { target: { value: '物件ID' } })
     fireEvent.change(form.getByLabelText('比較対象の列名'), { target: { value: '販売価格' } })
     fireEvent.change(form.getByLabelText('確認の案内（任意）'), { target: { value: '台帳の価格と一致させる' } })
     // 許容誤差は既定 0%（完全一致）。範囲外はサーバーへ送らない
@@ -604,16 +604,16 @@ describe('PackStudioModal v2 — form rule builder and organization scope', () =
       rule_type: 'master_column_check',
       category: '',
       severity: 'high',
-      title: '正本「販売価格」列の突合',
-      citation: '正本台帳（物件ID → 販売価格）',
+      title: 'マスター「販売価格」列の照合',
+      citation: 'マスター（物件ID → 販売価格）',
       master_key_column: '物件ID',
       master_target_column: '販売価格',
       tolerance_percent: 5,
       guidance: '台帳の価格と一致させる',
     })
-    // 返った正本列突合ルールは AI 観点ではなく master_column_rules として一覧に出る
-    const masterRules = await screen.findByRole('region', { name: '正本列突合ルール（1 件）' })
-    const masterItem = within(masterRules).getByRole('listitem', { name: '正本「販売価格」列の突合' })
+    // 返ったマスター列の照合ルールは AI 観点ではなく master_column_rules として一覧に出る
+    const masterRules = await screen.findByRole('region', { name: 'マスター列の照合ルール（1 件）' })
+    const masterItem = within(masterRules).getByRole('listitem', { name: 'マスター「販売価格」列の照合' })
     expect(masterItem).toHaveTextContent('物件ID')
     expect(masterItem).toHaveTextContent('許容誤差 ±5%')
     expect(within(masterItem).getByRole('button', { name: 'PS-FORM-MST-001 を削除' })).toBeInTheDocument()
@@ -650,10 +650,10 @@ describe('PackStudioModal v2 — form rule builder and organization scope', () =
     expect(saved.master_column_rules).toEqual([
       {
         rule_id: 'PS-FORM-MST-001',
-        title: '正本「販売価格」列の突合',
-        category: '組織基準（正本列突合）',
+        title: 'マスター「販売価格」列の照合',
+        category: '組織基準（マスター列の照合）',
         severity: 'high',
-        citation: '正本台帳（物件ID → 販売価格）',
+        citation: 'マスター（物件ID → 販売価格）',
         key_column: '物件ID',
         target_column: '販売価格',
         tolerance_percent: 5,
@@ -763,7 +763,7 @@ describe('PackStudioModal v2 — form rule builder and organization scope', () =
 })
 
 const NO_ACTIVE_RULE_ERROR =
-  '有効なルール・必須確認項目・正本列突合ルール・AI 文脈チェック観点のいずれかを 1 件以上残してください。'
+  '有効なルール・必須確認項目・マスター列の照合ルール・AI 文脈チェック観点のいずれかを 1 件以上残してください。'
 
 function compileByType(input: StructuredRuleInput) {
   if (input.rule_type === 'master_column_check') {
@@ -772,7 +772,7 @@ function compileByType(input: StructuredRuleInput) {
       master_column_rule: {
         rule_id: 'PS-FORM-MST-001',
         title: input.title,
-        category: '組織基準（正本列突合）',
+        category: '組織基準（マスター列の照合）',
         severity: input.severity,
         citation: input.citation,
         key_column: input.master_key_column ?? '',
@@ -800,11 +800,11 @@ async function addGuideline(text: string) {
   await form.findByRole('status')
 }
 
-/** 正本列突合フォームを送信し、追加結果（成功の status またはエラーの alert）が出るまで待つ */
+/** マスター列の照合フォームを送信し、追加結果（成功の status またはエラーの alert）が出るまで待つ */
 async function addMasterColumnRule(keyColumn: string, targetColumn: string, tolerance?: string) {
   const form = within(formRuleRegion())
   fireEvent.change(form.getByLabelText('ルールの種類'), { target: { value: 'master_column_check' } })
-  fireEvent.change(form.getByLabelText('正本のキー列名'), { target: { value: keyColumn } })
+  fireEvent.change(form.getByLabelText('マスターのキー列名'), { target: { value: keyColumn } })
   fireEvent.change(form.getByLabelText('比較対象の列名'), { target: { value: targetColumn } })
   if (tolerance !== undefined) {
     fireEvent.change(form.getByLabelText('許容誤差（%・0 は完全一致）'), { target: { value: tolerance } })
@@ -856,15 +856,15 @@ describe('PackStudioModal Phase 7C — guideline-only / master-rule-only packs',
         tolerance_percent: 2.5,
       }),
     )
-    const masterRules = await screen.findByRole('region', { name: '正本列突合ルール（1 件）' })
-    expect(within(masterRules).getByRole('listitem', { name: '正本「専有面積」列の突合' })).toHaveTextContent('許容誤差 ±2.5%')
+    const masterRules = await screen.findByRole('region', { name: 'マスター列の照合ルール（1 件）' })
+    expect(within(masterRules).getByRole('listitem', { name: 'マスター「専有面積」列の照合' })).toHaveTextContent('許容誤差 ±2.5%')
 
     // 同じ列の組み合わせは二重に追加しない
     await addMasterColumnRule('物件ID', '専有面積')
     expect(await within(formRuleRegion()).findByRole('alert')).toHaveTextContent(
-      '「物件ID → 専有面積」の正本列突合ルールは追加済みです。',
+      '「物件ID → 専有面積」のマスター列照合ルールは追加済みです。',
     )
-    expect(screen.getByRole('region', { name: '正本列突合ルール（1 件）' })).toBeInTheDocument()
+    expect(screen.getByRole('region', { name: 'マスター列の照合ルール（1 件）' })).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: '専用 Pack として公開' }))
     await waitFor(() => expect(savePackStudioPack).toHaveBeenCalledTimes(1))
@@ -883,7 +883,7 @@ describe('PackStudioModal Phase 7C — guideline-only / master-rule-only packs',
 
   it('edits and removes individual AI context check points and master column rules', async () => {
     vi.mocked(compilePackStudioRule).mockImplementation(async (input: StructuredRuleInput) => compileByType(input))
-    // サーバーは保存した下書きをそのまま返す（公開後も同じ観点・正本列突合ルールを編集し続けられる）
+    // サーバーは保存した下書きをそのまま返す（公開後も同じ観点・マスター列の照合ルールを編集し続けられる）
     vi.mocked(savePackStudioPack).mockImplementation(async (draft: PackStudioDraft) => ({ pack: packSummary(), draft }))
     render(<PackStudioModal open onClose={vi.fn()} onPackPublished={vi.fn()} />)
     await generateDraftFromText()
@@ -907,10 +907,10 @@ describe('PackStudioModal Phase 7C — guideline-only / master-rule-only packs',
     fireEvent.change(field, { target: { value: 'AI 文脈チェック観点: 将来の値上がりを断定していないか確認する' } })
 
     // 下書き内で一意になるよう振り直した ID で個別に削除できる
-    const masterRules = screen.getByRole('region', { name: '正本列突合ルール（2 件）' })
+    const masterRules = screen.getByRole('region', { name: 'マスター列の照合ルール（2 件）' })
     fireEvent.click(within(masterRules).getByRole('button', { name: 'PS-FORM-MST-001 を削除' }))
-    const masterRemaining = screen.getByRole('region', { name: '正本列突合ルール（1 件）' })
-    expect(within(masterRemaining).getByRole('listitem', { name: '正本「専有面積」列の突合' })).toBeInTheDocument()
+    const masterRemaining = screen.getByRole('region', { name: 'マスター列の照合ルール（1 件）' })
+    expect(within(masterRemaining).getByRole('listitem', { name: 'マスター「専有面積」列の照合' })).toBeInTheDocument()
     expect(within(masterRemaining).getByRole('button', { name: 'PS-FORM-MST-001-2 を削除' })).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: '専用 Pack として公開' }))
@@ -921,11 +921,11 @@ describe('PackStudioModal Phase 7C — guideline-only / master-rule-only packs',
       ['PS-FORM-MST-001-2', '専有面積'],
     ])
 
-    // 最後の観点・正本列突合ルールも削除でき、一覧ごと消える
+    // 最後の観点・マスター列の照合ルールも削除でき、一覧ごと消える
     fireEvent.click(screen.getByRole('button', { name: 'AI 文脈チェック観点 1 を削除' }))
     fireEvent.click(screen.getByRole('button', { name: 'PS-FORM-MST-001-2 を削除' }))
     expect(screen.queryByRole('region', { name: /AI 文脈チェック観点（/ })).not.toBeInTheDocument()
-    expect(screen.queryByRole('region', { name: /正本列突合ルール（/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: /マスター列の照合ルール（/ })).not.toBeInTheDocument()
   })
 
   it('moves legacy check-point lines out of the policy summary when a saved pack is loaded so they are not duplicated', async () => {
@@ -937,6 +937,7 @@ describe('PackStudioModal Phase 7C — guideline-only / master-rule-only packs',
         '広告表現の社内規程',
         'AI 文脈チェック観点: 利回りの前提を確認する',
         '正本突合観点: 正本の「物件ID」列で「販売価格」を確認する',
+        'マスター照合観点: マスターの「物件ID」列で「専有面積」を確認する',
       ].join('\n'),
       context_guidelines: ['AI 文脈チェック観点: 利回りの前提を確認する'],
     }
@@ -948,12 +949,15 @@ describe('PackStudioModal Phase 7C — guideline-only / master-rule-only packs',
 
     const savedItem = await screen.findByRole('listitem', { name: '既存 Pack' })
     fireEvent.click(within(savedItem).getByRole('button', { name: '編集' }))
-    const guidelines = await screen.findByRole('region', { name: 'AI 文脈チェック観点（2 件）' })
+    // 旧形式（正本突合観点）と新形式（マスター照合観点）のどちらの観点行も規程要約から移す
+    const guidelines = await screen.findByRole('region', { name: 'AI 文脈チェック観点（3 件）' })
     expect(within(guidelines).getAllByRole('textbox').map((field) => (field as HTMLTextAreaElement).value)).toEqual([
       'AI 文脈チェック観点: 利回りの前提を確認する',
       '正本突合観点: 正本の「物件ID」列で「販売価格」を確認する',
+      'マスター照合観点: マスターの「物件ID」列で「専有面積」を確認する',
     ])
 
+    fireEvent.click(within(guidelines).getByRole('button', { name: 'AI 文脈チェック観点 3 を削除' }))
     fireEvent.click(within(guidelines).getByRole('button', { name: 'AI 文脈チェック観点 2 を削除' }))
     fireEvent.click(screen.getByRole('button', { name: '専用 Pack として公開' }))
     await waitFor(() => expect(savePackStudioPack).toHaveBeenCalledTimes(1))

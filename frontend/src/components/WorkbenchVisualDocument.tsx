@@ -933,8 +933,8 @@ export function WorkbenchVisualDocument({
   const isEmpty = originalDocument.trim() === ''
 
   return (
-    <div className="wb-visual-document min-w-0 space-y-3" data-testid="wb-visual-document">
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+    <div className="wb-visual-document min-w-0 space-y-2" data-testid="wb-visual-document">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1">
         <div className="flex min-w-0 items-center gap-2 text-xs text-[var(--text-secondary)]">
           <SourceIcon filename={sourceFilename} />
           <span className="min-w-0 truncate font-semibold text-[var(--text-primary)]">
@@ -947,23 +947,24 @@ export function WorkbenchVisualDocument({
         </p>
       </div>
 
+      {/* 凡例は枠なしの 1 行に収め、資料本文の表示領域を広く取る */}
       <ul
         aria-label={tr('workbench.visual.legend_label', '凡例')}
-        className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-xl border border-[var(--panel-border)] bg-[var(--panel-bg)] px-3 py-2 text-[11px] text-[var(--text-secondary)]"
+        className="flex flex-wrap items-center gap-x-3 gap-y-0.5 py-1 text-[11px] leading-tight text-[var(--text-muted)]"
       >
-        <li className="flex items-center gap-1.5">
+        <li className="flex items-center gap-1">
           <del aria-hidden="true" className={DEL_CLASS}>
             Aa
           </del>
           <span>{tr('workbench.visual.legend_deleted', '赤取消線=削除・置換前')}</span>
         </li>
-        <li className="flex items-center gap-1.5">
+        <li className="flex items-center gap-1">
           <ins aria-hidden="true" className={INS_CLASS.replace('ml-0.5 ', '')}>
             Aa
           </ins>
           <span>{tr('workbench.visual.legend_inserted', '緑ハイライト=採用後の修正')}</span>
         </li>
-        <li className="flex items-center gap-1.5">
+        <li className="flex items-center gap-1">
           <span aria-hidden="true" className="border-b-2 border-rose-600 bg-rose-500/12 px-1 dark:border-rose-400">
             Aa
           </span>

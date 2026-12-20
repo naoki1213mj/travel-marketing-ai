@@ -1,4 +1,4 @@
-import { BadgeCheck, FileSpreadsheet, MessageSquareText, Quote, Send } from 'lucide-react'
+import { BadgeCheck, FileSpreadsheet, MessageSquareText, Quote, Send, Sparkles } from 'lucide-react'
 import { useId } from 'react'
 import type {
   EvidenceCitation,
@@ -38,8 +38,10 @@ interface WorkbenchEvidenceDisclosureProps {
   meetingNoteAttached: boolean
   sheetDisabled: boolean
   onSelectSheet: (sheetName: string) => void
-  /** 根拠ソースの誠実な表示名（Foundry IQ 実引用 / ローカル正本 Excel / 会議メモ（デモ用）など） */
+  /** 根拠ソースの誠実な表示名（Foundry IQ 実引用 / 添付 Excel / 会議メモ（デモ用）など） */
   sourceLabel: (source: EvidenceSourceRecord) => string
+  /** 審査方式（ルール判定＋AI 確認候補 / ルール判定のみ）。指摘一覧の見出しには出さず、この折りたたみの中で示す */
+  reviewMode?: { twoTier: boolean; detail?: string }
   t: (key: string) => string
 }
 
@@ -54,9 +56,9 @@ function citationText(value: unknown): string {
 }
 
 /**
- * 「根拠ソース・外部送信クエリ・正本シート」折りたたみの中身。4IQ の実行状況、外部へ実際に送信したクエリ
+ * 「根拠・外部送信クエリ・マスターシート」折りたたみの中身。審査方式、4IQ の実行状況、外部へ実際に送信したクエリ
  * （根拠ソースと 4IQ 各レイヤーの実行状況の両方から重複なく集める。原稿本文は送っていないことの開示）、
- * Foundry IQ の引用条項、複数シートの正本で突合するシートの切替を示す。
+ * Foundry IQ の引用条項、複数シートのマスターで照合するシートの切替を示す。
  */
 export function WorkbenchEvidenceDisclosure({
   sources,
@@ -67,6 +69,7 @@ export function WorkbenchEvidenceDisclosure({
   sheetDisabled,
   onSelectSheet,
   sourceLabel,
+  reviewMode,
   t,
 }: WorkbenchEvidenceDisclosureProps) {
   const uid = useId()
@@ -91,6 +94,26 @@ export function WorkbenchEvidenceDisclosure({
 
   return (
     <div className="grid gap-3 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+      {reviewMode && (
+        <p className="m-0">
+          <span
+            data-review-mode={reviewMode.twoTier ? 'two_tier' : 'deterministic_only'}
+            title={reviewMode.detail}
+            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+              reviewMode.twoTier
+                ? 'border-violet-500/40 bg-violet-500/10 text-violet-800 dark:text-violet-200'
+                : 'border-slate-500/35 bg-slate-500/10 text-slate-700 dark:text-slate-200'
+            }`}
+          >
+            {reviewMode.twoTier ? (
+              <Sparkles className="h-3 w-3 shrink-0" aria-hidden="true" />
+            ) : (
+              <BadgeCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
+            )}
+            {t(reviewMode.twoTier ? 'workbench.review_mode.two_tier' : 'workbench.review_mode.deterministic_only')}
+          </span>
+        </p>
+      )}
       {iqStatuses.length > 0 && (
         <section aria-labelledby={statusTitleId}>
           <h3 id={statusTitleId} className="font-semibold text-[var(--text-primary)]">

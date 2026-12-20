@@ -195,7 +195,7 @@ class TestDocumentTableReconciliation:
         assert lines[price.line_number - 1].startswith("301 | ") and lines[bait.line_number - 1].startswith("704 | ")
         assert "住戸価格!F2" in price.evidence_citation and "200万円 安く" in price.issue
         assert price.master_citation.record_key == "P-001 301"
-        assert bait.category == "正本突合（おとり広告・販売状況）"
+        assert bait.category == "マスター照合（おとり広告・販売状況）"
         assert "不動産の表示に関する公正競争規約 第21条（おとり広告の禁止）" in bait.evidence_citation
         assert "住戸価格!I9" in bait.evidence_citation
         # 8 住戸の価格セルはすべて正本で突合済み（BYOD-PRICE の重複排除用）
@@ -255,7 +255,7 @@ class TestDocumentTableReconciliation:
         document = _extract_docx_text(_s1_docx())[0]
         result = reconcile_document_with_master(document, table, today=_TODAY)
         assert result.summary.match_status == "matched" and result.summary.matched_row_index is None
-        assert result.summary.matched_record_key.startswith("P-001 表突合 8 行")
+        assert result.summary.matched_record_key.startswith("P-001 表で 8 行を照合")
         assert [(f.rule_id, f.suggested_replacement) for f in result.findings] == [
             ("MASTER-PRICE-MISMATCH", "8,980万円"),
             ("MASTER-SOLD-OUT-BAIT", "成約済（掲載削除）"),
@@ -568,7 +568,7 @@ class TestDecisionBuckets:
         assert decision_bucket_counts(findings) == {"block_publish": 4, "needs_review": 4, "reference": 2}
         assert findings[0]["rule_id"] == "LLM-001"  # 元のリストは並べ替えない
         payload = with_decision_bucket(_finding("MASTER-SOLD-OUT-BAIT", "high", tier="master_data"))
-        assert (payload["decision_bucket"], payload["decision_bucket_label"]) == ("block_publish", "公開阻止")
+        assert (payload["decision_bucket"], payload["decision_bucket_label"]) == ("block_publish", "公開不可")
 
 
 class _FakeSearch:
@@ -674,7 +674,7 @@ class TestFabricIq:
         fallback = parse_master_table(_s1_master_xlsx(), "住戸台帳.xlsx")
         offline = await fetch_fabric_master_table(endpoint="", database="", fallback_table=fallback)
         assert (offline.source, offline.state, offline.table is fallback) == ("master_data", "deterministic", True)
-        assert "Fabric F2 停止中／未接続のため添付正本 Excel で決定論的突合" in offline.note and offline.sent_queries == []
+        assert "Fabric F2 停止中／未接続のため添付マスター Excel とセル単位で照合" in offline.note and offline.sent_queries == []
 
         calls: list[str] = []
 

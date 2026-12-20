@@ -525,7 +525,7 @@ def _build_master_table(
     for row_no, cells in nonempty[header_pos + 1 :]:
         if len(rows) >= MAX_MASTER_ROWS:
             raise ValueError(
-                f"正本のデータ行数が上限（{MAX_MASTER_ROWS:,} 行）を超えています。対象物件・商品の行だけに絞ってアップロードしてください。"
+                f"マスターのデータ行数が上限（{MAX_MASTER_ROWS:,} 行）を超えています。対象物件・商品の行だけに絞ってアップロードしてください。"
             )
         padded = [cells[col] if col < len(cells) else "" for col in range(width)]
         raw_cells = tuple(
@@ -633,14 +633,14 @@ def _read_master_worksheet(
     declared_cols = getattr(worksheet, "max_column", 0) or 0
     if declared_rows > MAX_MASTER_SCAN_ROWS or declared_cols > MAX_MASTER_COLS:
         raise ValueError(
-            f"正本シート「{sheet_name}」の宣言範囲（{declared_rows}行×{declared_cols}列）が安全上限"
+            f"マスターのシート「{sheet_name}」の宣言範囲（{declared_rows}行×{declared_cols}列）が安全上限"
             f"（{MAX_MASTER_SCAN_ROWS:,}行×{MAX_MASTER_COLS}列）を超えています。不要な行列を削除してアップロードしてください。"
         )
     raw_rows: list[tuple[int, list[str]]] = []
     # 表示形式（パーセント等）を参照するため values_only=False でセルを走査する
     for row_no, row in enumerate(worksheet.iter_rows(min_row=1, min_col=1, values_only=False), 1):  # type: ignore[attr-defined]
         if row_no > MAX_MASTER_SCAN_ROWS:
-            raise ValueError(f"正本シート「{sheet_name}」の走査行数が安全上限（{MAX_MASTER_SCAN_ROWS:,} 行）を超えています。")
+            raise ValueError(f"マスターのシート「{sheet_name}」の走査行数が安全上限（{MAX_MASTER_SCAN_ROWS:,} 行）を超えています。")
         cells = [_xlsx_cell_text(cell) for cell in row]
         if raw_overrides is not None:
             for col, cell in enumerate(row[:MAX_MASTER_COLS]):
@@ -653,7 +653,7 @@ def _read_master_worksheet(
                     raw_overrides[(row_no, col)] = (cells[col], "text")
         if len(cells) > MAX_MASTER_COLS:
             if any(cells[MAX_MASTER_COLS:]):
-                raise ValueError(f"正本シート「{sheet_name}」の列数が上限（{MAX_MASTER_COLS} 列）を超えています。")
+                raise ValueError(f"マスターのシート「{sheet_name}」の列数が上限（{MAX_MASTER_COLS} 列）を超えています。")
             cells = cells[:MAX_MASTER_COLS]
         raw_rows.append((row_no, cells))
     return raw_rows
@@ -710,7 +710,7 @@ def _resolve_preferred_sheet(sheet_names: list[str], preferred_sheet: str | None
         if _sheet_lookup_key(name) == key:
             return name
     listing = " / ".join(sanitize_xml_text(name)[:30] for name in sheet_names[:10])
-    raise ValueError(f"指定したシート「{sanitize_xml_text(wanted)[:60]}」が正本にありません（シート: {listing}）。")
+    raise ValueError(f"指定したシート「{sanitize_xml_text(wanted)[:60]}」がマスターにありません（シート: {listing}）。")
 
 
 def _primary_sheet_rank(entry: _SheetEntry) -> tuple[int, int, int, int, int]:
@@ -759,7 +759,7 @@ def _assemble_master_workbook(entries: list[_SheetEntry], preferred_name: str | 
         # 識別キー列のあるシートがない: 最初のデータ行のあるシートを返し、parse_master_table が識別キー列なしとして拒否する
         primary = next((entry for entry in entries if entry.table is not None), None)
         if primary is None:
-            raise ValueError("正本ファイルにデータ行が見つかりません（1 行目に列名、2 行目以降にデータを入力してください）。")
+            raise ValueError("マスターファイルにデータ行が見つかりません（1 行目に列名、2 行目以降にデータを入力してください）。")
     details = [entry for entry in keyed if entry is not primary and not entry.is_history]
     infos: list[MasterSheetInfo] = []
     for entry in entries:
@@ -846,7 +846,7 @@ def _decode_master_csv(raw: bytes) -> str:
             return raw.decode(encoding)
         except UnicodeDecodeError:
             continue
-    raise ValueError("正本 CSV の文字コードを判別できません（UTF-8 または Shift_JIS で保存してください）。")
+    raise ValueError("マスター CSV の文字コードを判別できません（UTF-8 または Shift_JIS で保存してください）。")
 
 
 def _parse_master_csv(raw: bytes, filename: str, extra_key_columns: tuple[str, ...] = ()) -> ParsedMasterTable:
@@ -855,19 +855,19 @@ def _parse_master_csv(raw: bytes, filename: str, extra_key_columns: tuple[str, .
     try:
         for row_no, row in enumerate(csv.reader(io.StringIO(text, newline="")), 1):
             if row_no > MAX_MASTER_SCAN_ROWS:
-                raise ValueError(f"正本 CSV の行数が安全上限（{MAX_MASTER_SCAN_ROWS:,} 行）を超えています。")
+                raise ValueError(f"マスター CSV の行数が安全上限（{MAX_MASTER_SCAN_ROWS:,} 行）を超えています。")
             if len(row) > MAX_MASTER_COLS:
                 if any(cell.strip() for cell in row[MAX_MASTER_COLS:]):
-                    raise ValueError(f"正本 CSV の列数が上限（{MAX_MASTER_COLS} 列）を超えています。")
+                    raise ValueError(f"マスター CSV の列数が上限（{MAX_MASTER_COLS} 列）を超えています。")
                 row = row[:MAX_MASTER_COLS]
             raw_rows.append((row_no, [_cell_text(cell) for cell in row]))
     except csv.Error as exc:
-        raise ValueError(f"正本 CSV を解析できません: {exc}") from exc
+        raise ValueError(f"マスター CSV を解析できません: {exc}") from exc
     table = _build_master_table(
         filename, "CSV", raw_rows, lambda row_no, col: f"Row {row_no} / Col {col}", extra_key_columns
     )
     if table is None:
-        raise ValueError("正本ファイルにデータ行が見つかりません（1 行目に列名、2 行目以降にデータを入力してください）。")
+        raise ValueError("マスターファイルにデータ行が見つかりません（1 行目に列名、2 行目以降にデータを入力してください）。")
     entry = _SheetEntry(0, "CSV", "CSV", table, False)
     return dataclass_replace(table, available_sheets=("CSV",), sheet_infos=(_sheet_info(entry, "primary"),))
 
@@ -893,11 +893,11 @@ def parse_master_table(
     safe_name = sanitize_xml_text(re.split(r"[\\/]", filename or "")[-1]).strip()[:120] or "master"
     ext = PurePath(safe_name).suffix.lower()
     if ext not in SUPPORTED_MASTER_EXTENSIONS:
-        raise ValueError(f"正本ファイルは .xlsx または .csv を指定してください（{ext or '拡張子なし'}）。")
+        raise ValueError(f"マスターファイルは .xlsx または .csv を指定してください（{ext or '拡張子なし'}）。")
     if not raw:
-        raise ValueError("正本ファイルが空です。")
+        raise ValueError("マスターファイルが空です。")
     if len(raw) > MAX_MASTER_UPLOAD_BYTES:
-        raise ValueError(f"正本ファイルが上限（{MAX_MASTER_UPLOAD_BYTES // (1024 * 1024)}MB）を超えています。")
+        raise ValueError(f"マスターファイルが上限（{MAX_MASTER_UPLOAD_BYTES // (1024 * 1024)}MB）を超えています。")
     extra = tuple(dict.fromkeys(name for name in (extra_key_columns or ()) if isinstance(name, str) and name.strip()))
     try:
         table = (
@@ -908,10 +908,10 @@ def parse_master_table(
     except ValueError:
         raise
     except Exception as exc:
-        raise ValueError(f"正本ファイルの読み込みに失敗しました（{ext}）: {exc.__class__.__name__}") from exc
+        raise ValueError(f"マスターファイルの読み込みに失敗しました（{ext}）: {exc.__class__.__name__}") from exc
     if not _has_key_columns(table):
         raise ValueError(
-            "正本に識別キー列（物件ID・物件名・マンション名・商品コード・SKU・商品名・プランID・プラン名・住戸番号 等）が見つかりません。"
+            "マスターに識別キー列（物件ID・物件名・マンション名・商品コード・SKU・商品名・プランID・プラン名・住戸番号 等）が見つかりません。"
             "列名を確認してアップロードしてください。"
         )
     return table
@@ -955,7 +955,7 @@ def validate_selected_row_index(table: ParsedMasterTable, selected_row_index: in
     if selected_row_index is None:
         return
     if not 1 <= selected_row_index <= len(table.rows):
-        raise ValueError(f"選択した正本の行番号（{selected_row_index}）が範囲外です（1〜{len(table.rows)}）。")
+        raise ValueError(f"選択したマスターの行番号（{selected_row_index}）が範囲外です（1〜{len(table.rows)}）。")
 
 
 # ---------------------------------------------------------------------------
@@ -1528,7 +1528,7 @@ def _downgrade_for_identifier_mismatch(builder: _FindingBuilder, declared: dict[
     """手動選択した行のキーが原稿になく、原稿が別の識別子を明記している場合に全指摘を確認専用（置換案なし）へ格下げする。"""
     declared_text = " / ".join(sorted(declared))[:80]
     note = (
-        f"【識別子の不一致】手動選択した正本レコード「{builder.record_key}」の識別子が原稿になく、原稿には別の識別子"
+        f"【識別子の不一致】手動選択したマスターの行「{builder.record_key}」の識別子が原稿になく、原稿には別の識別子"
         f"（{declared_text}）が明記されています。別物件・別商品の記載の可能性があるため自動置換案は提示しません。"
     )
     builder.findings = [
@@ -1543,11 +1543,11 @@ def _downgrade_for_identifier_mismatch(builder: _FindingBuilder, declared: dict[
     ]
     builder.add(
         rule_id="MASTER-SCOPE-AMBIGUOUS",
-        category="正本突合（対象レコードの特定）",
+        category="マスター照合（対象レコードの特定）",
         severity="medium",
-        title=f"手動選択した正本レコードと原稿の識別子が一致しません（原稿: {declared_text[:40]}）",
+        title=f"手動選択したマスターの行と原稿の識別子が一致しません（原稿: {declared_text[:40]}）",
         issue=note,
-        guidance="正本の行選択が正しいかを確認してください。原稿の物件・商品が正本にない場合は正本を更新してから再審査してください。",
+        guidance="マスターの行選択が正しいかを確認してください。原稿の物件・商品がマスターにない場合はマスターを更新してから再審査してください。",
     )
 
 
@@ -1594,8 +1594,8 @@ class _FindingBuilder:
 
     def _citation_text(self, spec: _FieldSpec | None) -> str:
         if spec is None:
-            return f"正本 {self.table.filename}（{self.table.sheet_name}）"
-        return f"正本 {self.table.filename} / {self.table.citation_ref(spec.cell_ref)}（{spec.header}: {spec.expected_display}）"
+            return f"マスター {self.table.filename}（{self.table.sheet_name}）"
+        return f"マスター {self.table.filename} / {self.table.citation_ref(spec.cell_ref)}（{spec.header}: {spec.expected_display}）"
 
     def add(
         self,
@@ -1636,7 +1636,7 @@ class _FindingBuilder:
                 "original_excerpt": line_text[candidate.start : candidate.end],
             }
         else:
-            location = "文書全体（正本突合）"
+            location = "文書全体（マスター照合）"
             anchor = {"line_number": None, "match_start": None, "match_end": None, "original_excerpt": ""}
         self.findings.append(
             ReviewFinding(
@@ -1693,13 +1693,13 @@ def _emit_field_findings(
                     rule_id=spec.rule_id,
                     category=spec.category,
                     severity="medium",
-                    title=f"{spec.field_label}「{candidate.observed}」が正本（{spec.expected_display}）と不一致（別項目の可能性）",
+                    title=f"{spec.field_label}「{candidate.observed}」がマスター（{spec.expected_display}）と不一致（別項目の可能性）",
                     issue=(
-                        f"対象レコード「{builder.record_key}」の範囲内に正本と一致する{spec.field_label}の記載もありますが、"
-                        f"「{candidate.observed}」は正本セル値「{spec.expected_display}」と異なります。別の項目・別住戸の記載か確認してください。"
+                        f"対象レコード「{builder.record_key}」の範囲内にマスターと一致する{spec.field_label}の記載もありますが、"
+                        f"「{candidate.observed}」はマスターの値「{spec.expected_display}」と異なります。別の項目・別住戸の記載か確認してください。"
                         f"{issue_suffix}"
                     ),
-                    guidance="別項目の記載であれば却下し、対象レコードの記載であれば正本セル値へ修正してください。",
+                    guidance="別項目の記載であれば却下し、対象レコードの記載であればマスターの値へ修正してください。",
                     spec=spec,
                     candidate=candidate,
                     replacement=None,
@@ -1709,12 +1709,12 @@ def _emit_field_findings(
                 rule_id=spec.rule_id,
                 category=spec.category,
                 severity=spec.severity,
-                title=f"{spec.field_label}が正本と不一致（原稿「{candidate.observed}」→ 正本「{spec.expected_display}」）",
+                title=f"{spec.field_label}がマスターと不一致（原稿「{candidate.observed}」→ マスター「{spec.expected_display}」）",
                 issue=(
-                    f"原稿の{spec.field_label}「{candidate.observed}」が、正本（{builder.table.filename} / "
+                    f"原稿の{spec.field_label}「{candidate.observed}」が、マスター（{builder.table.filename} / "
                     f"{builder.table.citation_ref(spec.cell_ref)}）の「{spec.expected_display}」と一致しません。{issue_suffix}"
                 ),
-                guidance=f"正本セル値に合わせて「{replacement_for(candidate)}」へ修正してください（正本が最新であることを確認のうえ採用）。",
+                guidance=f"マスターの値に合わせて「{replacement_for(candidate)}」へ修正してください（マスターが最新であることを確認のうえ採用）。",
                 spec=spec,
                 candidate=candidate,
                 replacement=replacement_for(candidate),
@@ -1726,15 +1726,15 @@ def _emit_field_findings(
         observed_list = " / ".join(dict.fromkeys(c.observed for c in unassigned_mismatch))
         builder.add(
             rule_id="MASTER-SCOPE-AMBIGUOUS",
-            category="正本突合（適用範囲の確認）",
+            category="マスター照合（適用範囲の確認）",
             severity="medium",
             title=f"どの物件・商品の記載か特定できない{spec.field_label}（{observed_list[:60]}）",
             issue=(
                 f"複数の物件・商品を含む原稿で、対象レコード「{builder.record_key}」の範囲外にある{spec.field_label}"
-                f"「{observed_list[:120]}」がどのレコードの記載か特定できません（正本値: {spec.expected_display}）。"
+                f"「{observed_list[:120]}」がどのレコードの記載か特定できません（マスターの値: {spec.expected_display}）。"
                 "誤置換を防ぐため自動置換案は提示しません。"
             ),
-            guidance="記載がどの物件・商品のものかを確認し、必要であれば該当レコードの正本値へ手動で修正してください。",
+            guidance="記載がどの物件・商品のものかを確認し、必要であれば該当レコードのマスターの値へ手動で修正してください。",
             spec=spec,
             candidate=first,
             replacement=None,
@@ -1976,7 +1976,7 @@ def _check_price(ctx: _CheckContext, row: MasterRow) -> None:
             continue
         scoped_candidates, unassigned_candidates = resolved[column.col]
         spec = _field_spec(
-            ctx.table, row, column.col, rule_id="MASTER-PRICE-MISMATCH", category="正本突合（価格）",
+            ctx.table, row, column.col, rule_id="MASTER-PRICE-MISMATCH", category="マスター照合（価格）",
             label=_price_column_label(column), severity="high", expected_display=_format_yen(column.expected, "man"),
         )
         ctx.record_price_spans(scoped_candidates)
@@ -2007,14 +2007,14 @@ def _check_price(ctx: _CheckContext, row: MasterRow) -> None:
                 continue
             ctx.builder.add(
                 rule_id="MASTER-PRICE-MISMATCH",
-                category="正本突合（価格・税区分）",
+                category="マスター照合（価格・税区分）",
                 severity="medium",
-                title=f"税区分の明記がない価格「{candidate.observed}」が税込・税抜のどちらか特定できません（正本: {listing[:60]}）",
+                title=f"税区分の明記がない価格「{candidate.observed}」が税込・税抜のどちらか特定できません（マスター: {listing[:60]}）",
                 issue=(
                     f"原稿の「{observation.label}」の記載「{candidate.observed}」には税込・税抜（税別）の区分が明記されておらず、"
-                    f"正本の税込価格と税抜価格（{listing}）のどちらと突合すべきか特定できません。誤置換を防ぐため自動置換案は提示しません。"
+                    f"マスターの税込価格と税抜価格（{listing}）のどちらと照合すべきか特定できません。誤置換を防ぐため自動置換案は提示しません。"
                 ),
-                guidance="記載が税込・税抜のどちらの価格かを確認し、税区分（総額表示では税込価格）を明記したうえで正本の値へ修正してください。",
+                guidance="記載が税込・税抜のどちらの価格かを確認し、税区分（総額表示では税込価格）を明記したうえでマスターの値へ修正してください。",
                 candidate=candidate,
                 replacement=None,
             )
@@ -2023,14 +2023,14 @@ def _check_price(ctx: _CheckContext, row: MasterRow) -> None:
             continue
         ctx.builder.add(
             rule_id="MASTER-PRICE-MISMATCH",
-            category="正本突合（価格）",
+            category="マスター照合（価格）",
             severity="medium",
-            title=f"価格「{candidate.observed}」がどの価格項目の記載か特定できません（正本: {listing[:60]}）",
+            title=f"価格「{candidate.observed}」がどの価格項目の記載か特定できません（マスター: {listing[:60]}）",
             issue=(
-                f"「{observation.label}」の記載「{candidate.observed}」が、正本の価格項目（{listing}）のどの項目・税区分の値か"
+                f"「{observation.label}」の記載「{candidate.observed}」が、マスターの価格項目（{listing}）のどの項目・税区分の値か"
                 "特定できません。誤置換を防ぐため自動置換案は提示しません。"
             ),
-            guidance="記載がどの価格項目（販売価格・定価・賃料・税込/税抜 等）の値かを確認し、ラベルを明記したうえで正本の値へ修正してください。",
+            guidance="記載がどの価格項目（販売価格・定価・賃料・税込/税抜 等）の値かを確認し、ラベルを明記したうえでマスターの値へ修正してください。",
             candidate=candidate,
             replacement=None,
         )
@@ -2079,7 +2079,7 @@ def _check_area(ctx: _CheckContext, row: MasterRow) -> None:
             def _area_match(c: _Candidate, tsubo: Decimal = master_tsubo, tolerance: Decimal = half_unit) -> bool:
                 return abs(Decimal(c.value) / sqm_per_tsubo - tsubo) <= tolerance + Decimal("0.000001")
 
-            expected_display = f"{_format_number(expected)}㎡（正本 {_format_number(master_tsubo)}坪）"
+            expected_display = f"{_format_number(expected)}㎡（マスター {_format_number(master_tsubo)}坪）"
             expected_tsubo = float(master_tsubo)
         else:
 
@@ -2089,7 +2089,7 @@ def _check_area(ctx: _CheckContext, row: MasterRow) -> None:
             expected_display = f"{_format_number(expected)}㎡"
             expected_tsubo = float(expected) / _SQM_PER_TSUBO
         spec = _field_spec(
-            ctx.table, row, col, rule_id="MASTER-AREA-MISMATCH", category="正本突合（面積）", label=header_label or "面積",
+            ctx.table, row, col, rule_id="MASTER-AREA-MISMATCH", category="マスター照合（面積）", label=header_label or "面積",
             severity="high", expected_display=expected_display,
         )
         in_scope, unassigned = ctx.collect(pattern, _area_value)
@@ -2121,7 +2121,7 @@ def _check_area(ctx: _CheckContext, row: MasterRow) -> None:
         # 正本の面積から算出した坪数と、同じ記載に併記された坪数の検算（3% 超の乖離）
         tsubo_spec = _FieldSpec(
             rule_id="MASTER-AREA-MISMATCH",
-            category="正本突合（面積・坪換算）",
+            category="マスター照合（面積・坪換算）",
             field_label=f"{header_label or '面積'}（坪換算）",
             header=ctx.table.headers[col],
             expected_display=f"{_format_number(expected)}㎡ ≒ {expected_tsubo:.2f}坪",
@@ -2153,9 +2153,9 @@ def _check_area(ctx: _CheckContext, row: MasterRow) -> None:
                 rule_id="MASTER-AREA-MISMATCH",
                 category=tsubo_spec.category,
                 severity="high",
-                title=f"坪換算が正本面積と不一致（原稿「{candidate.observed}」→ 正本 {_format_number(expected)}㎡ ≒ {expected_tsubo:.2f}坪）",
+                title=f"坪換算がマスターの面積と不一致（原稿「{candidate.observed}」→ マスター {_format_number(expected)}㎡ ≒ {expected_tsubo:.2f}坪）",
                 issue=(
-                    f"正本の{header_label or '面積'} {_format_number(expected)}㎡ を坪換算（÷{_SQM_PER_TSUBO}）すると {expected_tsubo:.2f}坪ですが、"
+                    f"マスターの{header_label or '面積'} {_format_number(expected)}㎡ を坪換算（÷{_SQM_PER_TSUBO}）すると {expected_tsubo:.2f}坪ですが、"
                     f"原稿では「{candidate.observed}」と表示されています（許容差 {int(_TSUBO_TOLERANCE * 100)}% 超）。"
                 ),
                 guidance=f"坪換算を「{expected_tsubo:.2f}坪」へ修正するか坪表記を削除してください（面積はメートル法表示が原則）。",
@@ -2280,16 +2280,16 @@ def _check_walk(ctx: _CheckContext, row: MasterRow) -> None:
 
     if distance is not None and distance_col is not None:
         expected_minutes = math.ceil(float(distance) / _WALK_METERS_PER_MINUTE)
-        basis = f"正本の道路距離 {_format_number(distance)}m ÷ {_WALK_METERS_PER_MINUTE}m/分（端数切り上げ）= 徒歩{expected_minutes}分"
+        basis = f"マスターの道路距離 {_format_number(distance)}m ÷ {_WALK_METERS_PER_MINUTE}m/分（端数切り上げ）= 徒歩{expected_minutes}分"
         walk_spec = _field_spec(
-            ctx.table, row, distance_col, rule_id="MASTER-WALK-MISMATCH", category="正本突合（徒歩所要時間）",
+            ctx.table, row, distance_col, rule_id="MASTER-WALK-MISMATCH", category="マスター照合（徒歩所要時間）",
             label="徒歩所要時間", severity="high", expected_display=f"徒歩{expected_minutes}分（{basis}）",
         )
     elif walk_col is not None:
         expected_minutes = int(Decimal(re.sub(r"[^\d.]", "", row.values[walk_col])))
-        basis = f"正本の徒歩分数 {expected_minutes}分"
+        basis = f"マスターの徒歩分数 {expected_minutes}分"
         walk_spec = _field_spec(
-            ctx.table, row, walk_col, rule_id="MASTER-WALK-MISMATCH", category="正本突合（徒歩所要時間）",
+            ctx.table, row, walk_col, rule_id="MASTER-WALK-MISMATCH", category="マスター照合（徒歩所要時間）",
             label="徒歩所要時間", severity="high", expected_display=f"徒歩{expected_minutes}分",
         )
     else:
@@ -2325,9 +2325,9 @@ def _check_walk(ctx: _CheckContext, row: MasterRow) -> None:
             rule_id="MASTER-WALK-MISMATCH",
             category=walk_spec.category,
             severity="high",
-            title=f"徒歩所要時間が正本と不一致（原稿「{candidate.observed}」→ 徒歩{expected_minutes}分）",
+            title=f"徒歩所要時間がマスターと不一致（原稿「{candidate.observed}」→ 徒歩{expected_minutes}分）",
             issue=f"原稿の「{candidate.observed}」は {basis} と一致しません。{risk}",
-            guidance=f"正本の道路距離・徒歩分数が最新であることを確認のうえ「徒歩{expected_minutes}分」へ修正してください。",
+            guidance=f"マスターの道路距離・徒歩分数が最新であることを確認のうえ「徒歩{expected_minutes}分」へ修正してください。",
             spec=walk_spec,
             candidate=candidate,
             replacement=f"徒歩{expected_minutes}分",
@@ -2347,7 +2347,7 @@ def _check_walk(ctx: _CheckContext, row: MasterRow) -> None:
 
     if distance is not None and distance_col is not None:
         distance_spec = _field_spec(
-            ctx.table, row, distance_col, rule_id="MASTER-WALK-MISMATCH", category="正本突合（道路距離）",
+            ctx.table, row, distance_col, rule_id="MASTER-WALK-MISMATCH", category="マスター照合（道路距離）",
             label="道路距離", severity="high", expected_display=f"{_format_number(distance)}m",
         )
 
@@ -2369,7 +2369,7 @@ def _check_walk(ctx: _CheckContext, row: MasterRow) -> None:
             dist_unassigned,
             lambda c, exp=int(distance): c.value == exp,
             lambda c, exp=int(distance): f"{exp:,}m" if "," in c.observed else f"{exp}m",
-            issue_suffix="徒歩所要時間の算出根拠となる道路距離は正本（測量値）と一致させる必要があります。",
+            issue_suffix="徒歩所要時間の算出根拠となる道路距離はマスター（測量値）と一致させる必要があります。",
         )
 
 
@@ -2379,7 +2379,7 @@ def _check_attributes(ctx: _CheckContext, row: MasterRow) -> None:
         expected = row.values[col].strip()
         if not expected:
             continue
-        spec = _field_spec(table, row, col, rule_id="MASTER-ATTR-MISMATCH", category="正本突合（取引態様）", label="取引態様", severity="high")
+        spec = _field_spec(table, row, col, rule_id="MASTER-ATTR-MISMATCH", category="マスター照合（取引態様）", label="取引態様", severity="high")
         in_scope, unassigned = ctx.collect(_TRANSACTION_RE, lambda found: found.group("val"))
         _emit_field_findings(
             ctx.builder, spec, in_scope, unassigned,
@@ -2392,7 +2392,7 @@ def _check_attributes(ctx: _CheckContext, row: MasterRow) -> None:
         expected = row.values[col].strip()
         if not expected:
             continue
-        spec = _field_spec(table, row, col, rule_id="MASTER-ATTR-MISMATCH", category="正本突合（免許番号）", label="免許番号", severity="high")
+        spec = _field_spec(table, row, col, rule_id="MASTER-ATTR-MISMATCH", category="マスター照合（免許番号）", label="免許番号", severity="high")
         in_scope, unassigned = ctx.collect(_LICENSE_RE, lambda found: found.group("val"))
         _emit_field_findings(
             ctx.builder, spec, in_scope, unassigned,
@@ -2405,7 +2405,7 @@ def _check_attributes(ctx: _CheckContext, row: MasterRow) -> None:
         expected = row.values[col].strip()
         if not expected:
             continue
-        spec = _field_spec(table, row, col, rule_id="MASTER-ATTR-MISMATCH", category="正本突合（型番）", label="型番", severity="high")
+        spec = _field_spec(table, row, col, rule_id="MASTER-ATTR-MISMATCH", category="マスター照合（型番）", label="型番", severity="high")
         in_scope, unassigned = ctx.collect(_MODEL_RE, lambda found: found.group("val"))
         _emit_field_findings(
             ctx.builder, spec, in_scope, unassigned,
@@ -2418,7 +2418,7 @@ def _check_attributes(ctx: _CheckContext, row: MasterRow) -> None:
         if not expected:
             continue
         spec = _field_spec(
-            table, row, col, rule_id="MASTER-ATTR-MISMATCH", category="正本突合（仕様書版数）", label="仕様書 Rev", severity="medium",
+            table, row, col, rule_id="MASTER-ATTR-MISMATCH", category="マスター照合（仕様書版数）", label="仕様書 Rev", severity="medium",
             expected_display=f"Rev.{expected}",
         )
         in_scope, unassigned = ctx.collect(_SPEC_REV_RE, lambda found: found.group("val"))
@@ -2433,7 +2433,7 @@ def _check_attributes(ctx: _CheckContext, row: MasterRow) -> None:
         if cap is None:
             continue
         spec = _field_spec(
-            table, row, col, rule_id="MASTER-ATTR-MISMATCH", category="正本突合（割引上限）", label="割引率", severity="high",
+            table, row, col, rule_id="MASTER-ATTR-MISMATCH", category="マスター照合（割引上限）", label="割引率", severity="high",
             expected_display=f"{_format_number(cap)}% まで",
         )
 
@@ -2447,9 +2447,9 @@ def _check_attributes(ctx: _CheckContext, row: MasterRow) -> None:
                 rule_id="MASTER-ATTR-MISMATCH",
                 category=spec.category,
                 severity="high",
-                title=f"割引率 {candidate.observed} が正本の割引上限（{_format_number(cap)}%）を超過",
-                issue=f"原稿の割引率「{candidate.observed}」が、正本の割引上限 {_format_number(cap)}% を超えています。",
-                guidance=f"割引率を正本の上限 {_format_number(cap)}% 以内へ修正してください。",
+                title=f"割引率 {candidate.observed} がマスターの割引上限（{_format_number(cap)}%）を超過",
+                issue=f"原稿の割引率「{candidate.observed}」が、マスターの割引上限 {_format_number(cap)}% を超えています。",
+                guidance=f"割引率をマスターの上限 {_format_number(cap)}% 以内へ修正してください。",
                 spec=spec,
                 candidate=candidate,
                 replacement=f"{_format_number(cap)}%",
@@ -2465,7 +2465,7 @@ def _check_attributes(ctx: _CheckContext, row: MasterRow) -> None:
             if expected_date is None:
                 continue
             spec = _field_spec(
-                table, row, col, rule_id="MASTER-ATTR-MISMATCH", category=f"正本突合（{label}）", label=label, severity="medium",
+                table, row, col, rule_id="MASTER-ATTR-MISMATCH", category=f"マスター照合（{label}）", label=label, severity="medium",
                 expected_display=expected_date.isoformat(),
             )
             in_scope, unassigned = ctx.collect(pattern, lambda found: _parse_date(found.group("val")))
@@ -2492,7 +2492,7 @@ def _check_staleness(ctx: _CheckContext, row: MasterRow, today: date) -> None:
             continue
         spec = (
             _field_spec(
-                ctx.table, row, master_col, rule_id="MASTER-DATE-STALE", category="正本突合（情報鮮度）", label=label,
+                ctx.table, row, master_col, rule_id="MASTER-DATE-STALE", category="マスター照合（情報鮮度）", label=label,
                 severity="high", expected_display=master_date.isoformat() if master_date else "",
             )
             if master_col is not None
@@ -2500,18 +2500,18 @@ def _check_staleness(ctx: _CheckContext, row: MasterRow, today: date) -> None:
         )
         anchor = stale_draft[0] if stale_draft else (in_scope[0] if in_scope else None)
         stale_text = (
-            f"正本の{label}（{master_date.isoformat()}）" if master_stale and master_date else f"原稿の{label}（{anchor.observed if anchor else ''}）"
+            f"マスターの{label}（{master_date.isoformat()}）" if master_stale and master_date else f"原稿の{label}（{anchor.observed if anchor else ''}）"
         )
         ctx.builder.add(
             rule_id="MASTER-DATE-STALE",
-            category="正本突合（情報鮮度）",
+            category="マスター照合（情報鮮度）",
             severity="high",
             title=f"{label}が経過済み（{stale_text} < 本日 {today.isoformat()}）",
             issue=(
                 f"{stale_text}が本日（{today.isoformat()}）より前です。更新されていない物件・商品情報の広告は"
                 "おとり広告・不当表示とみなされるおそれがあります。"
             ),
-            guidance="正本の情報を最新化して成約済み・販売終了でないことを確認し、次回更新予定日・有効期限を更新してから広告してください。",
+            guidance="マスターの情報を最新化して成約済み・販売終了でないことを確認し、次回更新予定日・有効期限を更新してから広告してください。",
             spec=spec,
             candidate=anchor,
             replacement=None,
@@ -2556,18 +2556,18 @@ def _add_bait_finding(
     """正本が成約・販売終了の物件・住戸を原稿が販売中と表示している記載（おとり広告）の指摘を追加する。"""
     builder.add(
         rule_id="MASTER-SOLD-OUT-BAIT",
-        category="正本突合（おとり広告・販売状況）",
+        category="マスター照合（おとり広告・販売状況）",
         severity="high",
-        title=f"成約済み（正本: {expected}）の{subject}を「{candidate.observed}」と表示（おとり広告のおそれ）",
+        title=f"成約済み（マスター: {expected}）の{subject}を「{candidate.observed}」と表示（おとり広告のおそれ）",
         issue=(
-            f"正本（{builder.table.filename} / {builder.table.citation_ref(spec.cell_ref)}）では{subject}の販売状況が"
+            f"マスター（{builder.table.filename} / {builder.table.citation_ref(spec.cell_ref)}）では{subject}の販売状況が"
             f"「{expected}」ですが、原稿では「{candidate.observed}」と表示されています。既に成約・販売終了した物件・住戸を"
             f"取引可能であるかのように表示することは、{_BAIT_REGULATION}に該当するおそれがあります。"
         ),
         guidance=(
-            "当該物件・住戸の掲載を削除するか「成約済」と明示してください（正本の販売状況が最新であることを確認のうえ採用）。"
+            "当該物件・住戸の掲載を削除するか「成約済」と明示してください（マスターの販売状況が最新であることを確認のうえ採用）。"
             if replacement
-            else "当該物件・住戸の掲載を削除するか「成約済」と明示してください（正本の販売状況が最新であることを確認してください）。"
+            else "当該物件・住戸の掲載を削除するか「成約済」と明示してください（マスターの販売状況が最新であることを確認してください）。"
         ),
         spec=spec,
         candidate=candidate,
@@ -2587,7 +2587,7 @@ def _check_availability(ctx: _CheckContext, row: MasterRow) -> None:
     if _status_category(expected) != "sold":
         return
     spec = _field_spec(
-        ctx.table, row, col, rule_id="MASTER-SOLD-OUT-BAIT", category="正本突合（おとり広告・販売状況）",
+        ctx.table, row, col, rule_id="MASTER-SOLD-OUT-BAIT", category="マスター照合（おとり広告・販売状況）",
         label="販売状況", severity="high",
     )
     in_scope, _unassigned = ctx.collect(_AVAILABILITY_RE, lambda found: found.group("val"))
@@ -2883,12 +2883,12 @@ def _check_custom_columns(ctx: _CheckContext, row: MasterRow, rules: list[Master
                 rule_id=rule.rule_id,
                 category=rule.category,
                 severity="low",
-                title=f"正本列突合ルール「{rule.title}」の列 {missing} が正本にありません",
+                title=f"マスター列の照合ルール「{rule.title}」の列 {missing} がマスターにありません",
                 issue=(
-                    f"正本「{table.filename}」（{table.sheet_name}）に列 {missing} が見つからないため、"
-                    f"正本列突合ルール「{rule.title}」を実行できませんでした。"
+                    f"マスター「{table.filename}」（{table.sheet_name}）に列 {missing} が見つからないため、"
+                    f"マスター列の照合ルール「{rule.title}」を実行できませんでした。"
                 ),
-                guidance="Pack の正本列突合ルールの列名を正本の見出しと完全一致させるか、対応する正本を添付して再審査してください。",
+                guidance="Pack のマスター列の照合ルールで指定した列名をマスターの見出しと完全一致させるか、対応するマスターを添付して再審査してください。",
             )
         else:
             _check_custom_column(ctx, row, rule, col)
@@ -3033,7 +3033,7 @@ _TABLE_NUMBER_RE = re.compile(r"(?<![\d.,])(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?
 _LICENSE_VALUE_RE = re.compile(_LICENSE_VALUE, re.IGNORECASE)
 _GENERIC_AREA_LABELS = frozenset({"面積", "area"})
 _UNCERTAIN_PARENT_NOTE = (
-    "【物件の帰属未確認】原稿で対象物件（親レコード）を特定できないため、住戸番号だけで正本の行と対応付けた結果です。"
+    "【物件の帰属未確認】原稿で対象物件（親レコード）を特定できないため、住戸番号だけでマスターの行と対応付けた結果です。"
     "別物件の住戸の可能性があるため自動置換案は提示しません。"
 )
 
@@ -3916,7 +3916,7 @@ def _yen_difference_text(observed: int, expected: int) -> str:
         return ""
     magnitude = abs(diff)
     amount = f"{magnitude // 10_000:,}万円" if magnitude % 10_000 == 0 else f"{magnitude:,}円"
-    return f"正本より {amount} {'安く' if diff < 0 else '高く'}表示"
+    return f"マスターより {amount} {'安く' if diff < 0 else '高く'}表示"
 
 
 def _table_price_cell(check: _RowCheck, cell: DocumentTableCell, header: str) -> None:
@@ -3978,21 +3978,21 @@ def _table_price_cell(check: _RowCheck, cell: DocumentTableCell, header: str) ->
         )
         expected_display = _format_yen(target.expected, "man")
         spec = _field_spec(
-            check.master, check.mrow, target.col, rule_id="MASTER-PRICE-MISMATCH", category="正本突合（価格）",
+            check.master, check.mrow, target.col, rule_id="MASTER-PRICE-MISMATCH", category="マスター照合（価格）",
             label=_price_column_label(target), severity="high", expected_display=expected_display,
         )
         difference = _yen_difference_text(amount, target.expected)
         check.builder.add(
             rule_id="MASTER-PRICE-MISMATCH",
-            category="正本突合（価格）",
+            category="マスター照合（価格）",
             severity="high",
-            title=f"{check.row_label} の{spec.field_label}が正本と不一致（原稿「{candidate.observed}」→ 正本「{expected_display}」）",
+            title=f"{check.row_label} の{spec.field_label}がマスターと不一致（原稿「{candidate.observed}」→ マスター「{expected_display}」）",
             issue=(
-                f"原稿の{check.row_label}の「{header}」欄「{candidate.observed}」が、正本（{check.master.filename} / "
+                f"原稿の{check.row_label}の「{header}」欄「{candidate.observed}」が、マスター（{check.master.filename} / "
                 f"{check.master.citation_ref(spec.cell_ref)}）の「{expected_display}」と一致しません（{difference}）。"
                 "価格の誤表示は不当表示（おとり広告・二重価格表示）のおそれがあります。"
             ),
-            guidance=f"正本セル値に合わせて「{replacement}」へ修正してください（正本が最新であることを確認のうえ採用）。",
+            guidance=f"マスターの値に合わせて「{replacement}」へ修正してください（マスターが最新であることを確認のうえ採用）。",
             spec=spec,
             candidate=candidate,
             replacement=replacement,
@@ -4009,14 +4009,14 @@ def _table_price_cell(check: _RowCheck, cell: DocumentTableCell, header: str) ->
     listing = " / ".join(f"{_price_column_label(column)}: {_format_yen(column.expected, 'man')}" for column in pool)[:160]
     check.builder.add(
         rule_id="MASTER-PRICE-MISMATCH",
-        category="正本突合（価格・税区分）" if tax_ambiguous else "正本突合（価格）",
+        category="マスター照合（価格・税区分）" if tax_ambiguous else "マスター照合（価格）",
         severity="medium",
-        title=f"{check.row_label} の「{header}」欄「{candidate.observed}」と突合する正本の価格項目を特定できません（正本: {listing[:60]}）",
+        title=f"{check.row_label} の「{header}」欄「{candidate.observed}」と照合するマスターの価格項目を特定できません（マスター: {listing[:60]}）",
         issue=(
-            f"原稿の{check.row_label}の「{header}」欄「{candidate.observed}」が、正本の価格項目（{listing}）のどの項目・税区分の値か"
+            f"原稿の{check.row_label}の「{header}」欄「{candidate.observed}」が、マスターの価格項目（{listing}）のどの項目・税区分の値か"
             "特定できません。誤置換を防ぐため自動置換案は提示しません。"
         ),
-        guidance="列見出しに価格の種類・税区分（税込/税抜）を明記したうえで正本の値と照合してください。",
+        guidance="列見出しに価格の種類・税区分（税込/税抜）を明記したうえでマスターの値と照合してください。",
         candidate=candidate,
         replacement=None,
     )
@@ -4089,7 +4089,7 @@ def _table_area_cell(check: _RowCheck, cell: DocumentTableCell, header: str) -> 
         half_unit = Decimal(1).scaleb(exponent if isinstance(exponent, int) and exponent < 0 else 0) / 2
         is_match = abs(value / sqm_per_tsubo - master_tsubo) <= half_unit + Decimal("0.000001")
         replacement = f"{_format_number(expected_sqm)}{unit_text}"
-        expected_display = f"{_format_number(expected_sqm)}㎡（正本 {_format_number(master_tsubo)}坪）"
+        expected_display = f"{_format_number(expected_sqm)}㎡（マスター {_format_number(master_tsubo)}坪）"
     else:
         is_match = abs(value - expected_sqm) <= Decimal("0.005")
         replacement = f"{_format_number(expected_sqm)}{unit_text}"
@@ -4101,20 +4101,20 @@ def _table_area_cell(check: _RowCheck, cell: DocumentTableCell, header: str) -> 
         return
     label = _header_label(master.headers[col]) or "面積"
     spec = _field_spec(
-        master, mrow, col, rule_id="MASTER-AREA-MISMATCH", category="正本突合（面積）", label=label, severity="high",
+        master, mrow, col, rule_id="MASTER-AREA-MISMATCH", category="マスター照合（面積）", label=label, severity="high",
         expected_display=expected_display,
     )
     check.builder.add(
         rule_id="MASTER-AREA-MISMATCH",
-        category="正本突合（面積）",
+        category="マスター照合（面積）",
         severity="high",
-        title=f"{check.row_label} の{label}が正本と不一致（原稿「{candidate.observed}」→ 正本「{expected_display}」）",
+        title=f"{check.row_label} の{label}がマスターと不一致（原稿「{candidate.observed}」→ マスター「{expected_display}」）",
         issue=(
-            f"原稿の{check.row_label}の「{header}」欄「{candidate.observed}」が、正本（{master.filename} / "
+            f"原稿の{check.row_label}の「{header}」欄「{candidate.observed}」が、マスター（{master.filename} / "
             f"{master.citation_ref(spec.cell_ref)}）の「{expected_display}」と一致しません。"
             "面積の誤表示は物件の内容について誤認させる不当表示のおそれがあります。"
         ),
-        guidance=f"正本セル値に合わせて「{replacement}」へ修正してください（正本が最新であることを確認のうえ採用）。",
+        guidance=f"マスターの値に合わせて「{replacement}」へ修正してください（マスターが最新であることを確認のうえ採用）。",
         spec=spec,
         candidate=candidate,
         replacement=replacement,
@@ -4143,7 +4143,7 @@ def _table_availability_cell(check: _RowCheck, cell: DocumentTableCell, header: 
     candidate = _Candidate(cell.line_idx, cell.start_char, cell.end_char, cell.text, cell.text)
     if master_category == "sold" and observed_category == "available":
         spec = _field_spec(
-            check.master, check.mrow, col, rule_id="MASTER-SOLD-OUT-BAIT", category="正本突合（おとり広告・販売状況）",
+            check.master, check.mrow, col, rule_id="MASTER-SOLD-OUT-BAIT", category="マスター照合（おとり広告・販売状況）",
             label="販売状況", severity="high",
         )
         _add_bait_finding(
@@ -4155,19 +4155,19 @@ def _table_availability_cell(check: _RowCheck, cell: DocumentTableCell, header: 
     ):
         return
     spec = _field_spec(
-        check.master, check.mrow, col, rule_id="MASTER-ATTR-MISMATCH", category="正本突合（販売状況）",
+        check.master, check.mrow, col, rule_id="MASTER-ATTR-MISMATCH", category="マスター照合（販売状況）",
         label="販売状況", severity="medium",
     )
     check.builder.add(
         rule_id="MASTER-ATTR-MISMATCH",
-        category="正本突合（販売状況）",
+        category="マスター照合（販売状況）",
         severity="medium",
-        title=f"{check.row_label} の販売状況が正本と不一致（原稿「{cell.text}」→ 正本「{expected}」）",
+        title=f"{check.row_label} の販売状況がマスターと不一致（原稿「{cell.text}」→ マスター「{expected}」）",
         issue=(
-            f"原稿の{check.row_label}の販売状況「{cell.text}」が、正本（{check.master.filename} / "
+            f"原稿の{check.row_label}の販売状況「{cell.text}」が、マスター（{check.master.filename} / "
             f"{check.master.citation_ref(spec.cell_ref)}）の「{expected}」と一致しません。"
         ),
-        guidance="正本の販売状況が最新であることを確認のうえ、原稿の表示を正本に合わせてください。",
+        guidance="マスターの販売状況が最新であることを確認のうえ、原稿の表示をマスターに合わせてください。",
         spec=spec,
         candidate=candidate,
         replacement=expected,
@@ -4190,12 +4190,12 @@ def _table_text_attr_cell(check: _RowCheck, cell: DocumentTableCell, header: str
         _found, start, end = hits[0]
         observed = check.line.text[start:end]
         same = _norm_compact(observed) == _norm_compact(expected)
-        label, category, risk = "免許番号", "正本突合（免許番号）", "免許番号の未記入・誤記は表示規約上の必要表示事項の欠落となります。"
+        label, category, risk = "免許番号", "マスター照合（免許番号）", "免許番号の未記入・誤記は表示規約上の必要表示事項の欠落となります。"
     else:
         start, end = cell.start_char, cell.end_char
         observed = cell.text
         same = _same_transaction_type(re.sub(r"[(（][^)）]*[)）]", "", observed), expected)
-        label, category, risk = "取引態様", "正本突合（取引態様）", "取引態様の誤表示は宅地建物取引業法第34条（取引態様の明示義務）に抵触するおそれがあります。"
+        label, category, risk = "取引態様", "マスター照合（取引態様）", "取引態様の誤表示は宅地建物取引業法第34条（取引態様の明示義務）に抵触するおそれがあります。"
     if same:
         return
     spec = _field_spec(check.master, check.mrow, col, rule_id="MASTER-ATTR-MISMATCH", category=category, label=label, severity="high")
@@ -4203,12 +4203,12 @@ def _table_text_attr_cell(check: _RowCheck, cell: DocumentTableCell, header: str
         rule_id="MASTER-ATTR-MISMATCH",
         category=category,
         severity="high",
-        title=f"{check.row_label} の{label}が正本と不一致（原稿「{observed}」→ 正本「{expected}」）",
+        title=f"{check.row_label} の{label}がマスターと不一致（原稿「{observed}」→ マスター「{expected}」）",
         issue=(
-            f"原稿の{check.row_label}の{label}「{observed}」が、正本（{check.master.filename} / "
+            f"原稿の{check.row_label}の{label}「{observed}」が、マスター（{check.master.filename} / "
             f"{check.master.citation_ref(spec.cell_ref)}）の「{expected}」と一致しません。{risk}"
         ),
-        guidance=f"正本セル値に合わせて「{expected}」へ修正してください（正本が最新であることを確認のうえ採用）。",
+        guidance=f"マスターの値に合わせて「{expected}」へ修正してください（マスターが最新であることを確認のうえ採用）。",
         spec=spec,
         candidate=_Candidate(cell.line_idx, start, end, observed, observed),
         replacement=expected,
@@ -4250,14 +4250,14 @@ def _reconcile_table_row(
     if not row.aligned:
         builder.add(
             rule_id="MASTER-SCOPE-AMBIGUOUS",
-            category="正本突合（表の列の対応）",
+            category="マスター照合（表の列の対応）",
             severity="medium",
-            title=f"{row_label} の行はセル数が列見出しと一致しないため突合していません",
+            title=f"{row_label} の行はセル数が列見出しと一致しないため照合していません",
             issue=(
                 f"原稿の{row_label}の行（{len(row.cells)} セル）は列見出し（{len(doc_table.headers)} 列）とセル数が一致せず、"
-                "セルと列見出しの対応を特定できないため正本との突合を行っていません（結合セル等）。"
+                "セルと列見出しの対応を特定できないためマスターと照合していません（結合セル等）。"
             ),
-            guidance="表の行を列見出しと同じ列構成に揃えるか、正本の値と手動で照合してください。",
+            guidance="表の行を列見出しと同じ列構成に揃えるか、マスターの値と手動で照合してください。",
             candidate=_Candidate(match.key_cell.line_idx, match.key_cell.start_char, match.key_cell.end_char, match.key_cell.text, None),
             replacement=None,
         )
@@ -4282,7 +4282,7 @@ def _reconcile_table_row(
         expected = mrow.values[col].strip() if col is not None else ""
         if col is not None and _status_category(expected) == "sold":
             spec = _field_spec(
-                master, mrow, col, rule_id="MASTER-SOLD-OUT-BAIT", category="正本突合（おとり広告・販売状況）",
+                master, mrow, col, rule_id="MASTER-SOLD-OUT-BAIT", category="マスター照合（おとり広告・販売状況）",
                 label="販売状況", severity="high",
             )
             key = match.key_cell
@@ -4306,15 +4306,15 @@ def _unit_detail_missing_findings(
     builder = _FindingBuilder(master, None, doc_lines)
     builder.add(
         rule_id="MASTER-UNIT-DETAIL-MISSING",
-        category="正本突合（住戸明細の不足）",
+        category="マスター照合（住戸明細の不足）",
         severity="medium",
-        title=f"{doc_table.label} の住戸（{listing[:40]}）を突合できる住戸明細が正本にありません",
+        title=f"{doc_table.label} の住戸（{listing[:40]}）を照合できる住戸明細がマスターにありません",
         issue=(
-            f"原稿の{doc_table.label}は住戸番号ごとの価格・販売状況等を掲載していますが、正本「{master.filename}」"
+            f"原稿の{doc_table.label}は住戸番号ごとの価格・販売状況等を掲載していますが、マスター「{master.filename}」"
             f"（{master.sheet_name}）には住戸番号の列を持つ住戸明細がありません。物件単位の値（代表住戸の価格等）を各住戸へ"
-            "当てはめると誤置換になるため、住戸の値の突合と自動置換は行っていません。"
+            "当てはめると誤置換になるため、住戸の値の照合と自動置換は行っていません。"
         ),
-        guidance="住戸番号・販売価格・販売状況を持つ住戸明細（住戸価格シート等）を正本に追加して再審査するか、住戸ごとの値を手動で照合してください。",
+        guidance="住戸番号・販売価格・販売状況を持つ住戸明細（住戸価格シート等）をマスターに追加して再審査するか、住戸ごとの値を手動で照合してください。",
         candidate=(
             _Candidate(first.line_idx, first.start_char, first.end_char, first.text, None) if first is not None else None
         ),
@@ -4410,17 +4410,17 @@ def _reconcile_document_tables(
             key = match.key_cell
             builder = _FindingBuilder(master, None, doc_lines)
             key_header = doc_table.headers[key.column_index] if key.column_index < len(doc_table.headers) else "キー"
-            scope_note = "（対象物件の明細行に）" if match.parent_applied else ""
+            scope_note = "の対象物件の明細行" if match.parent_applied else ""
             builder.add(
                 rule_id="MASTER-ROW-NOT-FOUND",
-                category="正本突合（表の行の特定）",
+                category="マスター照合（表の行の特定）",
                 severity="medium",
-                title=f"{doc_table.label} の{key_header}「{key.text}」に一致する正本レコードがありません（{master.sheet_name}）",
+                title=f"{doc_table.label} の{key_header}「{key.text}」に一致するマスターの行がありません（{master.sheet_name}）",
                 issue=(
-                    f"原稿の{doc_table.label}の{key_header}「{key.text}」に一致する行が正本「{master.filename}」（{master.sheet_name}）"
-                    f"{scope_note}見つかりません。正本にない物件・住戸の掲載は根拠を確認できないため、正本との突合は行っていません。"
+                    f"原稿の{doc_table.label}の{key_header}「{key.text}」に一致する行がマスター「{master.filename}」（{master.sheet_name}）"
+                    f"{scope_note}に見つかりません。マスターにない物件・住戸の掲載は根拠を確認できないため、マスターとの照合は行っていません。"
                 ),
-                guidance="正本の台帳に当該物件・住戸があるかを確認し、台帳を更新するか原稿から削除してください。",
+                guidance="マスターに当該物件・住戸があるかを確認し、マスターを更新するか原稿から削除してください。",
                 candidate=_Candidate(key.line_idx, key.start_char, key.end_char, key.text, None),
                 replacement=None,
             )
@@ -4431,12 +4431,12 @@ def _reconcile_document_tables(
             builder = _FindingBuilder(master, None, doc_lines)
             builder.add(
                 rule_id="MASTER-SCOPE-AMBIGUOUS",
-                category="正本突合（表の行の特定）",
+                category="マスター照合（表の行の特定）",
                 severity="medium",
-                title=f"{doc_table.label} の {len(ambiguous)} 行を正本レコードへ一意に対応付けできません（{listing[:40]}）",
+                title=f"{doc_table.label} の {len(ambiguous)} 行をマスターの行へ一意に対応付けできません（{listing[:40]}）",
                 issue=(
-                    f"原稿の{doc_table.label}の行（{listing[:120]}）が正本「{master.sheet_name}」の複数の行に一致します"
-                    "（別物件の同じ住戸番号等）。誤った行との突合を防ぐため、これらの行は突合していません。"
+                    f"原稿の{doc_table.label}の行（{listing[:120]}）がマスター「{master.sheet_name}」の複数の行に一致します"
+                    "（別物件の同じ住戸番号等）。誤った行との照合を防ぐため、これらの行は照合していません。"
                 ),
                 guidance="表に物件ID・物件名の列を加えるか、原稿で対象物件を明記してから再審査してください。",
                 candidate=_Candidate(first.line_idx, first.start_char, first.end_char, first.text, None),
@@ -4566,7 +4566,7 @@ def _table_record_key_text(outcome: _TableOutcome) -> str:
     keys = [key for match in outcome.matches for key in match.matched_record_keys if key]
     heads = {key.split(" ", 1)[0] for key in keys}
     prefix = f"{heads.pop()} " if len(heads) == 1 and all(" " in key for key in keys) else ""
-    return f"{prefix}表突合 {outcome.matched_row_count} 行（{sheets}）"[:120]
+    return f"{prefix}表で {outcome.matched_row_count} 行を照合（{sheets}）"[:120]
 
 
 # ---------------------------------------------------------------------------
@@ -4636,7 +4636,7 @@ def _xlsx_worksheet_part(archive: zipfile.ZipFile, sheet_name: str) -> tuple[str
     names = set(archive.namelist())
     workbook_part = _xlsx_workbook_part(archive)
     if workbook_part not in names or _rels_path(workbook_part) not in names:
-        raise ValueError("正本 Excel のブック構造（workbook.xml）を読み込めません。")
+        raise ValueError("マスター Excel のブック構造（workbook.xml）を読み込めません。")
     workbook = _parse_xml_part(archive.read(workbook_part))
     rels = {
         str(rel.get("Id") or ""): rel
@@ -4657,7 +4657,7 @@ def _xlsx_worksheet_part(archive: zipfile.ZipFile, sheet_name: str) -> tuple[str
             target_part = part
     if target_part is None:
         listing = " / ".join(sanitize_xml_text(str(sheet.get("name") or ""))[:30] for sheet in sheets[:10])
-        raise ValueError(f"シート「{sanitize_xml_text(sheet_name)[:60]}」が正本にありません（シート: {listing}）。")
+        raise ValueError(f"シート「{sanitize_xml_text(sheet_name)[:60]}」がマスターにありません（シート: {listing}）。")
     return target_part, worksheet_parts
 
 
@@ -4961,9 +4961,9 @@ def update_master_xlsx_cell(raw_bytes: bytes, *, sheet_name: str, cell_ref: str,
     from src.workbench_office_patch import _parse_xml_part
 
     if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
-        raise ValueError("正本 Excel が空です。")
+        raise ValueError("マスター Excel が空です。")
     if len(raw_bytes) > MAX_MASTER_UPLOAD_BYTES:
-        raise ValueError(f"正本ファイルが上限（{MAX_MASTER_UPLOAD_BYTES // (1024 * 1024)}MB）を超えています。")
+        raise ValueError(f"マスターファイルが上限（{MAX_MASTER_UPLOAD_BYTES // (1024 * 1024)}MB）を超えています。")
     if not isinstance(sheet_name, str) or not sheet_name:
         raise ValueError("シート名を指定してください。")
     ref = cell_ref if isinstance(cell_ref, str) else ""
@@ -4974,7 +4974,7 @@ def update_master_xlsx_cell(raw_bytes: bytes, *, sheet_name: str, cell_ref: str,
     col_index, row_index = _cell_coordinates(ref)
     if col_index > MAX_MASTER_COLS or row_index > MAX_MASTER_SCAN_ROWS:
         raise ValueError(
-            f"セル座標 {ref} が正本の安全上限（{MAX_MASTER_COLS} 列 × {MAX_MASTER_SCAN_ROWS:,} 行）の範囲外です。"
+            f"セル座標 {ref} がマスターの安全上限（{MAX_MASTER_COLS} 列 × {MAX_MASTER_SCAN_ROWS:,} 行）の範囲外です。"
         )
     raw_text = sanitize_xml_text(new_value)
     text = raw_text.strip()
@@ -5001,7 +5001,7 @@ def update_master_xlsx_cell(raw_bytes: bytes, *, sheet_name: str, cell_ref: str,
                 raise ValueError(f"セル {ref} は数式セルのため書き換えできません。")
             if _formulas_may_depend_on(sheet_part, sheet_name, roots):
                 raise ValueError(
-                    "編集するシートに依存しうる数式を含む正本はライブ編集できません（数式の計算結果が更新されず突合が不整合になるため）。"
+                    "編集するシートに依存しうる数式を含むマスターはライブ編集できません（数式の計算結果が更新されず照合が不整合になるため）。"
                 )
             workbook_part = _xlsx_workbook_part(archive)
             cell_kind = _xlsx_cell_kind(cell_el, _xlsx_date_style_indexes(archive, workbook_part))
@@ -5009,7 +5009,7 @@ def update_master_xlsx_cell(raw_bytes: bytes, *, sheet_name: str, cell_ref: str,
                 # 内部値 0.2 を「20%」と表示するセルへ「25」を書くと 2,500% になる（100 倍の誤変換）ため拒否する
                 raise ValueError(
                     f"セル {ref} はパーセント書式セルです。パーセント書式セルのライブ編集には未対応です"
-                    "（内部値と表示値が 100 倍異なり誤変換のおそれがあるため。正本 Excel を直接修正して再添付してください）。"
+                    "（内部値と表示値が 100 倍異なり誤変換のおそれがあるため。マスター Excel を直接修正して再添付してください）。"
                 )
             if not _apply_typed_cell_value(archive, workbook_part, cell_el, ref, text):
                 # 既存値と同一の値: 正本を一切書き換えず元のバイト列を返す（書式・他パートの再圧縮もしない）
@@ -5020,10 +5020,10 @@ def update_master_xlsx_cell(raw_bytes: bytes, *, sheet_name: str, cell_ref: str,
                 for info in archive.infolist():
                     target.writestr(info, patched_part if info.filename == sheet_part else archive.read(info.filename))
     except (zipfile.BadZipFile, KeyError, etree.XMLSyntaxError) as exc:
-        raise ValueError(f"正本 Excel を読み込めません: {exc.__class__.__name__}") from exc
+        raise ValueError(f"マスター Excel を読み込めません: {exc.__class__.__name__}") from exc
     patched = output.getvalue()
     if len(patched) > MAX_MASTER_UPLOAD_BYTES:
-        raise ValueError(f"書き換え後の正本ファイルが上限（{MAX_MASTER_UPLOAD_BYTES // (1024 * 1024)}MB）を超えています。")
+        raise ValueError(f"書き換え後のマスターファイルが上限（{MAX_MASTER_UPLOAD_BYTES // (1024 * 1024)}MB）を超えています。")
     return patched
 
 
@@ -5329,7 +5329,7 @@ def _combine_findings(prose: list[ReviewFinding], table: list[ReviewFinding]) ->
 
 def _skipped_sheet_notes(master: ParsedMasterTable) -> list[str]:
     return [
-        f"正本シート「{info.name}」は読み込みを省略しました（{info.note}）。"[:240]
+        f"マスターのシート「{info.name}」は読み込みを省略しました（{info.note}）。"[:240]
         for info in master.sheet_infos
         if info.role == "skipped"
     ]
@@ -5394,27 +5394,27 @@ def _reconcile_without_unique_record(
         listing = " / ".join(f"行{row.row_index}（{_record_key(master, row)}）" for row in matched_rows[:10])
         builder.add(
             rule_id="MASTER-KEY-AMBIGUOUS",
-            category="正本突合（対象レコードの特定）",
+            category="マスター照合（対象レコードの特定）",
             severity="medium",
-            title=f"原稿に一致する正本レコードが {len(matched_rows)} 件あり対象を特定できません",
+            title=f"原稿に一致するマスターの行が {len(matched_rows)} 件あり対象を特定できません",
             issue=(
-                f"原稿に複数の正本レコードの識別キーが含まれています（{listing}）。誤った行との突合を防ぐため、"
-                "正本の価格・面積・徒歩分数などの突合は行っていません。"
+                f"原稿にマスターの複数の行の識別キーが含まれています（{listing}）。誤った行との照合を防ぐため、"
+                "マスターの価格・面積・徒歩分数などの照合は行っていません。"
             ),
-            guidance="正本の行選択で対象レコードを指定して再審査してください（複数物件の原稿は物件ごとに案件を分けることを推奨します）。",
+            guidance="マスターの行選択で対象レコードを指定して再審査してください（複数物件の原稿は物件ごとに案件を分けることを推奨します）。",
         )
     elif status == "not_found" and not tables_matched:
         summary = _build_master_summary(master, status=status, matched_row=None, candidate_source=list(master.rows))
         builder.add(
             rule_id="MASTER-KEY-NOT-FOUND",
-            category="正本突合（対象レコードの特定）",
+            category="マスター照合（対象レコードの特定）",
             severity="medium",
-            title="原稿に一致する正本レコードが見つかりません",
+            title="原稿に一致するマスターの行が見つかりません",
             issue=(
-                f"正本「{master.filename}」（{len(master.rows)} 行）の識別キー（物件ID・物件名・SKU・商品名 等）が原稿に見つかりません。"
-                "正本との突合は行っていません。"
+                f"マスター「{master.filename}」（{len(master.rows)} 行）の識別キー（物件ID・物件名・SKU・商品名 等）が原稿に見つかりません。"
+                "マスターとの照合は行っていません。"
             ),
-            guidance="原稿の物件名・商品名の表記を確認するか、正本の行選択で対象レコードを指定して再審査してください。",
+            guidance="原稿の物件名・商品名の表記を確認するか、マスターの行選択で対象レコードを指定して再審査してください。",
         )
     else:
         summary = _build_master_summary(

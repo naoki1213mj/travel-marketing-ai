@@ -88,7 +88,7 @@ _LAYERS_BY_MODE: dict[str, tuple[IqLayer, ...]] = {
 }
 _IQ_LAYER_LABELS: dict[str, str] = {
     "foundry_iq": "Foundry IQ（社内規程・過去差し戻し）",
-    "fabric_iq": "Fabric IQ（正本台帳）",
+    "fabric_iq": "Fabric IQ（マスターデータ）",
     "work_iq": "Work IQ（会議・メールの合意）",
     "web_iq": "Web IQ / e-Gov（最新法令）",
 }
@@ -219,7 +219,7 @@ def summarize_iq_layers(
 
 DecisionBucket = Literal["block_publish", "needs_review", "reference"]
 DECISION_BUCKET_ORDER: tuple[DecisionBucket, ...] = ("block_publish", "needs_review", "reference")
-DECISION_BUCKET_LABELS: dict[str, str] = {"block_publish": "公開阻止", "needs_review": "要確認", "reference": "参考"}
+DECISION_BUCKET_LABELS: dict[str, str] = {"block_publish": "公開不可", "needs_review": "要確認", "reference": "参考"}
 # 正本台帳との決定的な不一致（重大度 high なら公開阻止）
 BLOCKING_MASTER_RULES = frozenset(
     {
@@ -694,7 +694,7 @@ _SQL_TOKEN_SCOPE = "https://database.windows.net/.default"
 FabricMasterSource = Literal["fabric_iq", "master_data", "none"]
 FabricMasterState = Literal["grounded", "deterministic", "fallback", "unused"]
 FabricFetcher = Callable[[str, str, str], list[dict[str, Any]]]
-_FABRIC_FALLBACK_NOTE = "Fabric F2 停止中／未接続のため添付正本 Excel で決定論的突合"
+_FABRIC_FALLBACK_NOTE = "Fabric F2 停止中／未接続のため添付マスター Excel とセル単位で照合"
 
 
 @dataclass(slots=True)
@@ -715,7 +715,7 @@ class FabricMasterResult:
             return EvidenceSourceRecord(
                 source="fabric_iq",
                 state="grounded",
-                title=f"Fabric IQ 正本台帳（{self.row_count} 行・{self.elapsed_ms}ms）",
+                title=f"Fabric IQ マスターデータ（{self.row_count} 行・{self.elapsed_ms}ms）",
                 excerpt=self.note[:480],
                 used_in_verdict=self.used_in_verdict,
             )
@@ -723,7 +723,7 @@ class FabricMasterResult:
             return EvidenceSourceRecord(
                 source="master_data",
                 state="deterministic",
-                title=f"正本突合: 添付正本 Excel（{self.row_count} 行）",
+                title=f"マスター照合: 添付マスター Excel（{self.row_count} 行）",
                 excerpt=self.note[:480],
                 used_in_verdict=self.used_in_verdict,
             )
@@ -871,7 +871,7 @@ async def fetch_fabric_master_table(
             state="fallback" if sent else "unused",
             table=None,
             used_in_verdict=False,
-            note=f"Fabric IQ 未使用・正本未添付のため正本突合なし（{reason}）",
+            note=f"Fabric IQ 未使用・マスター未添付のためマスター照合なし（{reason}）",
             sent_queries=sent or [],
             elapsed_ms=_elapsed(),
         )
@@ -907,27 +907,27 @@ async def fetch_fabric_master_table(
         except (ClientAuthenticationError, OSError, ValueError, RuntimeError) as exc:
             return _fallback(f"Fabric 接続不可: {exc.__class__.__name__}", sent)
         except Exception as exc:  # noqa: BLE001 - pyodbc.Error 等の未知の失敗でも添付正本で継続する
-            logger.warning("Fabric IQ 正本取得で予期しない例外: %s", exc.__class__.__name__)
+            logger.warning("Fabric IQ マスター取得で予期しない例外: %s", exc.__class__.__name__)
             return _fallback(f"Fabric 接続不可: {exc.__class__.__name__}", sent)
         if not rows:
-            return _fallback(f"Fabric の正本テーブル {name} が 0 行", sent)
+            return _fallback(f"Fabric のマスターテーブル {name} が 0 行", sent)
         if len(rows) > MAX_MASTER_ROWS:
-            return _fallback(f"Fabric の正本テーブル {name} が上限 {MAX_MASTER_ROWS:,} 行を超過", sent)
+            return _fallback(f"Fabric のマスターテーブル {name} が上限 {MAX_MASTER_ROWS:,} 行を超過", sent)
         fetched.append((name, rows))
     primary_name, primary_rows = fetched[0]
     try:
         table = _master_from_fabric_rows(primary_rows, primary_name, detail_rows=dict(fetched[1:]))
     except ValueError as exc:
-        return _fallback(f"Fabric の正本テーブルを解析できません: {exc}"[:120], sent)
+        return _fallback(f"Fabric のマスターテーブルを解析できません: {exc}"[:120], sent)
     if table is None or not _has_key_columns(table):
-        return _fallback("Fabric の正本テーブルに識別キー列がありません", sent)
+        return _fallback("Fabric のマスターテーブルに識別キー列がありません", sent)
     names = " + ".join(f"{found.group('schema') or 'dbo'}.{found.group('table')}" for found in matches if found is not None)
     return FabricMasterResult(
         source="fabric_iq",
         state="grounded",
         table=table,
         used_in_verdict=True,
-        note=f"Fabric Lakehouse の正本テーブル {names} を取得して決定論的に突合",
+        note=f"Fabric Lakehouse のマスターテーブル {names} を取得してセル単位で照合",
         row_count=len(table.rows),
         sent_queries=sent,
         elapsed_ms=_elapsed(),
@@ -939,7 +939,7 @@ async def fetch_fabric_master_table(
 # ---------------------------------------------------------------------------
 
 WORKIQ_CONFLICT_RULE_ID = "WORKIQ-MASTER-CONFLICT"
-WORKIQ_CONFLICT_TITLE = "会議合意が正本台帳へ未反映のため公開保留（要確認）"
+WORKIQ_CONFLICT_TITLE = "会議合意がマスターへ未反映のため公開保留（要確認）"
 WORKIQ_MAX_INPUT_CHARS = 8_000
 WORKIQ_SOURCE_SCOPE = ["meeting_notes", "emails", "teams_chats"]
 WorkIqInputSource = Literal["work_iq", "work_iq_demo_note"]
@@ -1454,7 +1454,7 @@ class WorkIqConflict:
     def to_review_finding(self, seq: int = 1) -> ReviewFinding:
         source_label = _WORKIQ_SOURCE_LABELS[self.source]
         cell = f"{self.master_sheet}!{self.master_cell_ref}" if self.master_cell_ref else self.master_sheet
-        master_text = f"正本台帳（{self.master_filename} / {cell}）は「{self.master_value}」" if self.master_value else "正本台帳に該当する値がありません"
+        master_text = f"マスター（{self.master_filename} / {cell}）は「{self.master_value}」" if self.master_value else "マスターに該当する値がありません"
         citation = None
         if self.master_cell_ref:
             citation = MasterCellCitation(
@@ -1472,7 +1472,7 @@ class WorkIqConflict:
         return ReviewFinding(
             finding_id=f"WIQ-{seq:03d}",
             rule_id=self.rule_id,
-            category="Work IQ 会議合意 × 正本台帳（公開保留）",
+            category="Work IQ 会議合意 × マスター（公開保留）",
             severity="medium",
             title=self.title,
             location=f"{source_label}・{self.record_key}"[:160] if self.record_key else source_label,
@@ -1482,14 +1482,14 @@ class WorkIqConflict:
             original_excerpt=self.original_excerpt,
             issue=(
                 f"{source_label}に「{self.statement}」の記載がありますが、{master_text}です（{self.reason}）。"
-                "会議合意と正本台帳のどちらが最新か確認できるまで自動修正せず、公開を保留してください。"
+                "会議合意とマスターのどちらが最新か確認できるまで自動修正せず、公開を保留してください。"
             )[:480],
             evidence_source=self.source,
-            evidence_citation=f"{source_label}「{self.statement[:80]}」／正本 {self.master_filename} / {cell}"[:240],
+            evidence_citation=f"{source_label}「{self.statement[:80]}」／マスター {self.master_filename} / {cell}"[:240],
             evidence_state="grounded" if self.source == "work_iq" else "fallback",
             requires_evidence=True,
             suggested_replacement=None,
-            suggested_guidance="担当者に会議合意の正本台帳への反映状況を確認し、台帳を更新してから再審査してください（自動置換は行いません）。",
+            suggested_guidance="会議合意がマスターへ反映されたかを担当者に確認し、マスターを更新してから再審査してください（自動置換はしません）。",
             detection_tier="deterministic",
             master_citation=citation,
         )
@@ -1778,11 +1778,11 @@ def hold_master_replacements_for_work_iq(
             finding.severity = "medium"
         finding.title = f"{WORKIQ_HOLD_TITLE_PREFIX}{finding.title}"[:160]
         finding.issue = (
-            f"会議合意（{statement}）と同じ対象のため、正本セル値への自動置換案"
+            f"会議合意（{statement}）と同じ対象のため、マスターの値への自動置換案"
             f"{f'「{replacement}」' if replacement else ''}を無効化しました（同じ対象の Work IQ 公開保留と合わせて確認）。{finding.issue}"
         )[:480]
         finding.suggested_guidance = (
-            "会議合意と正本台帳のどちらが最新かを確認し、台帳を更新してから再審査してください（台帳反映前の旧値へ戻す自動置換は行いません）。"
+            "会議合意とマスターのどちらが最新かを確認し、マスターを更新してから再審査してください（反映前の旧値へ戻す自動置換はしません）。"
         )
         finding.decision_bucket = "needs_review"
         held.append(finding.finding_id)
@@ -2530,10 +2530,10 @@ def _evaluate_clause(
             outcomes.append(_conflict(ambiguous_reason, table=None))
             continue
         if table is None or not rows:
-            outcomes.append(_conflict("会議で言及された住戸が正本台帳に見つかりません"))
+            outcomes.append(_conflict("会議で言及された住戸がマスターに見つかりません"))
             continue
         if len(rows) > 1:
-            outcomes.append(_conflict(f"会議で言及された住戸に一致する正本の行が {len(rows)} 件あり特定できません"))
+            outcomes.append(_conflict(f"会議で言及された住戸に一致するマスターの行が {len(rows)} 件あり特定できません"))
             continue
         row = rows[0]
         if "availability" in clause.families:
@@ -2541,7 +2541,7 @@ def _evaluate_clause(
             continue
         columns = [column for column in _price_columns(table, row) if column.family in clause.families] if clause.families else []
         if not columns:
-            outcomes.append(_conflict("会議で合意した条件を正本台帳の値と照合できません（台帳反映待ちの可能性）", row=row))
+            outcomes.append(_conflict("会議で合意した条件をマスターの値と照合できません（マスターへの反映待ちの可能性）", row=row))
             continue
         column = next((item for item in columns if item.label == clause.field_label), columns[0])
         master_display = _format_yen(column.expected, "man")
@@ -2553,11 +2553,11 @@ def _evaluate_clause(
             "category": _column_category(table, column.col),
         }
         if parsed_amount is None:
-            reason = pairing_reason or ("台帳反映待ち・未反映と記載されています" if clause.pending else "合意内容の金額を確認できません")
+            reason = pairing_reason or ("マスターへの反映待ち・未反映と記載されています" if clause.pending else "合意内容の金額を確認できません")
             outcomes.append(_conflict(reason, **cell_details))
             continue
         if parsed_amount[0] != column.expected:
-            outcomes.append(_conflict(f"会議合意 {agreed_value} が正本台帳 {master_display} へ未反映", **cell_details))
+            outcomes.append(_conflict(f"会議合意 {agreed_value} がマスター {master_display} へ未反映", **cell_details))
             continue
         if unit is None or table is master:
             outcomes.append(statement)
@@ -2603,7 +2603,7 @@ def _status_outcome(
     """販売状況（成約・販売中 等）の合意を正本の販売状況セルと照合する（一致は反映済み、それ以外は販売状況セルの矛盾）。"""
     cols = table.column_indexes("availability")
     if not cols:
-        return conflict("会議で合意した販売状況を正本台帳の値と照合できません（台帳反映待ちの可能性）", row=row)
+        return conflict("会議で合意した販売状況をマスターの値と照合できません（マスターへの反映待ちの可能性）", row=row)
     col = cols[0]
     master_value = row.values[col].strip()
     details = {
@@ -2612,12 +2612,12 @@ def _status_outcome(
     }
     agreed = _agreed_status(norm)
     if agreed is None:
-        reason = "台帳反映待ち・未反映と記載されています" if clause.pending else "合意内容の販売状況を確認できません"
+        reason = "マスターへの反映待ち・未反映と記載されています" if clause.pending else "合意内容の販売状況を確認できません"
         return conflict(reason, agreed_value="", **details)
     if _same_status(agreed, master_value):
         return statement
     return conflict(
-        f"会議合意の販売状況「{agreed[0]}」が正本台帳「{master_value}」へ未反映", agreed_value=agreed[0], **details
+        f"会議合意の販売状況「{agreed[0]}」がマスター「{master_value}」へ未反映", agreed_value=agreed[0], **details
     )
 
 
@@ -2663,7 +2663,7 @@ async def evaluate_work_iq_conflicts(
     from src.middleware import check_tool_response
 
     if master is None:
-        return WorkIqConflictResult(source="none", state="unused", note="正本台帳が未添付のため Work IQ の矛盾検知は行っていません")
+        return WorkIqConflictResult(source="none", state="unused", note="マスターが未添付のため Work IQ の矛盾検知は行っていません")
     sent: list[str] = []
     notes: list[str] = []
     inputs: list[tuple[WorkIqInputSource, str]] = []
@@ -2734,7 +2734,7 @@ async def evaluate_work_iq_conflicts(
         if not notes:
             notes.append("会議・メールの入力がないため Work IQ の矛盾検知は行っていません")
     if evaluated:
-        notes.insert(0, f"会議合意と正本台帳の矛盾 {len(conflicts)} 件（自動修正せず公開保留）")
+        notes.insert(0, f"会議合意とマスターの矛盾 {len(conflicts)} 件（自動修正せず公開保留）")
     return WorkIqConflictResult(
         source=source_value,
         state=state,

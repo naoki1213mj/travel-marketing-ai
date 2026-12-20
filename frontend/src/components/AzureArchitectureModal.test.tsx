@@ -117,7 +117,7 @@ describe('AzureArchitectureModal', () => {
     unmount()
 
     render(<AzureArchitectureModal open onClose={vi.fn()} appMode="workbench" />)
-    expect(screen.getByRole('button', { name: '根拠付き審査・原本修正' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: '審査・原本修正' })).toHaveAttribute('aria-pressed', 'true')
     // 判定に使わない Foundry IQ 事前照会は審査フローから外したため 4 ステップ
     expect(document.querySelectorAll('.arch-steps li')).toHaveLength(4)
     expect(screen.queryByRole('button', { name: /Foundry IQ に事前照会/ })).toBeNull()
@@ -405,6 +405,6 @@ describe('AzureArchitectureModal', () => {
     rerender(<AzureArchitectureModal open={false} onClose={vi.fn()} appMode="workbench" />)
     rerender(<AzureArchitectureModal open onClose={vi.fn()} appMode="workbench" />)
     expect(screen.getByRole('button', { name: '現在の稼働構成（デモ）' })).toHaveAttribute('aria-pressed', 'true')
-    expect(screen.getByRole('button', { name: '根拠付き審査・原本修正' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: '審査・原本修正' })).toHaveAttribute('aria-pressed', 'true')
   })
 })

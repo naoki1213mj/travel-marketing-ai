@@ -83,7 +83,7 @@ const MAX_CONTEXT_GUIDELINES = 20
 const MAX_CONTEXT_GUIDELINE_CHARS = 450
 const MAX_MASTER_COLUMN_RULES = 30
 // 旧形式の下書きで規程要約に書かれた観点行（backend の _CONTEXT_GUIDELINE_LINE_RE と揃える）
-const CONTEXT_GUIDELINE_LINE = /^(?:AI 文脈チェック観点|正本突合観点)[:：]/
+const CONTEXT_GUIDELINE_LINE = /^(?:AI 文脈チェック観点|マスター照合観点|正本突合観点)[:：]/
 const MANUAL_RULE_PREFIX = 'PS-MAN-'
 const DEFERRED_RULE_INDEX = 6
 const NO_REVIEW_MODELS: ReviewModelOption[] = []
@@ -184,13 +184,13 @@ function validateDraft(draft: PackStudioDraft): string[] {
   }
   const masterRules = draft.master_column_rules ?? []
   if (masterRules.length > MAX_MASTER_COLUMN_RULES) {
-    errors.push(`正本列突合ルールは ${MAX_MASTER_COLUMN_RULES} 件までです。`)
+    errors.push(`マスター列の照合ルールは ${MAX_MASTER_COLUMN_RULES} 件までです。`)
   }
   for (const rule of masterRules) {
     if (seen.has(rule.rule_id)) errors.push(`${rule.rule_id}: ルール ID が重複しています。`)
     seen.add(rule.rule_id)
     if (!rule.key_column.trim() || !rule.target_column.trim()) {
-      errors.push(`${rule.rule_id}: 正本のキー列名と比較対象の列名を入力してください。`)
+      errors.push(`${rule.rule_id}: マスターのキー列名と比較対象の列名を入力してください。`)
     }
   }
   const guidelineEntries = draft.context_guidelines ?? []
@@ -212,7 +212,7 @@ function validateDraft(draft: PackStudioDraft): string[] {
     guidelines.length === 0 &&
     masterRules.length === 0
   ) {
-    errors.push('有効なルール・必須確認項目・正本列突合ルール・AI 文脈チェック観点のいずれかを 1 件以上残してください。')
+    errors.push('有効なルール・必須確認項目・マスター列の照合ルール・AI 文脈チェック観点のいずれかを 1 件以上残してください。')
   }
   return errors
 }
@@ -1041,14 +1041,14 @@ export function PackStudioModal({
       if (duplicate) {
         throw new Error(
           fillTemplate(
-            tx('workbench.pack_studio.form.error.master_duplicate', '「{key} → {target}」の正本列突合ルールは追加済みです。'),
+            tx('workbench.pack_studio.form.error.master_duplicate', '「{key} → {target}」のマスター列照合ルールは追加済みです。'),
             { key: rule.key_column, target: rule.target_column },
           ),
         )
       }
       if (existingMasterRules.length >= MAX_MASTER_COLUMN_RULES) {
         throw new Error(
-          fillTemplate(tx('workbench.pack_studio.form.error.master_limit', '正本列突合ルールは {max} 件までです。'), {
+          fillTemplate(tx('workbench.pack_studio.form.error.master_limit', 'マスター列の照合ルールは {max} 件までです。'), {
             max: MAX_MASTER_COLUMN_RULES,
           }),
         )
@@ -1735,14 +1735,14 @@ export function PackStudioModal({
                   {masterRuleList.length > 0 && (
                     <section aria-labelledby={`${baseId}-master-rules`} className="space-y-1.5">
                       <h3 id={`${baseId}-master-rules`} className="text-xs font-semibold text-[var(--text-primary)]">
-                        {fillTemplate(tx('workbench.pack_studio.master_rules.heading', '正本列突合ルール（{n} 件）'), {
+                        {fillTemplate(tx('workbench.pack_studio.master_rules.heading', 'マスター列の照合ルール（{n} 件）'), {
                           n: masterRuleList.length,
                         })}
                       </h3>
                       <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
                         {tx(
                           'workbench.pack_studio.master_rules.desc',
-                          '正本台帳を添えて審査すると、キー列で行を特定し、対象列の値を原稿の記載と突合します。',
+                          'マスターを添えて審査すると、キー列で行を特定し、対象列の値を資料の記載と照合します。',
                         )}
                       </p>
                       <ul className="space-y-1.5">

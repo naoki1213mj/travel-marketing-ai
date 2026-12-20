@@ -277,15 +277,15 @@ async def extract_structured_endpoint(
 
 
 class ReconcileMasterRequest(BaseModel):
-    """原稿テキスト × 正本台帳（Base64）の決定論的突合の入力（原稿・正本は保存しない）。"""
+    """原稿テキストとマスター（Base64）をセル単位で照合する入力（原稿・マスターは保存しない）。"""
 
     document_text: str = Field(..., min_length=1, max_length=MAX_DOCUMENT_CHARS, description="extract_structured の text")
     master_base64: str = Field(
-        ..., min_length=4, max_length=_base64_max_chars(MAX_MASTER_UPLOAD_BYTES), description="正本 .xlsx / .csv の Base64（5MB 以内）"
+        ..., min_length=4, max_length=_base64_max_chars(MAX_MASTER_UPLOAD_BYTES), description="マスター .xlsx / .csv の Base64（5MB 以内）"
     )
     master_filename: str = Field(..., min_length=1, max_length=200)
     domain_id: str = Field(default="real_estate", min_length=1, max_length=40, description="組み込み Domain Pack の ID")
-    preferred_sheet: str | None = Field(default=None, max_length=60, description="主テーブルとして突合するシート（未指定は自動選択）")
+    preferred_sheet: str | None = Field(default=None, max_length=60, description="主テーブルとして照合するシート（未指定は自動選択）")
     selected_master_row_index: int | None = Field(default=None, ge=1, le=100_000)
     meeting_context_text: str | None = Field(
         default=None,
@@ -295,8 +295,8 @@ class ReconcileMasterRequest(BaseModel):
     iq_layer_mode: IqLayerMode = Field(
         default="foundry_fabric_work",
         description=(
-            "正本突合を含むモード（foundry_fabric / foundry_fabric_work / full_4iq）だけ受け付ける（foundry_only は 400）。"
-            "foundry_fabric_work / full_4iq の場合だけ会議メモと正本の矛盾（公開保留）を評価する"
+            "マスター照合を含むモード（foundry_fabric / foundry_fabric_work / full_4iq）だけ受け付ける（foundry_only は 400）。"
+            "foundry_fabric_work / full_4iq の場合だけ会議メモとマスターの矛盾（公開保留）を評価する"
         ),
     )
 
@@ -327,14 +327,14 @@ class ReconcileMasterResponse(BaseModel):
     "/reconcile-master",
     operation_id="reconcile_master",
     response_model=ReconcileMasterResponse,
-    summary="原稿と正本台帳をセル単位で決定論的に突合し、公開阻止 / 要確認 / 参考の指摘を返す",
+    summary="原稿とマスターをセル単位で照合し、公開不可 / 要確認 / 参考の指摘を返す",
 )
 @limiter.limit("60/minute")
 async def reconcile_master_endpoint(
     payload: ReconcileMasterRequest, request: Request, response: Response
 ) -> ReconcileMasterResponse:
-    """Pack の決定的ルール・計算チェック・正本突合（価格・面積・徒歩・おとり広告・属性・鮮度、複数住戸の表の行突合）と、
-    会議メモがあれば会議合意と正本の矛盾（置換案なしの公開保留）を評価し、意思決定バケット付きの指摘を優先度順に返す。"""
+    """Pack の決定的ルール・計算チェック・マスター照合（価格・面積・徒歩・おとり広告・属性・鮮度、複数住戸の表の行照合）と、
+    会議メモがあれば会議合意とマスターの矛盾（置換案なしの公開保留）を評価し、意思決定バケット付きの指摘を優先度順に返す。"""
     from src.workbench_4iq import (
         FabricMasterResult,
         classify_decision_bucket,
@@ -355,8 +355,8 @@ async def reconcile_master_endpoint(
         raise HTTPException(
             status_code=400,
             detail=(
-                "reconcile_master は正本突合を含む iq_layer_mode（foundry_fabric / foundry_fabric_work / full_4iq）でのみ実行できます"
-                "（foundry_only は正本突合を行わないため指定できません）。"
+                "reconcile_master はマスター照合を含む iq_layer_mode（foundry_fabric / foundry_fabric_work / full_4iq）でのみ実行できます"
+                "（foundry_only ではマスターと照合しないため指定できません）。"
             ),
         )
     pack = get_domain_pack(payload.domain_id.strip().lower())
@@ -365,8 +365,8 @@ async def reconcile_master_endpoint(
     document = sanitize_xml_text(payload.document_text).strip()
     if not document:
         raise HTTPException(status_code=400, detail="原稿テキストが空です。")
-    master_name, _ext = _safe_filename(payload.master_filename, frozenset({".xlsx", ".csv"}), label="正本ファイル")
-    raw = _decode_base64(payload.master_base64, label="正本ファイル", max_bytes=MAX_MASTER_UPLOAD_BYTES)
+    master_name, _ext = _safe_filename(payload.master_filename, frozenset({".xlsx", ".csv"}), label="マスターファイル")
+    raw = _decode_base64(payload.master_base64, label="マスターファイル", max_bytes=MAX_MASTER_UPLOAD_BYTES)
     try:
         sheet = normalize_master_sheet_name(payload.preferred_sheet)
         meeting = normalize_meeting_context_text(payload.meeting_context_text)
@@ -410,7 +410,7 @@ async def reconcile_master_endpoint(
                 EvidenceSourceRecord(
                     source=work_result.source,
                     state="fallback",
-                    title=f"添付会議メモ（呼び出し側提供・ライブ Work IQ ではありません）× 正本台帳: 矛盾 {len(work_result.conflicts)} 件",
+                    title=f"添付会議メモ（呼び出し側提供・ライブ Work IQ ではありません）× マスター: 矛盾 {len(work_result.conflicts)} 件",
                     excerpt=work_result.note[:480],
                     used_in_verdict=bool(work_result.conflicts),
                 )
@@ -431,7 +431,7 @@ async def reconcile_master_endpoint(
         state="deterministic",
         table=table,
         used_in_verdict=True,
-        note=f"添付正本（{master_name}）で決定論的に突合",
+        note=f"添付マスター（{master_name}）とセル単位で照合",
         row_count=len(table.rows),
     )
     statuses = summarize_iq_layers(mode, fabric=fabric, work=work_result)

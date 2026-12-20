@@ -33,6 +33,7 @@ import {
   RefreshCw,
   RotateCcw,
   ScanSearch,
+  Search,
   Send,
   Settings2,
   ShieldCheck,
@@ -55,6 +56,8 @@ import {
   type FocusEvent as ReactFocusEvent,
 } from 'react'
 import { useLiveAnnouncer } from '../hooks/useLiveAnnouncer'
+import { useToolbarFocus } from '../hooks/useToolbarFocus'
+import { useWorkbenchToasts } from '../hooks/useWorkbenchToasts'
 import { prefersReducedMotion, scrollElementIntoView } from '../lib/dom-motion'
 import {
   applyWorkbenchFindings,
@@ -100,6 +103,7 @@ import {
   withdrawWorkbenchApproval,
   WorkbenchApiError,
 } from '../lib/workbench-client'
+import { formatFindingForCopy, formatReviewSummaryForCopy } from '../lib/workbench-copy'
 import { storedReplacement, submittedReplacement } from '../lib/workbench-decision'
 import {
   fillTemplate,
@@ -123,10 +127,12 @@ import {
   resolveMasterSource,
 } from '../lib/workbench-iq'
 import { DEFAULT_DOMAIN_ID, groupPacksByTier, REAL_ESTATE_DOMAIN_ID } from '../lib/workbench-packs'
+import { findingMatchesSearch, searchTerms } from '../lib/workbench-search'
 import { PackStudioModal } from './PackStudioModal'
 import { SalesDemoGuideModal } from './SalesDemoGuideModal'
 import { WorkbenchApprovalDialog, type OfficeExceptionGroups } from './WorkbenchApprovalDialog'
 import { WorkbenchBenchmarkPanel } from './WorkbenchBenchmarkPanel'
+import { WorkbenchCopyButton } from './WorkbenchCopyButton'
 import { WorkbenchDecisionBadge } from './WorkbenchDecisionBadge'
 import { WorkbenchDomainTabs } from './WorkbenchDomainTabs'
 import { WorkbenchEvidenceDisclosure } from './WorkbenchEvidenceDisclosure'
@@ -136,7 +142,9 @@ import { WorkbenchMasterCitation } from './WorkbenchMasterCitation'
 import { WorkbenchProgressRail } from './WorkbenchProgressRail'
 import { WorkbenchRequestApprovalDialog } from './WorkbenchRequestApprovalDialog'
 import { WorkbenchRoiDrawer } from './WorkbenchRoiDrawer'
+import { WorkbenchShortcutHelp, type WorkbenchShortcutHelpHandle } from './WorkbenchShortcutHelp'
 import { WorkbenchTierBadge } from './WorkbenchTierBadge'
+import { WorkbenchToastStack } from './WorkbenchToastStack'
 import { WorkbenchUnifiedDiff } from './WorkbenchUnifiedDiff'
 import { WorkbenchVisualDocument } from './WorkbenchVisualDocument'
 
@@ -334,12 +342,12 @@ function dragHasFiles(event: ReactDragEvent<HTMLElement>): boolean {
 }
 
 const PILL_BASE =
-  'inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50'
+  'inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 motion-safe:active:scale-[0.98]'
 const PILL_IDLE =
   'border-[var(--panel-border)] bg-[var(--panel-strong)] text-[var(--text-secondary)] hover:border-[var(--accent)]/45 hover:text-[var(--text-primary)]'
 const PILL_ACTIVE = 'border-[var(--accent)]/55 bg-[var(--accent-soft)] text-[var(--accent-strong)]'
 const PILL_PRIMARY =
-  'inline-flex items-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-1.5 text-xs font-semibold text-[var(--accent-ink)] shadow-[0_8px_20px_rgba(14,116,144,0.22)] transition hover:opacity-95 disabled:opacity-45 disabled:shadow-none'
+  'inline-flex items-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-1.5 text-xs font-semibold text-[var(--accent-ink)] shadow-[0_8px_20px_rgba(14,116,144,0.22)] transition hover:opacity-95 disabled:opacity-45 disabled:shadow-none motion-safe:active:scale-[0.98]'
 const PILL_WARNING =
   'inline-flex min-h-0 items-center gap-1 rounded-full border border-amber-500/45 bg-amber-500/10 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-amber-800 transition hover:bg-amber-500/20 dark:text-amber-300'
 const MENU_PANEL =
@@ -501,6 +509,12 @@ export function ReviewWorkbench({
   const requestedReviewModel = presenterMode && enableLlmReview ? selectedReviewModel || undefined : undefined
   // 候補一覧に無い正本の行を 1 始まりの行番号で指定する入力欄
   const [masterRowInput, setMasterRowInput] = useState('')
+  // 指摘のキーワード検索（案件を切り替えたら持ち越さない）
+  const [searchQuery, setSearchQuery] = useState('')
+  // lg 未満（1 列表示）で見せるペイン。lg 以上は資料と指摘一覧を常に左右に並べる
+  const [mobilePane, setMobilePane] = useState<'document' | 'findings'>('document')
+  // 「/」で指摘一覧へ切り替えたとき、表示されてから検索欄へフォーカスするための要求番号
+  const [searchFocusRequest, setSearchFocusRequest] = useState(0)
   // 表示中の案件が変わったら（切替・新規・サンプル・削除）、前の案件の回付先・申し送り・共有リンク・照合結果を持ち越さない
   const activeCaseKey = activeCase?.case_id ?? null
   const [prevActiveCaseKey, setPrevActiveCaseKey] = useState(activeCaseKey)
@@ -511,14 +525,16 @@ export function ReviewWorkbench({
     setPortalLink(null)
     setArtifactCheck(null)
     setMasterRowInput('')
+    setSearchQuery('')
   }
   const [selectedFindingId, setSelectedFindingId] = useState<string | null>(null)
   const [isDragOver, setIsDragOver] = useState(false)
   const [scrollRequest, setScrollRequest] = useState<
-    { line: number | null; findingId: string | null; nonce: number } | null
+    { line: number | null; findingId: string | null; focusFinding: boolean; nonce: number } | null
   >(null)
 
   const { message: announcement, announce } = useLiveAnnouncer()
+  const { toasts, pushToast, dismissToast } = useWorkbenchToasts()
 
   const fileInputRef = useRef<HTMLInputElement>(null)
   const regFileInputRef = useRef<HTMLInputElement>(null)
@@ -530,6 +546,10 @@ export function ReviewWorkbench({
   const packStudioButtonRef = useRef<HTMLButtonElement>(null)
   const packStudioWasOpenRef = useRef(false)
   const findingsPaneRef = useRef<HTMLElement>(null)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const docToolbarRef = useRef<HTMLDivElement>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
+  const shortcutHelpRef = useRef<WorkbenchShortcutHelpHandle>(null)
   const dragDepthRef = useRef(0)
   const requestGenRef = useRef(0)
   const activeCaseIdRef = useRef<string | null>(null)
@@ -560,6 +580,8 @@ export function ReviewWorkbench({
   const focusRunReviewAfterDemoRef = useRef(false)
   const runReviewButtonRef = useRef<HTMLButtonElement>(null)
   const keyNavRef = useRef<(direction: 1 | -1) => boolean>(() => false)
+  // 単一キーのショートカット（a / r / e / / / ?）。最新の案件・選択・ロック状態で判断するため毎回差し替える
+  const shortcutRef = useRef<(key: string, target: EventTarget | null) => boolean>(() => false)
 
   const uid = useId()
   const tabIdFor = (domainId: string) => `${uid}-tab-${domainId}`
@@ -588,29 +610,15 @@ export function ReviewWorkbench({
   const revisionHintId = `${uid}-revision-hint`
   const artifactHintId = `${uid}-artifact-hint`
   const detailFilterId = `${uid}-detail-filter`
+  const searchInputId = `${uid}-finding-search`
+  const documentPaneId = `${uid}-document-pane`
+  const findingsPaneId = `${uid}-findings-pane`
 
   // i18n.ts に未登録の言語では日本語の既定文言で表示する
   const tx = (key: string, fallback: string): string => {
     const value = t(key)
     return value && value !== key ? value : fallback
   }
-
-  // 根拠ソースは (source, state) の組で誠実に表示する: 添付正本は Fabric IQ と、添付会議メモはライブ Work IQ と偽らない
-  const evidenceLabel = (source: string | undefined, state: EvidenceState): string => {
-    const kind = (source ?? '').trim().toLowerCase()
-    if (kind === 'egov_law') return tx('workbench.evidence.egov_law', 'e-Gov 公式法令')
-    if (kind === 'master_data') return t('workbench.evidence.master_data')
-    if (kind === 'work_iq_demo_note') return t('workbench.evidence.work_iq_demo_note')
-    if (kind === 'fabric_iq' || kind === 'work_iq') {
-      return t(`workbench.evidence.${kind}_${state === 'grounded' ? 'grounded' : 'unused'}`)
-    }
-    if (kind === 'foundry_iq' && state !== 'grounded') return t('workbench.evidence.foundry_iq_unused')
-    return t(evidenceLabelKey(source, state))
-  }
-  const sourceRecordLabel = (src: EvidenceSourceRecord): string =>
-    isWorkIqNoMatchRecord(src, activeCase?.iq_layer_statuses)
-      ? t('workbench.evidence.work_iq_no_match')
-      : evidenceLabel(src.source, src.state)
 
   // 4IQ 各段で実際に使った入力元（ライブ Fabric / 添付 Excel・ライブ Work IQ / デモ会議メモ・Web IQ の実行実績）。
   // Web IQ を有効にする意図は、Web IQ 付きで審査した案件の記憶（端末に保持）でも引き継ぐ。④ のラベルは実行実績だけで決める
@@ -636,11 +644,34 @@ export function ReviewWorkbench({
     })
   }
 
-  // 個別指摘の根拠ラベル: 正本突合の指摘は、実際の取得元どおり Fabric IQ（構造化正本）とローカル正本 Excel を分ける
+  // 添付した正本は実際のファイル形式どおりに示す（CSV を Excel と表示しない。4IQ 積み上げバーと同じ判定）
+  const masterDataLabel = (): string =>
+    iqProvenance.ledger === 'local_csv'
+      ? tx('workbench.evidence.master_data_csv', '添付 CSV（Fabric 未接続）')
+      : t('workbench.evidence.master_data')
+
+  // 根拠ソースは (source, state) の組で誠実に表示する: 添付正本は Fabric IQ と、添付会議メモはライブ Work IQ と偽らない
+  const evidenceLabel = (source: string | undefined, state: EvidenceState): string => {
+    const kind = (source ?? '').trim().toLowerCase()
+    if (kind === 'egov_law') return tx('workbench.evidence.egov_law', 'e-Gov 公式法令')
+    if (kind === 'master_data') return masterDataLabel()
+    if (kind === 'work_iq_demo_note') return t('workbench.evidence.work_iq_demo_note')
+    if (kind === 'fabric_iq' || kind === 'work_iq') {
+      return t(`workbench.evidence.${kind}_${state === 'grounded' ? 'grounded' : 'unused'}`)
+    }
+    if (kind === 'foundry_iq' && state !== 'grounded') return t('workbench.evidence.foundry_iq_unused')
+    return t(evidenceLabelKey(source, state))
+  }
+  const sourceRecordLabel = (src: EvidenceSourceRecord): string =>
+    isWorkIqNoMatchRecord(src, activeCase?.iq_layer_statuses)
+      ? t('workbench.evidence.work_iq_no_match')
+      : evidenceLabel(src.source, src.state)
+
+  // 個別指摘の根拠ラベル: 正本突合の指摘は、実際の取得元どおり Fabric IQ（構造化正本）と添付した正本（Excel / CSV）を分ける
   const findingEvidenceLabel = (finding: ReviewFinding): string => {
     const masterSource = resolveMasterSource(finding, iqProvenance.ledger)
     if (masterSource === 'fabric_iq') return t('workbench.evidence.fabric_iq_master')
-    if (masterSource === 'master_data') return t('workbench.evidence.master_data')
+    if (masterSource === 'master_data') return masterDataLabel()
     return evidenceLabel(finding.evidence_source, finding.evidence_state)
   }
 
@@ -942,10 +973,10 @@ export function ReviewWorkbench({
     if (!usedOffice && !usedMaster) return meetingNote ? `${meetingNote.trim()} ${reviewComplete}` : reviewComplete
     const intake =
       usedOffice && usedMaster
-        ? tx('workbench.announce.sample_office_master', 'Word 原本・正本台帳サンプルを取り込んで審査しました。')
+        ? tx('workbench.announce.sample_office_master', 'Word 原本とマスターのサンプルを取り込んで審査しました。')
         : usedOffice
           ? tx('workbench.announce.sample_office', 'Word 原本サンプルを取り込んで審査しました。')
-          : tx('workbench.announce.sample_master', '正本台帳サンプルを突合して審査しました。')
+          : tx('workbench.announce.sample_master', 'マスターのサンプルと照合して審査しました。')
     return `${intake}${meetingNote} ${reviewComplete}`
   }
 
@@ -1127,8 +1158,12 @@ export function ReviewWorkbench({
       announce(
         iqLayerMode
           ? fillTemplate(t('workbench.iq_layer.announce'), {
-              // 読み上げも再審査後の実績（ライブ Fabric / 添付 Excel・ライブ Work IQ / デモ会議メモ）どおりの段名にする
-              layer: t(iqLayerLabelKey(iqLayerMode, resolveIqProvenance(updated, enableWebIq || webIqForActiveCase))),
+              // 読み上げも再審査後の実績（ライブ Fabric / 添付 Excel・ライブ Work IQ / デモ会議メモ）どおりの段名と取得元にする
+              layer: (() => {
+                const key = iqLayerLabelKey(iqLayerMode, resolveIqProvenance(updated, enableWebIq || webIqForActiveCase))
+                const source = t(`${key}_source`)
+                return source && source !== `${key}_source` ? `${t(key)} · ${source}` : t(key)
+              })(),
               n: updated.findings.length,
             })
           : t('workbench.announce.review_complete').replace('{n}', String(updated.findings.length)),
@@ -1195,8 +1230,8 @@ export function ReviewWorkbench({
         n: updated.findings.length,
       })
       announce(receipt)
-      // 観客にも変化が伝わるよう、読み上げに加えて画面にも結果を残す
-      setInfoBanner(receipt)
+      // 観客にも変化が伝わるよう、読み上げに加えて画面にも通知を出す（読み上げは上の announce で済んでいる）
+      pushToast(receipt, { announce: false, durationMs: 8000 })
       return true
     } catch (err: unknown) {
       if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return false
@@ -1455,6 +1490,7 @@ export function ReviewWorkbench({
         setDocTab('visual')
       }
       announce(t('workbench.announce.bulk_accepted').replace('{n}', String(candidates.length)))
+      pushToast(t('workbench.announce.bulk_accepted').replace('{n}', String(candidates.length)), { announce: false })
     } catch (err: unknown) {
       if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
       handleApiError(err, 'workbench.error.decision_failed')
@@ -1479,9 +1515,12 @@ export function ReviewWorkbench({
       setDocTab('diff')
       setActiveDrawer((current) => (current === 'custom_reg' ? 'none' : current))
       refreshRecentCases()
-      announce(
-        t('workbench.announce.applied').replace('{changed}', String(updated.apply_audit?.changed_lines ?? 0)),
+      const appliedMessage = t('workbench.announce.applied').replace(
+        '{changed}',
+        String(updated.apply_audit?.changed_lines ?? 0),
       )
+      announce(appliedMessage)
+      pushToast(appliedMessage, { announce: false })
     } catch (err: unknown) {
       if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
       handleApiError(err, 'workbench.error.apply_failed')
@@ -1799,9 +1838,13 @@ export function ReviewWorkbench({
       if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
       if ((format === 'original' || format === 'docx_redline') && result) {
         setExportSummary({ caseId: targetCaseId, revision: targetRevision, format, result })
-        announce(describeExport(format, result))
+        const exportMessage = describeExport(format, result)
+        announce(exportMessage)
+        pushToast(exportMessage, { announce: false })
       } else {
-        announce(t('workbench.announce.exported').replace('{format}', EXPORT_FORMAT_LABEL[format]))
+        const exportMessage = t('workbench.announce.exported').replace('{format}', EXPORT_FORMAT_LABEL[format])
+        announce(exportMessage)
+        pushToast(exportMessage, { announce: false })
       }
     } catch (err: unknown) {
       if (gen !== requestGenRef.current || activeCaseIdRef.current !== targetCaseId) return
@@ -1837,8 +1880,11 @@ export function ReviewWorkbench({
   }
 
   // 表示順は「公開阻止 → 要確認 → 参考（却下済みを含む）」。却下・取り消しの直後も finding_id を保ったまま並び替える
+  const searchTermList = useMemo(() => searchTerms(searchQuery), [searchQuery])
+  const searchActive = searchTermList.length > 0
   const filteredFindings = useMemo(() => {
-    const list = sortFindingsByDecisionBucket(activeCase?.findings ?? [])
+    const sorted = sortFindingsByDecisionBucket(activeCase?.findings ?? [])
+    const list = searchTermList.length > 0 ? sorted.filter((f) => findingMatchesSearch(f, searchTermList)) : sorted
     if (findingFilter === 'block_publish' || findingFilter === 'needs_review' || findingFilter === 'reference') {
       return list.filter((f) => findingDecisionBucket(f) === findingFilter)
     }
@@ -1848,7 +1894,7 @@ export function ReviewWorkbench({
     if (findingFilter === 'high') return list.filter((f) => f.severity === 'high')
     if (findingFilter === 'accepted') return list.filter((f) => f.decision === 'accepted')
     return list
-  }, [activeCase, findingFilter])
+  }, [activeCase, findingFilter, searchTermList])
 
   // 採否の変更後も画面上の件数がずれないよう、指摘ごとの意思決定バケットから数え直す
   const bucketCounts = useMemo(() => {
@@ -1940,10 +1986,16 @@ export function ReviewWorkbench({
     }
     if (origin === 'line' && !filteredFindings.some((f) => f.finding_id === finding.finding_id)) {
       setFindingFilter('all')
+      setSearchQuery('')
     }
+    // 1 列表示では資料の行やキーボード移動（Alt+↑↓ 等）で選んだ指摘を見せるため、指摘一覧へ切り替える
+    const wideLayout = typeof window.matchMedia === 'function' && window.matchMedia('(min-width: 64rem)').matches
+    if (origin === 'line' || (origin === 'keyboard' && !wideLayout)) setMobilePane('findings')
     setScrollRequest((prev) => ({
       line: origin === 'line' ? null : finding.line_number,
       findingId: origin === 'card' ? null : finding.finding_id,
+      // j / k・Alt+↑↓ で選んだ指摘はカードへフォーカスも移し、選択表示と a / r / e の対象をずらさない
+      focusFinding: origin === 'keyboard',
       nonce: (prev?.nonce ?? 0) + 1,
     }))
   }
@@ -1985,12 +2037,21 @@ export function ReviewWorkbench({
       scrollElementIntoView(lineEl, { block: 'center', behavior })
     }
     if (scrollRequest.findingId) {
-      scrollElementIntoView(document.getElementById(`wb-finding-${scrollRequest.findingId}`), {
-        block: 'nearest',
-        behavior,
-      })
+      const card = document.getElementById(`wb-finding-${scrollRequest.findingId}`)
+      scrollElementIntoView(card, { block: 'nearest', behavior })
+      if (scrollRequest.focusFinding && card) {
+        // スクロールは上で（滑らかに）行うため、フォーカス移動では二重にスクロールさせない
+        card.focus({ preventScroll: typeof card.scrollIntoView === 'function' })
+      }
     }
   }, [scrollRequest])
+
+  useEffect(() => {
+    if (searchFocusRequest === 0) return
+    const input = searchInputRef.current
+    input?.focus()
+    input?.select()
+  }, [searchFocusRequest])
 
   keyNavRef.current = (direction) => {
     if (!activeCase || filteredFindings.length === 0) return false
@@ -2001,7 +2062,13 @@ export function ReviewWorkbench({
           ? 0
           : filteredFindings.length - 1
         : Math.min(Math.max(currentIndex + direction, 0), filteredFindings.length - 1)
-    if (nextIndex === currentIndex) return true
+    if (nextIndex === currentIndex) {
+      const wideLayout = typeof window.matchMedia === 'function' && window.matchMedia('(min-width: 64rem)').matches
+      if (!wideLayout && mobilePane !== 'findings') {
+        selectFinding(filteredFindings[nextIndex], 'keyboard')
+      }
+      return true
+    }
     const next = filteredFindings[nextIndex]
     selectFinding(next, 'keyboard')
     announce(
@@ -2014,13 +2081,17 @@ export function ReviewWorkbench({
     return true
   }
 
-  // WCAG 2.1.4 準拠: 修飾キー付き Alt+ArrowDown/Up はペイン横断、単一文字 j/k は指摘ペイン内にフォーカス時のみ有効
+  // WCAG 2.1.4 準拠: 修飾キー付き Alt+ArrowDown/Up はペイン横断、単一文字の j/k/a/r/e は指摘ペイン内、
+  // / と ? はワークベンチ内にフォーカスがあるときだけ有効。入力欄での入力中とモーダル表示中は反応しない
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return
       const isModifierNav = event.altKey && !event.ctrlKey && !event.metaKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')
-      const isSingleKeyNav = !event.altKey && !event.ctrlKey && !event.metaKey && (event.key === 'j' || event.key === 'k')
-      if (!isModifierNav && !isSingleKeyNav) return
+      const plainKey = !event.altKey && !event.ctrlKey && !event.metaKey
+      const isSingleKeyNav = plainKey && (event.key === 'j' || event.key === 'k')
+      const isPaneShortcut = plainKey && (event.key === 'a' || event.key === 'r' || event.key === 'e')
+      const isWorkbenchShortcut = plainKey && (event.key === '/' || event.key === '?')
+      if (!isModifierNav && !isSingleKeyNav && !isPaneShortcut && !isWorkbenchShortcut) return
       const target = event.target
       if (
         target instanceof Element &&
@@ -2029,11 +2100,21 @@ export function ReviewWorkbench({
         return
       }
       if (document.querySelector('dialog[open]')) return
-      if (isSingleKeyNav) {
+      if (isWorkbenchShortcut) {
+        const root = rootRef.current
+        if (!root || !(target instanceof Node) || !root.contains(target)) return
+        if (shortcutRef.current(event.key, target)) event.preventDefault()
+        return
+      }
+      if (isSingleKeyNav || isPaneShortcut) {
         const pane = findingsPaneRef.current
         if (!pane || !(target instanceof Node) || !pane.contains(target)) {
           return
         }
+      }
+      if (isPaneShortcut) {
+        if (shortcutRef.current(event.key, target)) event.preventDefault()
+        return
       }
       const dir: 1 | -1 = event.key === 'j' || event.key === 'ArrowDown' ? 1 : -1
       if (keyNavRef.current(dir)) {
@@ -2084,6 +2165,11 @@ export function ReviewWorkbench({
   const exportDisabled = exportingFormat !== null || busy
   const caseMenu = useDisclosureMenu(activeCase?.case_id ?? null)
   const exportMenu = useDisclosureMenu(activeCase?.case_id ?? null)
+  // 資料の表示切替（赤入れプレビュー / 原稿 / 修正後 / 差分）は focusgroup 非対応ブラウザでも矢印キーで移動できるようにする
+  useToolbarFocus(
+    docToolbarRef,
+    `${activeCase?.case_id ?? ''}:${activeCase?.revision_diff ? 'revision' : 'base'}:${docTab}`,
+  )
   // 回付中はサーバーと同じく採否変更・反映・再審査・削除を UI でもロックする（取り下げると再開できる）
   const caseLocked = activeCase?.status === 'pending_review'
   const editDisabled = busy || caseLocked
@@ -2342,12 +2428,20 @@ export function ReviewWorkbench({
     ))
 
   const exportButtonClass =
-    'inline-flex items-center gap-1 rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--accent)]/50 disabled:cursor-not-allowed disabled:opacity-50'
+    'inline-flex items-center gap-1 rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--accent)]/50 disabled:cursor-not-allowed disabled:opacity-50 motion-safe:active:scale-[0.98]'
   const primaryExportButtonClass =
-    'inline-flex items-center gap-1 rounded-full border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-2.5 py-1.5 text-xs font-semibold text-[var(--accent-strong)] transition hover:border-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50'
+    'inline-flex items-center gap-1 rounded-full border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-2.5 py-1.5 text-xs font-semibold text-[var(--accent-strong)] transition hover:border-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50 motion-safe:active:scale-[0.98]'
 
   const severityLabel = (severity: SeverityLevel): string =>
     tx(SEVERITY_LABEL[severity].key, SEVERITY_LABEL[severity].fallback)
+  // コピーの成否は吹き出し（role="status"）で読み上げ済みのため、通知は画面表示だけにする
+  const notifyCopyResult = (ok: boolean, successMessage: string) =>
+    pushToast(
+      ok
+        ? successMessage
+        : tx('workbench.copy.failed_detail', 'クリップボードに書き込めませんでした。ブラウザの権限を確認してください。'),
+      { tone: ok ? 'success' : 'error', announce: false },
+    )
   const isEditorOpen = (finding: ReviewFinding): boolean =>
     editorOpenIds[finding.finding_id] ?? hasSavedCustomization(finding)
   const toggleEditor = (finding: ReviewFinding) =>
@@ -2355,6 +2449,69 @@ export function ReviewWorkbench({
       ...prev,
       [finding.finding_id]: !(prev[finding.finding_id] ?? hasSavedCustomization(finding)),
     }))
+
+  // a / r / e の対象は「表示中の一覧で選択中の指摘」を正とする。j / k・カードへのフォーカスで選択も動くため、
+  // 選択表示（aria-current）と操作対象は常に一致する。選択が絞り込みで隠れているときだけ、フォーカス中の表示カードを使う
+  const resolveShortcutFinding = (target: EventTarget | null): ReviewFinding | null => {
+    const selected = selectedFindingId ? filteredFindings.find((f) => f.finding_id === selectedFindingId) : undefined
+    if (selected) return selected
+    const card = target instanceof Element ? target.closest<HTMLElement>('article[data-finding-id]') : null
+    const focusedId = card?.dataset.findingId
+    return (focusedId && filteredFindings.find((f) => f.finding_id === focusedId)) || null
+  }
+
+  // 単一キーのショートカットの本体。表示されていない指摘（絞り込み・検索で隠れた指摘）には決して実行しない
+  shortcutRef.current = (key, target) => {
+    if (key === '/') {
+      if (!searchInputRef.current) return false
+      const wideLayout = typeof window.matchMedia === 'function' && window.matchMedia('(min-width: 64rem)').matches
+      // 1 列表示で資料ペインを見ているときは指摘一覧へ切り替え、表示されてから検索欄へフォーカスする
+      if (!wideLayout && mobilePane !== 'findings') {
+        setMobilePane('findings')
+        setSearchFocusRequest((n) => n + 1)
+        return true
+      }
+      searchInputRef.current.focus()
+      searchInputRef.current.select()
+      return true
+    }
+    if (key === '?') {
+      if (!shortcutHelpRef.current) return false
+      shortcutHelpRef.current.toggle()
+      return true
+    }
+    if (!activeCase) return false
+    const finding = resolveShortcutFinding(target)
+    if (!finding) return false
+    if (key === 'a' || key === 'r') {
+      // 承認済みの版は単一キーの誤操作で承認を無効にしない（変更が必要ならボタンから明示的に操作する）
+      if (editDisabled || latestValidApproval) return false
+      setSelectedFindingId(finding.finding_id)
+      // ボタンと同じ条件で保存する: 採用済みでも削除採用からの切替・置換案やコメントの再編集は送り直す
+      if (key === 'a' && (finding.decision !== 'accepted' || Boolean(finding.delete_match) || isFindingDraftDirty(finding))) {
+        void handleDecision(finding, 'accepted', false)
+      }
+      if (key === 'r' && (finding.decision !== 'rejected' || isFindingDraftDirty(finding))) {
+        void handleDecision(finding, 'rejected', false)
+      }
+      return true
+    }
+    if (key === 'e') {
+      if (editDisabled) return false
+      const opening = !isEditorOpen(finding)
+      setSelectedFindingId(finding.finding_id)
+      toggleEditor(finding)
+      if (opening) {
+        // 開いた編集欄の置換テキストへフォーカスを移し、そのまま修正案を打ち直せるようにする
+        const focusEditor = () =>
+          document.getElementById(`${uid}-editor-${finding.finding_id}`)?.querySelector<HTMLInputElement>('input')?.focus()
+        if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(focusEditor)
+        else window.setTimeout(focusEditor, 0)
+      }
+      return true
+    }
+    return false
+  }
 
   const packAccent = selectedPack && HEX_COLOR.test(selectedPack.accent_color) ? selectedPack.accent_color : 'var(--accent)'
   const packGroups = groupPacksByTier(domains)
@@ -2404,7 +2561,7 @@ export function ReviewWorkbench({
   )
 
   return (
-    <div className="wb-root flex min-w-0 flex-1 flex-col gap-4">
+    <div ref={rootRef} className="wb-root flex min-w-0 flex-1 flex-col gap-3">
       {/* 閉じている間はマウントしない（未使用時の保存済み Pack 取得や隠れた <dialog> / file input を残さない） */}
       {presenterMode && packStudioOpen && packStudioSession && (
         <PackStudioModal
@@ -2499,6 +2656,12 @@ export function ReviewWorkbench({
       <div role="status" aria-live="polite" aria-atomic="true" className="visually-hidden">
         {announcement}
       </div>
+      <WorkbenchToastStack
+        toasts={toasts}
+        onDismiss={dismissToast}
+        regionLabel={tx('workbench.toast.region_label', '通知')}
+        closeLabel={tx('workbench.toast.close', '通知を閉じる')}
+      />
 
       {/* 日常ヘッダー 1 行: 左 = Pack・案件 / 中央 = 4 段階レール / 右 = 案件の状態に応じた主操作 */}
       <section
@@ -2762,7 +2925,7 @@ export function ReviewWorkbench({
                         <span>{tx('workbench.action.rerun_from_original', '原稿から再審査')}</span>
                       </button>
                     )}
-                    {/* 主操作は「承認者へ回付」。作成者自身による単独承認はデモ・例外用として補助メニューにだけ置く */}
+                    {/* 主操作は「承認を依頼」。作成者自身による単独承認はデモ・例外用として補助メニューにだけ置く */}
                     <button
                       type="button"
                       aria-haspopup="dialog"
@@ -3366,29 +3529,66 @@ export function ReviewWorkbench({
         )}
       </section>
 
-      {/* メイン 2 ペイン: デスクトップはビューポート固定の独立スクロール、モバイルは 1 列 */}
+      {/* 1 列表示（lg 未満）では資料と指摘一覧を切り替えて、長い資料の下に指摘を埋もれさせない */}
+      {activeCase && (
+        <div
+          role="group"
+          aria-label={tx('workbench.pane.label', '表示するペイン')}
+          className="sticky top-0 z-20 grid grid-cols-2 gap-1 rounded-full border border-[var(--panel-border)] bg-[var(--panel-bg)] p-1 shadow-[0_8px_24px_rgba(15,23,42,0.08)] backdrop-blur lg:hidden"
+        >
+          {(['document', 'findings'] as const).map((pane) => (
+            <button
+              key={pane}
+              type="button"
+              aria-pressed={mobilePane === pane}
+              aria-controls={pane === 'document' ? documentPaneId : findingsPaneId}
+              onClick={() => setMobilePane(pane)}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold transition motion-safe:active:scale-[0.98] ${
+                mobilePane === pane
+                  ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--panel-strong)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {pane === 'document' ? (
+                <FileText className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              ) : (
+                <ListChecks className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span className="tabular-nums">
+                {pane === 'document'
+                  ? tx('workbench.pane.document', '資料')
+                  : fillTemplate(tx('workbench.pane.findings', '指摘一覧（{n}）'), { n: counts.total })}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* メイン 2 ペイン: lg 以上はビューポート固定の独立スクロールで左右に並べ、lg 未満は 1 列 */}
       <div
         id={workbenchPanelId}
         role={tabPanelActive ? 'tabpanel' : undefined}
         aria-labelledby={tabPanelActive && selectedPack ? tabIdFor(selectedPack.id) : undefined}
-        className="grid min-w-0 flex-1 grid-cols-1 gap-4 xl:h-[calc(100vh-244px)] xl:min-h-[560px] xl:flex-none xl:grid-cols-[minmax(0,1.02fr)_minmax(0,0.98fr)] xl:grid-rows-[minmax(0,1fr)]"
+        className="grid min-w-0 flex-1 grid-cols-1 gap-3 lg:h-[calc(100dvh-168px)] lg:min-h-[540px] lg:flex-none lg:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)] lg:grid-rows-[minmax(0,1fr)]"
       >
         {/* 左ペイン: 案件原稿・差分（未審査時はファイルのドラッグ＆ドロップ取込に対応） */}
         <section
+          id={documentPaneId}
           onDragEnter={handleDragEnter}
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
-          className={`wb-pane-container flex min-h-[420px] min-w-0 flex-col overflow-hidden rounded-[24px] border bg-[var(--panel-bg)] shadow-[0_14px_40px_rgba(15,23,42,0.05)] transition-colors xl:min-h-0 ${
+          className={`wb-pane-container flex min-h-[420px] min-w-0 flex-col overflow-hidden rounded-[24px] border bg-[var(--panel-bg)] shadow-[0_14px_40px_rgba(15,23,42,0.05)] transition-colors lg:min-h-0 ${
             isDragOver ? 'border-dashed border-[var(--accent)]' : 'border-[var(--panel-border)]'
-          }`}
+          } ${activeCase && mobilePane !== 'document' ? 'max-lg:hidden' : ''}`}
         >
           <h2 className="visually-hidden">{t('workbench.document.label')}</h2>
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--panel-border)] px-4 py-3 sm:px-5">
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-[var(--panel-border)] px-4 py-2.5 sm:px-5">
             {/* 案件の作成前は汎用の見出しを出し、選択中 Pack のサンプル物件名を見出し・案件名として見せない */}
             {!activeCase && (
               <h3 className="shrink-0 text-sm font-semibold text-[var(--text-primary)]">{t('workbench.intake.heading')}</h3>
             )}
+            {/* 案件名は 14rem 未満に縮めず、表示切替と並ばないときは 1 行目を占有して「販」だけが残るような切れ方をしない */}
             <input
               type="text"
               value={title}
@@ -3397,17 +3597,20 @@ export function ReviewWorkbench({
                 setTitle(e.target.value)
               }}
               disabled={loading}
+              title={activeCase && title ? title : undefined}
               placeholder={activeCase ? t('workbench.title.placeholder') : t('workbench.title.optional_placeholder')}
               aria-label={t('workbench.title.label')}
-              className={`min-w-0 flex-1 bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-60 ${
-                activeCase ? 'font-semibold' : 'basis-[160px] font-medium'
+              className={`min-w-0 flex-1 truncate bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-60 ${
+                activeCase ? 'basis-[14rem] font-semibold' : 'basis-[160px] font-medium'
               }`}
             />
             {activeCase && (
               <div
-                role="group"
+                ref={docToolbarRef}
+                role="toolbar"
                 aria-label={t('workbench.doc.view_label')}
-                className="flex shrink-0 items-center gap-1 rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] p-0.5 text-xs"
+                {...({ focusgroup: 'toolbar wrap' } as Record<string, string>)}
+                className="flex max-w-full shrink-0 flex-wrap items-center gap-0.5 rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] p-0.5 text-xs"
               >
                 {(activeCase.revision_diff ? [...BASE_DOC_TABS, 'revision_diff' as const] : BASE_DOC_TABS).map((tabKey) => (
                   <button
@@ -3415,7 +3618,7 @@ export function ReviewWorkbench({
                     type="button"
                     aria-pressed={docTab === tabKey}
                     onClick={() => setDocTab(tabKey)}
-                    className={`inline-flex items-center gap-1 rounded-full px-3 py-1 font-semibold transition ${
+                    className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-semibold transition motion-safe:active:scale-[0.98] ${
                       docTab === tabKey
                         ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
                         : tabKey === 'visual'
@@ -3570,8 +3773,9 @@ export function ReviewWorkbench({
                           {imageOnlyLabel}
                         </span>
                       ))}
-                    {/* ヘッダー・フッターや画像内の文字など審査対象外の範囲は、空ページ数とは独立に必ず明示する */}
-                    {coverage && coverage.exclusions.length > 0 && (
+                    {/* ヘッダー・フッターや画像内の文字など審査対象外の範囲は必ず明示する。空・画像のみの件数ピルが出ているときは
+                        同じ注意を 2 つ並べず、そのピル（押すと内訳を開く）にまとめる */}
+                    {coverage && coverage.exclusions.length > 0 && coverage.empty_or_image_only_units === 0 && (
                       <button
                         type="button"
                         aria-expanded={coverageExpanded}
@@ -3763,7 +3967,7 @@ export function ReviewWorkbench({
                   <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                     {isRealEstateShowcase(selectedPack) ? (
                       <>
-                        {/* 不動産広告: 4P 販売図面 Word（50 住戸 5 シート台帳・デモ会議メモ付きで ① → ④ を積み上げ）を主導線に、画像 PDF の OCR を副導線に置く */}
+                        {/* 不動産広告: 販売図面 Word（全4ページ・50 住戸 5 シートの物件一覧・デモ会議メモ付きで ① → ④ を積み上げ）を主導線に、画像 PDF の OCR を副導線に置く */}
                         <button
                           type="button"
                           onClick={() => void handleLoadSample('docx')}
@@ -3807,7 +4011,7 @@ export function ReviewWorkbench({
                     </button>
                   </div>
                 </div>
-                {/* 正本（物件台帳・価格表）: 添付すると原稿の価格・面積・徒歩分数などをセル単位で突合する */}
+                {/* マスター（物件一覧・価格表）: 添付すると資料の価格・面積・徒歩分数などをセル単位で照合する */}
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-teal-600/25 bg-teal-500/[0.05] px-4 py-2.5">
                   <div className="flex min-w-0 items-center gap-2.5">
                     <FileSpreadsheet className="h-4 w-4 shrink-0 text-teal-700 dark:text-teal-300" aria-hidden="true" />
@@ -3949,54 +4153,65 @@ export function ReviewWorkbench({
           </div>
         </section>
 
-        {/* 右ペイン: 根拠付き指摘一覧 & 1件採否 & 承認 & Office 出力 */}
+        {/* 右ペイン: 指摘一覧 & 1件採否 & 承認 & Office 出力。tabIndex=-1 でカードの余白を押してもペインにフォーカスが入り、
+            j / k / a / r / e のショートカットが使える */}
         <section
           ref={findingsPaneRef}
-          className="wb-pane-container flex min-h-[480px] min-w-0 flex-col overflow-hidden rounded-[24px] border border-[var(--panel-border)] bg-[var(--panel-bg)] shadow-[0_14px_40px_rgba(15,23,42,0.05)] xl:min-h-0"
+          id={findingsPaneId}
+          tabIndex={-1}
+          data-shortcut-scope="findings"
+          aria-labelledby={`${findingsPaneId}-heading`}
+          className={`wb-pane-container flex min-h-[480px] min-w-0 flex-col overflow-hidden rounded-[24px] border border-[var(--panel-border)] bg-[var(--panel-bg)] shadow-[0_14px_40px_rgba(15,23,42,0.05)] lg:min-h-0 ${
+            activeCase && mobilePane !== 'findings' ? 'max-lg:hidden' : ''
+          }`}
         >
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--panel-border)] px-4 py-3 sm:px-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--panel-border)] px-4 py-2.5 sm:px-5">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <h2 className="text-sm font-semibold text-[var(--text-primary)]">{t('workbench.findings.heading')}</h2>
+              <h2 id={`${findingsPaneId}-heading`} className="text-sm font-semibold text-[var(--text-primary)]">
+                {t('workbench.findings.heading')}
+              </h2>
               {activeCase && (
-                <span
-                  data-review-mode={twoTierActive ? 'two_tier' : 'deterministic_only'}
-                  title={llmEvidence?.title || undefined}
-                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                    twoTierActive
-                      ? 'border-violet-500/40 bg-violet-500/10 text-violet-800 dark:text-violet-200'
-                      : 'border-slate-500/35 bg-slate-500/10 text-slate-700 dark:text-slate-200'
-                  }`}
-                >
-                  {twoTierActive ? (
-                    <Sparkles className="h-3 w-3 shrink-0" aria-hidden="true" />
-                  ) : (
-                    <BadgeCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
-                  )}
-                  {t(twoTierActive ? 'workbench.review_mode.two_tier' : 'workbench.review_mode.deterministic_only')}
-                </span>
-              )}
-              {activeCase && filteredFindings.length > 1 && (
-                <span className="wb-kbd-hint items-center gap-1 text-[10px] text-[var(--text-muted)]">
-                  <kbd className="rounded border border-[var(--panel-border)] bg-[var(--panel-strong)] px-1 font-mono">j</kbd>
-                  <span aria-hidden="true">/</span>
-                  <kbd className="rounded border border-[var(--panel-border)] bg-[var(--panel-strong)] px-1 font-mono">k</kbd>
-                  <span>{t('workbench.findings.kbd_hint')}</span>
-                </span>
+                <div className="flex flex-wrap items-center gap-1.5 text-xs tabular-nums">
+                  <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 font-medium text-emerald-700 dark:text-emerald-300">
+                    {t('workbench.count.accepted')} {counts.accepted}
+                  </span>
+                  <span className="rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] px-2.5 py-0.5 text-[var(--text-secondary)]">
+                    {t('workbench.count.pending')} {counts.pending}
+                  </span>
+                </div>
               )}
             </div>
             {activeCase && (
-              <div className="flex flex-wrap items-center gap-1.5 text-xs tabular-nums">
-                <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 font-medium text-emerald-700 dark:text-emerald-300">
-                  {t('workbench.count.accepted')} {counts.accepted}
-                </span>
-                <span className="rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] px-2.5 py-0.5 text-[var(--text-secondary)]">
-                  {t('workbench.count.pending')} {counts.pending}
-                </span>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <WorkbenchCopyButton
+                  getText={() =>
+                    formatReviewSummaryForCopy(activeCase, filteredFindings, t, {
+                      filtered: findingFilter !== 'all' || searchActive,
+                    })
+                  }
+                  label={tx('workbench.copy.summary', '指摘をコピー')}
+                  title={tx(
+                    'workbench.copy.summary_hint',
+                    '案件名・件数・対応が必要な指摘を、Teams やメールに貼り付けやすい形でコピーします',
+                  )}
+                  copiedLabel={tx('workbench.copy.copied', 'コピーしました')}
+                  failedLabel={tx('workbench.copy.failed', 'コピーできませんでした')}
+                  onResult={(ok) =>
+                    notifyCopyResult(
+                      ok,
+                      fillTemplate(tx('workbench.copy.summary_copied', '指摘 {n} 件の要約をコピーしました'), {
+                        n: filteredFindings.filter((f) => f.decision !== 'rejected').length,
+                      }),
+                    )
+                  }
+                  className="inline-flex min-h-7 items-center gap-1.5 rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--accent)]/50 motion-safe:active:scale-[0.98]"
+                />
+                <WorkbenchShortcutHelp ref={shortcutHelpRef} t={t} />
               </div>
             )}
           </div>
 
-          {/* 4IQ 積み上げ + 意思決定フィルタ + 一括採用。根拠ソース・外部送信クエリ・正本シートは 1 行の折りたたみに収め、
+          {/* 4IQ 積み上げ + 意思決定フィルタ + 検索 + 一括採用。根拠・外部送信クエリ・マスターシート・審査方式は 1 行の折りたたみに収め、
               1 件目の指摘カードをファーストビューに出す */}
           {activeCase && (
             <div className="space-y-2 border-b border-[var(--panel-border)] px-4 py-2.5 sm:px-5">
@@ -4068,12 +4283,66 @@ export function ReviewWorkbench({
                     ))}
                   </select>
                 </div>
+                {/* キーワード検索（/ でフォーカス・Esc で消去）。タイトル・指摘・行・ID・ルール・根拠・マスターのセル値を横断する */}
+                <div role="search" className="relative flex min-w-[9rem] flex-1 basis-[10rem] items-center sm:max-w-[15rem]">
+                  <Search
+                    className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--text-muted)]"
+                    aria-hidden="true"
+                  />
+                  <input
+                    ref={searchInputRef}
+                    id={searchInputId}
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key !== 'Escape' || e.nativeEvent.isComposing) return
+                      e.preventDefault()
+                      e.stopPropagation()
+                      if (searchQuery) setSearchQuery('')
+                      else e.currentTarget.blur()
+                    }}
+                    aria-label={tx('workbench.search.label', '指摘を検索')}
+                    aria-describedby={searchActive ? `${searchInputId}-count` : undefined}
+                    aria-keyshortcuts="/"
+                    placeholder={tx('workbench.search.placeholder', '指摘を検索（タイトル・行・ID・セル値）')}
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="wb-search-input w-full min-w-0 rounded-full border border-[var(--panel-border)] bg-[var(--panel-strong)] py-1 pl-7 pr-8 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                  />
+                  {searchActive && (
+                    <span id={`${searchInputId}-count`} className="visually-hidden">
+                      {fillTemplate(tx('workbench.search.result_count', '{n} 件が一致'), { n: filteredFindings.length })}
+                    </span>
+                  )}
+                  {searchQuery ? (
+                    <button
+                      type="button"
+                      aria-label={tx('workbench.search.clear', '検索をクリア')}
+                      title={tx('workbench.search.clear', '検索をクリア')}
+                      onClick={() => {
+                        setSearchQuery('')
+                        searchInputRef.current?.focus()
+                      }}
+                      className="absolute right-1 inline-flex min-h-6 min-w-6 items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--panel-bg)] hover:text-[var(--text-primary)]"
+                    >
+                      <X className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  ) : (
+                    <kbd
+                      aria-hidden="true"
+                      className="wb-search-kbd pointer-events-none absolute right-2.5 items-center rounded border border-[var(--panel-border)] bg-[var(--panel-bg)] px-1 font-mono text-[10px] text-[var(--text-muted)]"
+                    >
+                      /
+                    </kbd>
+                  )}
+                </div>
                 {autoFixablePendingCount > 0 && (
                   <button
                     type="button"
                     disabled={editDisabled}
                     onClick={() => void handleAcceptAllAutoFixable()}
-                    className="inline-flex items-center gap-1 rounded-full border border-emerald-600/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-300"
+                    className="inline-flex items-center gap-1 rounded-full border border-emerald-600/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition hover:bg-emerald-500/20 disabled:opacity-50 motion-safe:active:scale-[0.98] dark:text-emerald-300"
                   >
                     <CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>{t('workbench.action.accept_auto_fixable')} ({autoFixablePendingCount})</span>
@@ -4081,7 +4350,7 @@ export function ReviewWorkbench({
                 )}
               </div>
               {masterNeedsAction && masterStatusGroup}
-              <details key={activeCase.case_id} className="group text-[11px]">
+              <details key={activeCase.case_id} className="wb-disclosure group text-[11px]">
                 <summary className="flex w-fit cursor-pointer list-none items-center gap-1 rounded-md font-semibold text-[var(--text-secondary)] select-none hover:text-[var(--text-primary)] [&::-webkit-details-marker]:hidden">
                   <ChevronDown
                     className="h-3.5 w-3.5 shrink-0 -rotate-90 transition-transform group-open:rotate-0"
@@ -4173,6 +4442,7 @@ export function ReviewWorkbench({
                     sheetDisabled={editDisabled}
                     onSelectSheet={handleSelectMasterSheet}
                     sourceLabel={sourceRecordLabel}
+                    reviewMode={{ twoTier: twoTierActive, detail: llmEvidence?.title || undefined }}
                     t={t}
                   />
                 </div>
@@ -4211,6 +4481,33 @@ export function ReviewWorkbench({
                   ))}
                 </ol>
               </div>
+            ) : filteredFindings.length === 0 && searchActive ? (
+              <div className="flex flex-col items-start gap-2 rounded-2xl border border-dashed border-[var(--panel-border)] px-4 py-5 text-xs">
+                <p className="flex items-center gap-1.5 text-sm font-semibold text-[var(--text-primary)]">
+                  <Search className="h-4 w-4 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
+                  {tx('workbench.search.no_results', '該当する指摘がありません')}
+                </p>
+                <p className="break-words text-[var(--text-secondary)]">
+                  {fillTemplate(
+                    tx(
+                      'workbench.search.no_results_hint',
+                      '「{query}」に一致する指摘は見つかりませんでした。別の語句で探すか、検索をクリアしてください。',
+                    ),
+                    { query: searchQuery.trim() },
+                  )}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('')
+                    searchInputRef.current?.focus()
+                  }}
+                  className={`${PILL_BASE} ${PILL_IDLE}`}
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{tx('workbench.search.clear', '検索をクリア')}</span>
+                </button>
+              </div>
             ) : filteredFindings.length === 0 ? (
               <p className="text-sm text-emerald-700 dark:text-emerald-300">{t('workbench.findings.none')}</p>
             ) : (
@@ -4237,6 +4534,8 @@ export function ReviewWorkbench({
                     masterCitation.sheet_name?.trim() &&
                     masterCitation.cell_ref?.trim(),
                 )
+                // カードは tabIndex=-1 で j / k の選択に合わせてフォーカスを受け、カード内へフォーカスが入ったら（Tab・クリック）
+                // そのカードを選択する。選択表示とショートカット（a / r / e）の対象が食い違わないようにするため
                 return (
                   <article
                     key={finding.finding_id}
@@ -4245,15 +4544,17 @@ export function ReviewWorkbench({
                     data-detection-tier={findingTier(finding)}
                     data-decision-bucket={bucket}
                     aria-current={isSelected ? 'true' : undefined}
+                    tabIndex={-1}
+                    onFocus={() => setSelectedFindingId(finding.finding_id)}
                     onClick={() => selectFinding(finding, 'card')}
-                    className={`wb-finding-card ${index >= DEFERRED_FINDING_INDEX ? 'wb-deferred-finding' : ''} relative min-w-0 scroll-my-3 overflow-hidden rounded-2xl border p-3.5 pl-4 transition sm:p-4 sm:pl-5 ${
+                    className={`wb-finding-card ${index >= DEFERRED_FINDING_INDEX ? 'wb-deferred-finding' : ''} relative min-w-0 scroll-my-3 overflow-hidden rounded-2xl border p-3 pl-4 transition sm:pl-[1.125rem] ${
                       isSelected
                         ? 'border-[var(--accent)] bg-[var(--panel-strong)] ring-1 ring-[var(--accent)]'
                         : 'border-[var(--panel-border)] bg-[var(--panel-strong)]/60 hover:border-[var(--accent)]/40'
                     }`}
                   >
                     <span aria-hidden="true" className={`absolute inset-y-0 left-0 w-1 ${BUCKET_STRIPE[bucket]}`} />
-                    <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
                       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                         <WorkbenchDecisionBadge
                           bucket={bucket}
@@ -4261,12 +4562,15 @@ export function ReviewWorkbench({
                           decision={finding.decision}
                           t={t}
                         />
-                        {/* 「参考」バケットの重大度「参考」は同じ語が並ぶため重ねて出さない */}
-                        {!(bucket === 'reference' && finding.severity === 'low') && (
-                          <span className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${SEVERITY_STYLES[finding.severity]}`}>
-                            {severityLabel(finding.severity)}
-                          </span>
-                        )}
+                        {/* 同じ意味の語を並べない: 「参考」バケットの重大度「参考」、「公開不可」の重大度「重大」は重ねて出さない */}
+                        {!(bucket === 'reference' && finding.severity === 'low') &&
+                          !(bucket === 'block_publish' && finding.severity === 'high') && (
+                            <span
+                              className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${SEVERITY_STYLES[finding.severity]}`}
+                            >
+                              {severityLabel(finding.severity)}
+                            </span>
+                          )}
                         <WorkbenchTierBadge finding={finding} t={t} />
                         {finding.requires_evidence && (
                           <span className="rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
@@ -4276,12 +4580,34 @@ export function ReviewWorkbench({
                         <span className="text-xs text-[var(--text-muted)]">{finding.location}</span>
                         <span className="font-mono text-[10px] text-[var(--text-muted)]">{finding.finding_id}</span>
                       </div>
-                      <span className="text-[11px] text-[var(--text-muted)]">
-                        {findingEvidenceLabel(finding)}
-                      </span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <span className="text-[11px] text-[var(--text-muted)]">{findingEvidenceLabel(finding)}</span>
+                        <span className="wb-finding-copy">
+                          <WorkbenchCopyButton
+                            iconOnly
+                            tipPlacement="start"
+                            getText={() => formatFindingForCopy(finding, t)}
+                            label={fillTemplate(tx('workbench.copy.finding_label', '{id}「{title}」をコピー'), {
+                              id: finding.finding_id,
+                              title: finding.title,
+                            })}
+                            copiedLabel={tx('workbench.copy.copied', 'コピーしました')}
+                            failedLabel={tx('workbench.copy.failed', 'コピーできませんでした')}
+                            onResult={(ok) =>
+                              notifyCopyResult(
+                                ok,
+                                fillTemplate(tx('workbench.copy.finding_copied', '{id} をコピーしました'), {
+                                  id: finding.finding_id,
+                                }),
+                              )
+                            }
+                            className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-full border border-[var(--panel-border)] bg-[var(--panel-bg)] text-[var(--text-secondary)] transition hover:border-[var(--accent)]/50 hover:text-[var(--text-primary)] motion-safe:active:scale-[0.96]"
+                          />
+                        </span>
+                      </div>
                     </div>
 
-                    <h3 className="mt-2 break-words text-sm font-semibold text-[var(--text-primary)]">{finding.title}</h3>
+                    <h3 className="mt-1.5 break-words text-sm font-semibold text-[var(--text-primary)]">{finding.title}</h3>
                     <p className="mt-1 break-words text-xs leading-relaxed text-[var(--text-secondary)]">{finding.issue}</p>
 
                     {masterCitation && <WorkbenchMasterCitation citation={masterCitation} t={t} />}
@@ -4296,7 +4622,7 @@ export function ReviewWorkbench({
                       />
                     )}
 
-                    <div className="mt-2 rounded-xl border border-[var(--panel-border)] bg-[var(--panel-bg)] px-3 py-2 text-xs">
+                    <div className="mt-1.5 rounded-xl border border-[var(--panel-border)] bg-[var(--panel-bg)] px-3 py-1.5 text-xs">
                       <div className="break-words font-medium text-[var(--text-primary)]">
                         {t('workbench.finding.citation')}: {finding.evidence_citation}
                       </div>
@@ -4370,7 +4696,7 @@ export function ReviewWorkbench({
                           </p>
                         )}
                         {statuteStatus === 'article_verified' && statute.excerpt ? (
-                          <details className="mt-1.5" onClick={(e) => e.stopPropagation()}>
+                          <details className="wb-disclosure mt-1.5" onClick={(e) => e.stopPropagation()}>
                             <summary className="w-fit cursor-pointer select-none rounded text-[11px] font-medium text-indigo-700 marker:text-indigo-500 hover:underline dark:text-indigo-300">
                               {tx('workbench.statute.show_article', '公式条文（本則）を表示')}
                             </summary>
@@ -4413,7 +4739,7 @@ export function ReviewWorkbench({
 
                     {/* 採用で本文に入る置換案を常に見せ、入力欄は「編集して採用」で開く */}
                     {!editorOpen && (replacementPreview || commentPreview) && !deletionChosen && (
-                      <div className="mt-2 space-y-0.5 text-xs">
+                      <div className="mt-1.5 space-y-0.5 text-xs">
                         {replacementPreview && (
                           <p className="flex min-w-0 items-baseline gap-1.5">
                             <span className="shrink-0 text-[var(--text-muted)]">
@@ -4441,7 +4767,7 @@ export function ReviewWorkbench({
                     )}
 
                     {editorOpen && (
-                      <div id={editorId} className="wb-finding-fields mt-3">
+                      <div id={editorId} className="wb-finding-fields mt-2">
                         <input
                           type="text"
                           value={draftReplacements[finding.finding_id] ?? ''}
@@ -4467,7 +4793,7 @@ export function ReviewWorkbench({
                       </div>
                     )}
 
-                    <div className="wb-finding-actions mt-3">
+                    <div className="wb-finding-actions mt-2">
                       <button
                         type="button"
                         disabled={decisionDisabled}
@@ -4475,7 +4801,7 @@ export function ReviewWorkbench({
                           e.stopPropagation()
                           void handleDecision(finding, 'accepted', false)
                         }}
-                        className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-semibold transition disabled:opacity-50 ${
+                        className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-semibold transition disabled:opacity-50 motion-safe:active:scale-[0.98] ${
                           finding.decision === 'accepted' && !finding.delete_match
                             ? 'border-emerald-600 bg-emerald-600 text-white'
                             : 'border-emerald-600/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300'
@@ -4493,7 +4819,7 @@ export function ReviewWorkbench({
                           e.stopPropagation()
                           toggleEditor(finding)
                         }}
-                        className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition disabled:opacity-50 ${
+                        className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition disabled:opacity-50 motion-safe:active:scale-[0.98] ${
                           editorOpen
                             ? 'border-[var(--accent)]/55 bg-[var(--accent-soft)] text-[var(--accent-strong)]'
                             : 'border-[var(--panel-border)] bg-[var(--panel-bg)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -4510,7 +4836,7 @@ export function ReviewWorkbench({
                             e.stopPropagation()
                             void handleDecision(finding, 'accepted', true)
                           }}
-                          className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition disabled:opacity-50 ${
+                          className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition disabled:opacity-50 motion-safe:active:scale-[0.98] ${
                             deletionChosen
                               ? 'border-rose-600 bg-rose-600 text-white'
                               : 'border-rose-500/35 bg-rose-500/10 text-rose-700 hover:bg-rose-500/20 dark:text-rose-300'
@@ -4526,7 +4852,7 @@ export function ReviewWorkbench({
                           e.stopPropagation()
                           void handleDecision(finding, 'rejected', false)
                         }}
-                        className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition disabled:opacity-50 ${
+                        className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition disabled:opacity-50 motion-safe:active:scale-[0.98] ${
                           finding.decision === 'rejected'
                             ? 'border-slate-500 bg-slate-600 text-white'
                             : 'border-[var(--panel-border)] bg-[var(--panel-bg)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -4652,7 +4978,7 @@ export function ReviewWorkbench({
                   type="button"
                   onClick={() => void handleApplyAccepted()}
                   disabled={editDisabled || counts.accepted === 0}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent)] px-3.5 py-1.5 text-xs font-semibold text-[var(--accent-ink)] transition hover:opacity-95 disabled:opacity-45"
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent)] px-3.5 py-1.5 text-xs font-semibold text-[var(--accent-ink)] transition hover:opacity-95 disabled:opacity-45 motion-safe:active:scale-[0.98]"
                 >
                   <Check className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>
@@ -4661,14 +4987,14 @@ export function ReviewWorkbench({
                       : t('workbench.action.apply_accepted').replace('{n}', String(counts.accepted))}
                   </span>
                 </button>
-                {/* 主承認操作は 2 人承認の「承認者へ回付」。単独承認（デモ・例外）は「⋯」メニューに置く */}
+                {/* 主承認操作は 2 人承認の「承認を依頼」。単独承認（デモ・例外）は「⋯」メニューに置く */}
                 <button
                   type="button"
                   aria-haspopup="dialog"
                   aria-describedby={manualCustomRules.length > 0 ? approvalReminderId : undefined}
                   onClick={openRequestDialog}
                   disabled={requestApprovalDisabled}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-indigo-500/45 bg-indigo-500/10 px-3 py-1.5 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-500/20 disabled:opacity-45 dark:text-indigo-300"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-indigo-500/45 bg-indigo-500/10 px-3 py-1.5 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-500/20 disabled:opacity-45 motion-safe:active:scale-[0.98] dark:text-indigo-300"
                 >
                   <Send className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>

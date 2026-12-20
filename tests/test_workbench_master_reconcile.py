@@ -750,7 +750,7 @@ class TestMasterApi:
     def test_invalid_master_rejects_upload_without_creating_case(self) -> None:
         client = TestClient(app)
         resp = self._upload(client, master=b"not-a-zip")
-        assert resp.status_code == 400 and "正本ファイルの読込に失敗" in resp.json()["error"]
+        assert resp.status_code == 400 and "マスターファイルの読込に失敗" in resp.json()["error"]
         assert client.get("/api/workbench/cases").json()["cases"] == []
         bad_row = self._upload(client, master=_master_xlsx(), selected_master_row_index="9")
         assert bad_row.status_code == 400 and "範囲外" in bad_row.json()["error"]

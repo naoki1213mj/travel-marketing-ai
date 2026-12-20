@@ -216,6 +216,13 @@ class TestLayer2NeutralPrompt:
         assert prompt.count("将来価値の婉曲的な保証を確認する") == 1
         assert "組織の AI 文脈チェック観点:" in prompt
 
+    def test_master_guideline_lines_accept_new_and_legacy_prefixes(self) -> None:
+        current = "マスター照合観点: マスターの「物件ID」列で「販売価格」を確認する"
+        legacy = "正本突合観点: 正本の「物件ID」列で「専有面積」を確認する"
+        draft = pack_to_draft(_base_pack("custom_master_guideline_prefix"))
+        draft = draft.model_copy(update={"regulations_summary": f"{draft.regulations_summary}\n{current}\n{legacy}"})
+        assert draft_to_domain_pack(draft).context_guidelines == [current, legacy]
+
     @pytest.mark.asyncio
     async def test_live_review_uses_neutral_instructions_guidelines_and_still_shields_every_chunk(self, monkeypatch) -> None:
         import src.agent_client as agent_client_mod

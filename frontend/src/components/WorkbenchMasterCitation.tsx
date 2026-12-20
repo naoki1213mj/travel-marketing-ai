@@ -7,7 +7,7 @@ interface WorkbenchMasterCitationProps {
   t: (key: string) => string
 }
 
-/** 正本突合指摘の根拠セル（ファイル / シート!セル）と、正本値・原稿値の対比 */
+/** マスター照合の指摘の根拠セル（ファイル / シート!セル）と、マスターの値・資料の値の対比 */
 export function WorkbenchMasterCitation({ citation, t }: WorkbenchMasterCitationProps) {
   const cellRef = formatMasterCellRef(citation)
   return (
