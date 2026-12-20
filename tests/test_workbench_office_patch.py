@@ -557,8 +557,9 @@ class TestXlsxPatch:
     def test_cell_style_preserved_and_formula_cells_never_overwritten(self) -> None:
         raw = _styled_workbook_bytes()
         original = _case_document("plan.xlsx", raw)
-        assert "キャッチ | 業界最安値で沖縄へ | 最安値保証" in original.splitlines()
-        assert "合計 | 300" in original.splitlines()
+        # 表のブロック（A1:D5）の行は空セルも含めて全列を抽出する（列ずれ防止。最終行の末尾の空白は案件の正規化で落ちる）
+        assert "キャッチ | 業界最安値で沖縄へ | 最安値保証 | " in original.splitlines()
+        assert "合計 | 300 |  |" in original.splitlines()
 
         text_cell = _finding_for(original, "業界最安値", "REV-001", suggested_replacement="当社比お得な価格")
         formula_text = _finding_for(original, "最安値保証", "REV-002", suggested_replacement="価格保証")
@@ -1045,13 +1046,25 @@ def _legacy_docx_document(raw: bytes) -> str:
     return "\n".join(office_patch._ptext(line) for line in session.lines)
 
 
+def _physical_docx_document(raw: bytes) -> str:
+    """論理グリッド導入前（物理セル単位で 1 回だけ出力・列を詰める）の抽出器の案件原文を再現する。"""
+    session = office_patch._DocxSession(raw, cell_mode="physical")
+    return "\n".join(office_patch._ptext(line) for line in session.lines)
+
+
 class TestDocxMergedCells:
-    def test_merged_cells_are_extracted_once_per_physical_cell(self) -> None:
+    def test_merged_cells_keep_their_logical_columns_and_each_physical_cell_is_mapped_once(self) -> None:
         raw = _merged_table_docx()
 
+        # 横結合の 2 列目は空セル、縦結合の継続セルは起点セルのテキストを継承して列位置をそろえる
         assert _case_document("plan.docx", raw).splitlines() == [
             "料金表",
             "[表 1]",
+            "最安値保証 |  | 備考",
+            "沖縄 | 3日間 | 29,800円",
+            "沖縄 | 4日間 | 39,800円",
+        ]
+        assert _physical_docx_document(raw).splitlines()[2:] == [
             "最安値保証 | 備考",
             "沖縄 | 3日間 | 29,800円",
             "4日間 | 39,800円",
@@ -1061,6 +1074,51 @@ class TestDocxMergedCells:
             "沖縄 | 3日間 | 29,800円",
             "沖縄 | 4日間 | 39,800円",
         ]
+        session = office_patch._DocxSession(raw)
+        mapped = [src[0] for line in session.lines for _ch, src in line if src is not None]
+        okinawa = [src for line in session.lines for ch, src in line if ch == "沖"]
+        # 継承した縦結合の「沖縄」も同じ物理セル（w:tc）の段落を指し、2 つの論理行が共有するセルとして記録する
+        assert okinawa[0] is not None and okinawa[1] == okinawa[0]
+        assert session.shared_targets == {okinawa[0][0]: 2}
+        assert len(set(mapped)) == len(session.targets)
+
+    def test_cases_extracted_before_the_logical_grid_still_align(self) -> None:
+        raw = _merged_table_docx()
+        physical = _physical_docx_document(raw)
+        accepted = _finding_for(physical, "最安値保証", "REV-001", suggested_replacement="価格保証")
+
+        result = office_patch.patch_office_binary(raw, ".docx", physical, [accepted])
+
+        assert result.patched_finding_ids == ["REV-001"] and result.unmapped_finding_ids == []
+        assert DocxDocument(io.BytesIO(result.patched_bytes)).tables[0].cell(0, 0).text == "価格保証"
+
+    def test_inherited_vertical_merge_text_is_never_written_twice(self) -> None:
+        raw = _merged_table_docx()
+        original = _case_document("plan.docx", raw)
+        inherited = _finding_for(original, "沖縄", "REV-001", occurrence=2, suggested_replacement="本島")
+
+        result = office_patch.patch_office_binary(raw, ".docx", original, [inherited])
+
+        # 縦結合の物理セルは 2 つの論理行が共有するため、1 行だけの修正は共有セルの衝突として書き込まない
+        assert result.patched_finding_ids == [] and result.conflicted_finding_ids == ["REV-001"]
+        assert result.unmapped_finding_ids == []
+        assert DocxDocument(io.BytesIO(result.patched_bytes)).tables[0].cell(1, 0).text == "沖縄"
+
+    def test_identical_fix_on_every_row_sharing_a_vertical_merge_is_written_once(self) -> None:
+        raw = _merged_table_docx()
+        original = _case_document("plan.docx", raw)
+        first = _finding_for(original, "沖縄", "REV-001", occurrence=1, suggested_replacement="本島")
+        second = _finding_for(original, "沖縄", "REV-002", occurrence=2, suggested_replacement="本島")
+        differing = _finding_for(original, "沖縄", "REV-002", occurrence=2, suggested_replacement="離島")
+
+        result = office_patch.patch_office_binary(raw, ".docx", original, [first, second])
+        assert result.patched_finding_ids == ["REV-001", "REV-002"] and result.conflicted_finding_ids == []
+        table = DocxDocument(io.BytesIO(result.patched_bytes)).tables[0]
+        assert table.cell(1, 0).text == table.cell(2, 0).text == "本島"
+
+        conflicted = office_patch.patch_office_binary(raw, ".docx", original, [first, differing])
+        assert conflicted.patched_finding_ids == [] and conflicted.conflicted_finding_ids == ["REV-001", "REV-002"]
+        assert DocxDocument(io.BytesIO(conflicted.patched_bytes)).tables[0].cell(1, 0).text == "沖縄"
 
     def test_merged_cell_fix_is_written_once_and_matches_text_revision(self) -> None:
         raw = _merged_table_docx()

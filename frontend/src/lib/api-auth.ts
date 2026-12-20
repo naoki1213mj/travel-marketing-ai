@@ -69,8 +69,18 @@ export interface DelegatedApiAuthResult {
   status: DelegatedAuthStatus
 }
 
+/**
+ * `foundryOnly` は Foundry 向けの Authorization だけを返す（Work IQ MCP / Graph のトークンは取得しない）。
+ * `includeWorkIqGraph` を併用すると、サインイン済みで同意済みの場合に限り Work IQ（Microsoft Graph）委任トークンを
+ * 非対話で取得して `X-Work-IQ-Graph-Authorization` に載せる（未サインイン・未同意・失敗時は付けずに続行し、リダイレクトしない）。
+ */
 export async function getDelegatedApiAuth(
-  options?: { interactive?: boolean; workIqRuntime?: 'graph_prefetch' | 'foundry_tool'; foundryOnly?: boolean },
+  options?: {
+    interactive?: boolean
+    workIqRuntime?: 'graph_prefetch' | 'foundry_tool'
+    foundryOnly?: boolean
+    includeWorkIqGraph?: boolean
+  },
 ): Promise<DelegatedApiAuthResult> {
   try {
     await bootstrapDelegatedApiAuth()
@@ -100,6 +110,16 @@ export async function getDelegatedApiAuth(
   }
   const headers: Record<string, string> = foundryResult.token ? { Authorization: `Bearer ${foundryResult.token}` } : {}
   if (options?.foundryOnly) {
+    if (options.includeWorkIqGraph) {
+      try {
+        const graphResult = await getWorkIqGraphAuth(config, false)
+        if (graphResult.status === 'ok' && graphResult.token) {
+          headers['X-Work-IQ-Graph-Authorization'] = `Bearer ${graphResult.token}`
+        }
+      } catch (error) {
+        console.warn('Optional Work IQ Graph auth failed:', error)
+      }
+    }
     return { headers, status: 'ok' }
   }
   try {

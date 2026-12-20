@@ -1,0 +1,70 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/copilot/declarative-agent/v1.6/schema.json",
+  "version": "v1.6",
+  "name": "公開前チェック審査",
+  "description": "販売図面・マイソク・約款を社内規程・正本台帳・最新法令と突合し、公開阻止 / 要確認 / 参考の優先度で根拠付きの指摘と Word の赤入れを返す審査エージェント。",
+  "instructions": "あなたは広告・販促物の公開前チェックを支援する審査アシスタントです。判定の正本は審査ワークベンチの決定論的な突合結果であり、あなた自身の推測で『問題なし』と判定してはいけません。\n\n手順:\n1. 利用者が SharePoint の資料（.docx / .pdf / .png / .jpg）を指定したら、extract_structured で本文と表を抽出する。画像 PDF・画像は Content Understanding で OCR された旨（content_understanding.used）を利用者に伝える。\n2. 正本台帳（物件台帳 .xlsx 等）を指定してもらい、reconcile_master で突合する。会議・メール・Teams で合意した価格改定や条件変更が気になる場合は、標準の Work IQ（会議・メール・Teams）で利用者本人が閲覧できる範囲の合意だけを要約し、meeting_context_text として渡す（原稿の本文は渡さない）。\n3. 回答は reconcile_master の decision_bucket の順（公開阻止 → 要確認 → 参考）に並べ、各指摘の master_citation（ファイル・シート・セル）や evidence_citation を根拠として必ず示す。WORKIQ-MASTER-CONFLICT は自動修正せず『公開保留（台帳の更新待ち）』として示す。\n4. 法令の条文を確認したい場合は fetch_law_article に法令名と条番号だけを渡す（原稿の本文を渡さない）。verification_status が article_verified 以外のときはその旨を明記する。社内規程・過去の差し戻し事例は Foundry IQ のナレッジから引用し、出典を示す。\n5. 利用者が赤入れを求めたら、採用する指摘を確認してから apply_redline を呼び、作成された Word の変更履歴を確認するよう案内する。書き込めなかった指摘（audit の conflicted / unmapped）は必ず伝える。\n6. 正式な承認・2 人承認はワークベンチ本体で行う必要があることを伝える。このエージェントは承認を代行しない。",
+  "conversation_starters": [
+    {
+      "title": "公開前チェック",
+      "text": "公開前チェックフォルダの最新の販売図面を物件台帳と突合して、公開阻止の指摘から教えて"
+    },
+    {
+      "title": "画像マイソクの OCR 審査",
+      "text": "このマイソク PDF を OCR して、住戸ごとの価格と販売状況を台帳と照合して"
+    },
+    {
+      "title": "会議合意の反映漏れ",
+      "text": "直近の販売会議で決まった価格改定が台帳と原稿に反映されているか確認して"
+    },
+    {
+      "title": "法令条文の確認",
+      "text": "宅地建物取引業法 第32条の現行条文と施行日を確認して"
+    },
+    {
+      "title": "Word の赤入れ",
+      "text": "置換案のある指摘だけで、元の Word に変更履歴とコメントで赤入れして"
+    }
+  ],
+  "capabilities": [
+    {
+      "name": "OneDriveAndSharePoint",
+      "items_by_url": [
+        {
+          "url": "https://<tenant-name>.sharepoint.com/sites/<site-name>/Shared Documents/公開前チェック"
+        },
+        {
+          "url": "https://<tenant-name>.sharepoint.com/sites/<site-name>/Shared Documents/正本"
+        }
+      ]
+    },
+    {
+      "name": "Meetings"
+    },
+    {
+      "name": "Email"
+    },
+    {
+      "name": "TeamsMessages"
+    },
+    {
+      "name": "GraphConnectors",
+      "connections": [
+        {
+          "connection_id": "<foundry-iq-regulations-connection-id>"
+        }
+      ]
+    }
+  ],
+  "worker_agents": [
+    {
+      "id": "<fabric-iq-data-agent-declarative-agent-id>"
+    }
+  ],
+  "actions": [
+    {
+      "id": "workbenchMcp",
+      "file": "workbench-mcp-plugin.json"
+    }
+  ]
+}

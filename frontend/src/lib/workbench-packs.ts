@@ -2,8 +2,11 @@ import type { DomainPackSummary } from './workbench-client'
 
 export type PackTier = NonNullable<DomainPackSummary['pack_tier']>
 
+/** 不動産広告審査。画像マイソク PDF・デモ会議メモ付きの本格サンプルを同梱する唯一の Pack */
+export const REAL_ESTATE_DOMAIN_ID = 'real_estate'
+
 /** 日常ビューの既定パック（不動産広告審査） */
-export const DEFAULT_DOMAIN_ID = 'real_estate'
+export const DEFAULT_DOMAIN_ID = REAL_ESTATE_DOMAIN_ID
 
 /** pack_tier を返さない旧 API 応答でも重点パックを判別できるよう、既知の ID で補う */
 const PRIMARY_DOMAIN_IDS: ReadonlySet<string> = new Set([DEFAULT_DOMAIN_ID, 'legal_regulatory'])

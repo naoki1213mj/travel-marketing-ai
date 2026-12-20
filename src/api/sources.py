@@ -2,11 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import json
-import logging
-import urllib.error
-import urllib.request
 import uuid
 from typing import Literal
 
@@ -15,6 +10,9 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
 from src.config import get_settings
+from src.content_understanding import API_VERSION as CU_API_VERSION
+from src.content_understanding import DEFAULT_ANALYZER_ID as CU_DEFAULT_ANALYZER_ID
+from src.content_understanding import analyze_binary_with_content_understanding
 from src.mai_transcribe import (
     MaiTranscribeAdapterError,
     MaiTranscribeAdapterNotImplementedError,
@@ -43,7 +41,6 @@ from src.source_ingestion import (
 )
 
 router = APIRouter(prefix="/api/sources", tags=["sources"])
-logger = logging.getLogger(__name__)
 
 _MAX_CONVERSATION_ID_LENGTH = 100
 _HARD_MAX_SOURCE_TEXT_LENGTH = 50_000
@@ -170,96 +167,39 @@ def _safe_pdf_title(filename: str | None) -> str:
     return safe_name.split("\\")[-1].split("/")[-1] or "PDF source"
 
 
-def _extract_content_understanding_text(result: object) -> tuple[str, int, int]:
-    """Content Understanding の応答から本文候補を抽出する。"""
-    if not isinstance(result, dict):
-        return "", 0, 0
-    root = result.get("result") if isinstance(result.get("result"), dict) else result
-    root = root.get("analyzerResult") if isinstance(root.get("analyzerResult"), dict) else root
-    pages = root.get("pages") if isinstance(root.get("pages"), list) else []
-    paragraphs = root.get("paragraphs") if isinstance(root.get("paragraphs"), list) else []
-    parts: list[str] = []
-
-    for para in paragraphs[:80]:
-        if not isinstance(para, dict):
-            continue
-        content = sanitize_source_text(para.get("content"), max_length=1_000)
-        if content:
-            parts.append(content)
-
-    contents = root.get("contents") if isinstance(root.get("contents"), list) else []
-    for item in contents[:10]:
-        if not isinstance(item, dict):
-            continue
-        markdown = sanitize_source_text(item.get("markdown"), max_length=4_000)
-        text = sanitize_source_text(item.get("text") or item.get("content"), max_length=4_000)
-        if markdown:
-            parts.append(markdown)
-        elif text:
-            parts.append(text)
-
-    return "\n".join(parts)[:_HARD_MAX_SOURCE_TEXT_LENGTH], len(pages), len(paragraphs)
-
-
 async def _analyze_pdf_content(content: bytes, *, title: str) -> tuple[str, dict[str, str | int | float | bool | None]]:
-    """PDF を Content Understanding で解析し、失敗時はレビュー可能なフォールバックを返す。"""
+    """PDF を Content Understanding GA（prebuilt-layout）で解析し、失敗時はレビュー可能なフォールバックを返す。"""
     metadata: dict[str, str | int | float | bool | None] = {
         "filename": title,
         "content_type": "application/pdf",
         "parser": "content_understanding",
+        "analyzer": CU_DEFAULT_ANALYZER_ID,
+        "api_version": CU_API_VERSION,
     }
-    endpoint = get_settings().get("content_understanding_endpoint", "")
-    if not endpoint:
-        metadata["parse_status"] = "unavailable"
+    endpoint = str(get_settings().get("content_understanding_endpoint", "") or "")
+    result = await analyze_binary_with_content_understanding(content, content_type="application/pdf", endpoint=endpoint)
+    metadata["parse_status"] = result.status
+    if result.status == "unavailable":
         return (
             f"PDF「{title}」を受け取りました。Content Understanding が未設定のため、本文解析は利用できません。",
             metadata,
         )
-
-    try:
-        from src.agent_client import get_shared_credential
-
-        token = await asyncio.to_thread(
-            get_shared_credential().get_token, "https://cognitiveservices.azure.com/.default"
-        )
-        analyze_url = (
-            f"{endpoint.rstrip('/')}/contentunderstanding/analyzers/"
-            f"prebuilt-document-rag:analyze?api-version=2025-05-01-preview"
-        )
-        req = urllib.request.Request(
-            analyze_url,
-            data=content,
-            headers={
-                "Authorization": f"Bearer {token.token}",
-                "Content-Type": "application/pdf",
-            },
-            method="POST",
-        )
-
-        def _post_pdf_for_analysis() -> dict:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-
-        result = await asyncio.to_thread(_post_pdf_for_analysis)
-        extracted_text, page_count, paragraph_count = _extract_content_understanding_text(result)
-        metadata.update(
-            {
-                "parse_status": "completed" if extracted_text else "empty",
-                "page_count": page_count,
-                "paragraph_count": paragraph_count,
-            }
-        )
-        if extracted_text:
-            return extracted_text, metadata
-        return f"PDF「{title}」から本文を抽出できませんでした。", metadata
-    except (ImportError, ValueError, OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
-        logger.warning("PDF source Content Understanding 解析をスキップ: %s", type(exc).__name__)
-        metadata["parse_status"] = "failed"
+    metadata["elapsed_ms"] = result.elapsed_ms
+    if result.status == "failed":
+        metadata["parse_error"] = result.error
         return f"PDF「{title}」を受け取りました。Content Understanding 解析に失敗したため、本文解析は利用できません。", metadata
-    except Exception as exc:
-        logger.warning("PDF source Content Understanding 解析で予期しないエラー: %s", type(exc).__name__)
-        metadata["parse_status"] = "failed"
-        return f"PDF「{title}」を受け取りました。Content Understanding 解析に失敗したため、本文解析は利用できません。", metadata
+    metadata.update(
+        {
+            "page_count": result.page_count,
+            "table_count": result.table_count,
+            "extracted_unit_count": result.extracted_units,
+        }
+    )
+    extracted_text = sanitize_source_text(result.text, max_length=_HARD_MAX_SOURCE_TEXT_LENGTH)
+    if extracted_text:
+        return extracted_text, metadata
+    metadata["parse_status"] = "empty"
+    return f"PDF「{title}」から本文を抽出できませんでした。", metadata
 
 
 async def create_pdf_source_from_upload(

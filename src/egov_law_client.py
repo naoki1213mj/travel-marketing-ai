@@ -209,6 +209,11 @@ def _is_egov_api_enabled() -> bool:
     return True
 
 
+def is_egov_api_enabled() -> bool:
+    """e-Gov への外部照会が有効か（無効なら法令 ID も送信しない）。送信クエリの開示に使う。"""
+    return _is_egov_api_enabled()
+
+
 # ---------------------------------------------------------------------------
 # 引用表記の解析（Pack 定義の evidence_citation のみを対象とし、原稿本文は扱わない）
 # ---------------------------------------------------------------------------
@@ -646,5 +651,6 @@ __all__ = [
     "extract_statutory_citation_targets",
     "fetch_egov_law_snapshot",
     "format_article_display",
+    "is_egov_api_enabled",
     "parse_egov_law_payload",
 ]

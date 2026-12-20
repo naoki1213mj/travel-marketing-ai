@@ -3522,6 +3522,28 @@ class TestBrochureGenTools:
         assert "許可されていません" in parsed["error"]
 
     @pytest.mark.asyncio
+    async def test_analyze_existing_brochure_does_not_treat_empty_extraction_as_success(self, monkeypatch):
+        """Content Understanding GA の応答が empty（本文を抽出できない）なら成功扱いの空サマリを返さない"""
+        from pathlib import Path
+
+        import src.agents.brochure_gen as bg
+        from src.content_understanding import ContentUnderstandingResult
+
+        _disable_azd_env(monkeypatch)
+        monkeypatch.setenv("CONTENT_UNDERSTANDING_ENDPOINT", "https://test.cognitiveservices.azure.com")
+
+        async def _empty(*_args, **_kwargs) -> ContentUnderstandingResult:
+            return ContentUnderstandingResult(
+                text="", page_count=2, table_count=0, extracted_units=0, status="empty", elapsed_ms=1, extracted_page_count=0
+            )
+
+        monkeypatch.setattr("src.content_understanding.analyze_binary_with_content_understanding", _empty)
+        sample = Path(bg.__file__).resolve().parents[2] / "data" / "workbench_samples" / "real_estate" / "sample_maisoku_image.pdf"
+        result = await bg.analyze_existing_brochure(str(sample))
+        assert "本文を抽出できませんでした" in result
+        assert "抽出テキスト" not in result
+
+    @pytest.mark.asyncio
     async def test_generate_image_gpt_uses_jpeg_output_format(self, monkeypatch):
         """rubber-duck `image-jpeg-fix-plan`: GPT-Image は JPEG @ 85 で生成し data URL 接頭辞を整合させる。
         Cosmos 永続化時の placeholder 化を抑え、cold reload で実画像が出るようにする。

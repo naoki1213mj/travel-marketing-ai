@@ -157,6 +157,43 @@ describe('getDelegatedApiAuth', () => {
     expect(warnSpy).toHaveBeenCalledWith('Optional Work IQ Graph auth failed:', expect.any(Error))
   })
 
+  it('adds the Work IQ Graph header to foundryOnly requests only when explicitly requested, acquiring it silently', async () => {
+    getWorkIqFoundryAuth.mockResolvedValue({ token: 'foundry-token', status: 'ok' })
+    getWorkIqGraphAuth.mockResolvedValue({ token: 'graph-token', status: 'ok' })
+
+    const plain = await getDelegatedApiAuth({ interactive: false, foundryOnly: true })
+    expect(plain).toEqual({ headers: { Authorization: 'Bearer foundry-token' }, status: 'ok' })
+    expect(getWorkIqGraphAuth).not.toHaveBeenCalled()
+
+    const withGraph = await getDelegatedApiAuth({ interactive: true, foundryOnly: true, includeWorkIqGraph: true })
+    expect(getWorkIqGraphAuth).toHaveBeenCalledWith({ clientId: 'client-id', tenantId: 'tenant-id' }, false)
+    expect(getWorkIqMcpAuth).not.toHaveBeenCalled()
+    expect(withGraph).toEqual({
+      headers: { Authorization: 'Bearer foundry-token', 'X-Work-IQ-Graph-Authorization': 'Bearer graph-token' },
+      status: 'ok',
+    })
+  })
+
+  it('keeps foundryOnly requests working without the Work IQ Graph header when it is unavailable or fails', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    getWorkIqFoundryAuth.mockResolvedValue({ token: 'foundry-token', status: 'ok' })
+    getWorkIqGraphAuth.mockResolvedValueOnce({ token: '', status: 'consent_required' })
+    getWorkIqGraphAuth.mockRejectedValueOnce(new Error('graph cache failed'))
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const result = await getDelegatedApiAuth({ interactive: false, foundryOnly: true, includeWorkIqGraph: true })
+      expect(result).toEqual({ headers: { Authorization: 'Bearer foundry-token' }, status: 'ok' })
+    }
+    expect(warnSpy).toHaveBeenCalledWith('Optional Work IQ Graph auth failed:', expect.any(Error))
+
+    // 未サインインでは Work IQ のトークンを要求せず、Foundry の状態をそのまま返す
+    getWorkIqGraphAuth.mockClear()
+    getWorkIqFoundryAuth.mockResolvedValue({ token: null, status: 'auth_required' })
+    const anonymous = await getDelegatedApiAuth({ interactive: false, foundryOnly: true, includeWorkIqGraph: true })
+    expect(anonymous).toEqual({ headers: {}, status: 'auth_required' })
+    expect(getWorkIqGraphAuth).not.toHaveBeenCalled()
+  })
+
   it('uses graph auth for graph_prefetch runtime', async () => {
     getWorkIqGraphAuth.mockResolvedValue({ token: 'graph-token', status: 'ok' })
 

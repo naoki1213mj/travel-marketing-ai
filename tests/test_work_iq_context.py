@@ -87,6 +87,49 @@ def test_parse_brief_summary_prefers_json_payload_and_sanitizes_html() -> None:
     assert result == "家族向け を重視してください"
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"brief_summary":"","key_points":[]}',
+        '```json {"brief_summary":"","key_points":[],"highlights":[]} ```',
+        '{"summary":"","items":[],"sources":[{"url":"https://example.invalid"}]}',
+    ],
+)
+def test_parse_brief_summary_returns_empty_for_empty_structured_json(text: str) -> None:
+    assert work_iq_context._parse_brief_summary(text) == ""
+
+
+def test_parse_brief_summary_reads_other_array_fields_and_plain_text() -> None:
+    assert work_iq_context._parse_brief_summary('{"brief_summary":"","items":["502号室を9,480万円へ見直し"]}') == "502号室を9,480万円へ見直し"
+    assert work_iq_context._parse_brief_summary("502号室を9,480万円へ見直すことで合意") == "502号室を9,480万円へ見直すことで合意"
+
+
+@pytest.mark.asyncio
+async def test_empty_structured_brief_is_never_grounded_in_work_iq_conflict_detection(monkeypatch) -> None:
+    from pathlib import Path
+
+    from src.workbench import _extract_docx_text
+    from src.workbench_4iq import evaluate_work_iq_conflicts
+    from src.workbench_master_reconcile import parse_master_table
+
+    empty_reply = _MockResponse({"messages": [{"text": '```json {"brief_summary":"","key_points":[]} ```'}]})
+    client = _MockClient([_MockResponse({"id": "conv-1"}), empty_reply, _MockResponse({"id": "conv-2"}), empty_reply])
+    monkeypatch.setattr(work_iq_context, "get_http_client", lambda: client)
+    monkeypatch.setattr(work_iq_context, "get_settings", lambda: {"work_iq_timeout_seconds": "7"})
+    brief = await work_iq_context.generate_workplace_context_brief("q", ["meeting_notes"], "graph-token")
+    assert (brief["status"], brief["brief_summary"]) == ("completed", "")
+
+    samples = Path(__file__).resolve().parents[1] / "data" / "workbench_samples" / "real_estate"
+    result = await evaluate_work_iq_conflicts(
+        parse_master_table((samples / "sample_property_master.xlsx").read_bytes(), "台帳.xlsx"),
+        document=_extract_docx_text((samples / "sample_brochure_draft.docx").read_bytes())[0],
+        access_token="graph-token",
+        brief_fetcher=work_iq_context.generate_workplace_context_brief,
+    )
+    assert (result.source, result.state, result.conflicts, result.reflected_statements) == ("none", "unused", [], [])
+    assert result.sent_queries and "空の応答" in result.note
+
+
 def test_build_source_metadata_filters_to_requested_scope() -> None:
     result = work_iq_context._build_source_metadata(
         [

@@ -1,0 +1,541 @@
+{
+  "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+  "contentVersion": "1.0.0.0",
+  "description": "公開前チェック: SharePoint フォルダに置かれた販売図面・マイソクを審査ワークベンチ（APIM REST: extract_structured → reconcile_master → apply_redline）で一次審査し、赤入れ Word を保存して Teams のアダプティブカードで承認を求める無人フローのテンプレート。トリガーは SharePoint コネクタの「ファイルが作成されたとき（プロパティのみ）」（GetOnNewFileItems）で、本文は「ファイル コンテンツの取得」（GetFileContent）で取得する。変数の初期化（InitializeVariable）はすべて最上位に置き、条件分岐の中では SetVariable だけを使う。OBO の Work IQ は使わない。プレースホルダー <...> は環境変数（シークレットは Key Vault 参照）に置き換えること。",
+  "parameters": {
+    "$connections": {
+      "defaultValue": {},
+      "type": "Object"
+    },
+    "$authentication": {
+      "defaultValue": {},
+      "type": "SecureObject"
+    },
+    "SharePointSiteUrl": {
+      "defaultValue": "https://<tenant-name>.sharepoint.com/sites/<site-name>",
+      "type": "String"
+    },
+    "ReviewLibraryName": {
+      "defaultValue": "Documents",
+      "type": "String"
+    },
+    "ReviewFolderPath": {
+      "defaultValue": "/Shared Documents/公開前チェック",
+      "type": "String"
+    },
+    "RedlineFolderPath": {
+      "defaultValue": "/Shared Documents/公開前チェック/赤入れ",
+      "type": "String"
+    },
+    "ApprovedFolderPath": {
+      "defaultValue": "/Shared Documents/公開可",
+      "type": "String"
+    },
+    "MasterFilePath": {
+      "defaultValue": "/Shared Documents/正本/sample_property_master.xlsx",
+      "type": "String"
+    },
+    "DomainId": {
+      "defaultValue": "real_estate",
+      "type": "String"
+    },
+    "ApimBaseUrl": {
+      "defaultValue": "https://<apim-name>.azure-api.net/workbench-mcp-api",
+      "type": "String"
+    },
+    "WorkbenchApiAudience": {
+      "defaultValue": "api://<workbench-mcp-app-client-id>",
+      "type": "String"
+    },
+    "TenantId": {
+      "defaultValue": "<tenant-id>",
+      "type": "String"
+    },
+    "FlowClientId": {
+      "defaultValue": "<power-automate-client-id>",
+      "type": "String"
+    },
+    "KeyVaultSecretName": {
+      "defaultValue": "<workbench-mcp-flow-client-secret-name>",
+      "type": "String"
+    },
+    "ApproverEmail": {
+      "defaultValue": "<approver@contoso.example>",
+      "type": "String"
+    },
+    "RedlineAuthor": {
+      "defaultValue": "公開前チェック（自動一次審査）",
+      "type": "String"
+    }
+  },
+  "triggers": {
+    "When_a_file_is_created_properties_only": {
+      "type": "OpenApiConnection",
+      "description": "SharePoint の「公開前チェック」フォルダにファイルが作成されたとき（プロパティのみ。本文は後続の Get_file_content で取得）",
+      "recurrence": {
+        "frequency": "Minute",
+        "interval": 3
+      },
+      "splitOn": "@triggerOutputs()?['body/value']",
+      "inputs": {
+        "host": {
+          "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+          "connectionName": "shared_sharepointonline",
+          "operationId": "GetOnNewFileItems"
+        },
+        "parameters": {
+          "dataset": "@parameters('SharePointSiteUrl')",
+          "table": "@parameters('ReviewLibraryName')",
+          "folderPath": "@parameters('ReviewFolderPath')"
+        },
+        "authentication": "@parameters('$authentication')"
+      }
+    }
+  },
+  "actions": {
+    "Initialize_file_name": {
+      "type": "InitializeVariable",
+      "runAfter": {},
+      "inputs": {
+        "variables": [
+          {
+            "name": "FileName",
+            "type": "string",
+            "value": "@{triggerOutputs()?['body/{FilenameWithExtension}']}"
+          }
+        ]
+      }
+    },
+    "Initialize_redline_link": {
+      "type": "InitializeVariable",
+      "runAfter": {
+        "Initialize_file_name": [
+          "Succeeded"
+        ]
+      },
+      "inputs": {
+        "variables": [
+          {
+            "name": "RedlineLink",
+            "type": "string",
+            "value": "（赤入れファイルは作成していません）"
+          }
+        ]
+      }
+    },
+    "Check_supported_extension": {
+      "type": "If",
+      "runAfter": {
+        "Initialize_redline_link": [
+          "Succeeded"
+        ]
+      },
+      "expression": {
+        "or": [
+          {
+            "endsWith": [
+              "@toLower(variables('FileName'))",
+              ".docx"
+            ]
+          },
+          {
+            "endsWith": [
+              "@toLower(variables('FileName'))",
+              ".pdf"
+            ]
+          },
+          {
+            "endsWith": [
+              "@toLower(variables('FileName'))",
+              ".png"
+            ]
+          },
+          {
+            "endsWith": [
+              "@toLower(variables('FileName'))",
+              ".jpg"
+            ]
+          }
+        ]
+      },
+      "actions": {
+        "Get_file_content": {
+          "type": "OpenApiConnection",
+          "description": "トリガーのファイル識別子（{Identifier}）でファイル本体を取得する",
+          "runAfter": {},
+          "runtimeConfiguration": {
+            "secureData": {
+              "properties": [
+                "outputs"
+              ]
+            }
+          },
+          "inputs": {
+            "host": {
+              "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+              "connectionName": "shared_sharepointonline",
+              "operationId": "GetFileContent"
+            },
+            "parameters": {
+              "dataset": "@parameters('SharePointSiteUrl')",
+              "id": "@triggerOutputs()?['body/{Identifier}']",
+              "inferContentType": true
+            },
+            "authentication": "@parameters('$authentication')"
+          }
+        },
+        "Get_flow_client_secret": {
+          "type": "OpenApiConnection",
+          "description": "Power Automate 用クライアントのシークレットを Key Vault から取得（出力はセキュア）",
+          "runAfter": {
+            "Get_file_content": [
+              "Succeeded"
+            ]
+          },
+          "runtimeConfiguration": {
+            "secureData": {
+              "properties": [
+                "outputs"
+              ]
+            }
+          },
+          "inputs": {
+            "host": {
+              "apiId": "/providers/Microsoft.PowerApps/apis/shared_keyvault",
+              "connectionName": "shared_keyvault",
+              "operationId": "GetSecret"
+            },
+            "parameters": {
+              "secretName": "@parameters('KeyVaultSecretName')"
+            },
+            "authentication": "@parameters('$authentication')"
+          }
+        },
+        "Get_master_ledger": {
+          "type": "OpenApiConnection",
+          "description": "正本台帳（物件台帳 .xlsx）を SharePoint から取得",
+          "runAfter": {
+            "Get_flow_client_secret": [
+              "Succeeded"
+            ]
+          },
+          "inputs": {
+            "host": {
+              "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+              "connectionName": "shared_sharepointonline",
+              "operationId": "GetFileContentByPath"
+            },
+            "parameters": {
+              "dataset": "@parameters('SharePointSiteUrl')",
+              "path": "@parameters('MasterFilePath')",
+              "inferContentType": false
+            },
+            "authentication": "@parameters('$authentication')"
+          }
+        },
+        "extract_structured": {
+          "type": "Http",
+          "description": "本文・表の構造化抽出（画像マイソクは Content Understanding GA で OCR）",
+          "runAfter": {
+            "Get_master_ledger": [
+              "Succeeded"
+            ]
+          },
+          "runtimeConfiguration": {
+            "secureData": {
+              "properties": [
+                "inputs"
+              ]
+            }
+          },
+          "inputs": {
+            "method": "POST",
+            "uri": "@{parameters('ApimBaseUrl')}/extract-structured",
+            "headers": {
+              "Content-Type": "application/json"
+            },
+            "body": {
+              "filename": "@variables('FileName')",
+              "content_base64": "@{base64(body('Get_file_content'))}"
+            },
+            "authentication": {
+              "type": "ActiveDirectoryOAuth",
+              "tenant": "@parameters('TenantId')",
+              "audience": "@parameters('WorkbenchApiAudience')",
+              "clientId": "@parameters('FlowClientId')",
+              "secret": "@body('Get_flow_client_secret')?['value']"
+            },
+            "retryPolicy": {
+              "type": "exponential",
+              "count": 3,
+              "interval": "PT10S"
+            }
+          }
+        },
+        "reconcile_master": {
+          "type": "Http",
+          "description": "原稿 × 正本台帳の決定論的突合（公開阻止 / 要確認 / 参考の優先度順）",
+          "runAfter": {
+            "extract_structured": [
+              "Succeeded"
+            ]
+          },
+          "runtimeConfiguration": {
+            "secureData": {
+              "properties": [
+                "inputs"
+              ]
+            }
+          },
+          "inputs": {
+            "method": "POST",
+            "uri": "@{parameters('ApimBaseUrl')}/reconcile-master",
+            "headers": {
+              "Content-Type": "application/json"
+            },
+            "body": {
+              "document_text": "@body('extract_structured')?['text']",
+              "master_base64": "@{base64(body('Get_master_ledger'))}",
+              "master_filename": "@{last(split(parameters('MasterFilePath'), '/'))}",
+              "domain_id": "@parameters('DomainId')",
+              "iq_layer_mode": "foundry_fabric"
+            },
+            "authentication": {
+              "type": "ActiveDirectoryOAuth",
+              "tenant": "@parameters('TenantId')",
+              "audience": "@parameters('WorkbenchApiAudience')",
+              "clientId": "@parameters('FlowClientId')",
+              "secret": "@body('Get_flow_client_secret')?['value']"
+            },
+            "retryPolicy": {
+              "type": "exponential",
+              "count": 3,
+              "interval": "PT10S"
+            }
+          }
+        },
+        "Select_redline_candidates": {
+          "type": "Query",
+          "description": "置換案のある指摘だけを赤入れ候補にする（会議合意との矛盾など置換案のない指摘は Teams のカードで要確認として示す）",
+          "runAfter": {
+            "reconcile_master": [
+              "Succeeded"
+            ]
+          },
+          "inputs": {
+            "from": "@body('reconcile_master')?['findings']",
+            "where": "@not(empty(item()?['suggested_replacement']))"
+          }
+        },
+        "If_word_original_with_candidates": {
+          "type": "If",
+          "runAfter": {
+            "Select_redline_candidates": [
+              "Succeeded"
+            ]
+          },
+          "expression": {
+            "and": [
+              {
+                "endsWith": [
+                  "@toLower(variables('FileName'))",
+                  ".docx"
+                ]
+              },
+              {
+                "greater": [
+                  "@length(body('Select_redline_candidates'))",
+                  0
+                ]
+              }
+            ]
+          },
+          "actions": {
+            "apply_redline": {
+              "type": "Http",
+              "description": "Word 原本へ書式維持の変更履歴 + 根拠コメントで赤入れ",
+              "runAfter": {},
+              "runtimeConfiguration": {
+                "secureData": {
+                  "properties": [
+                    "inputs"
+                  ]
+                }
+              },
+              "inputs": {
+                "method": "POST",
+                "uri": "@{parameters('ApimBaseUrl')}/apply-redline",
+                "headers": {
+                  "Content-Type": "application/json"
+                },
+                "body": {
+                  "docx_base64": "@{base64(body('Get_file_content'))}",
+                  "filename": "@variables('FileName')",
+                  "original_document": "@body('extract_structured')?['text']",
+                  "findings": "@body('Select_redline_candidates')",
+                  "author": "@parameters('RedlineAuthor')"
+                },
+                "authentication": {
+                  "type": "ActiveDirectoryOAuth",
+                  "tenant": "@parameters('TenantId')",
+                  "audience": "@parameters('WorkbenchApiAudience')",
+                  "clientId": "@parameters('FlowClientId')",
+                  "secret": "@body('Get_flow_client_secret')?['value']"
+                }
+              }
+            },
+            "Save_redline_docx": {
+              "type": "OpenApiConnection",
+              "description": "赤入れ Word を SharePoint の「赤入れ」フォルダへ保存",
+              "runAfter": {
+                "apply_redline": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                  "connectionName": "shared_sharepointonline",
+                  "operationId": "CreateFile"
+                },
+                "parameters": {
+                  "dataset": "@parameters('SharePointSiteUrl')",
+                  "folderPath": "@parameters('RedlineFolderPath')",
+                  "name": "@body('apply_redline')?['filename']",
+                  "body": "@base64ToBinary(body('apply_redline')?['docx_base64'])"
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            },
+            "Set_redline_link": {
+              "type": "SetVariable",
+              "runAfter": {
+                "Save_redline_docx": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "name": "RedlineLink",
+                "value": "@{parameters('SharePointSiteUrl')}@{body('Save_redline_docx')?['Path']}"
+              }
+            }
+          },
+          "else": {
+            "actions": {
+              "Set_redline_link_not_created": {
+                "type": "SetVariable",
+                "runAfter": {},
+                "inputs": {
+                  "name": "RedlineLink",
+                  "value": "（Word 原本ではない、または置換案のある指摘がないため赤入れファイルは作成していません）"
+                }
+              }
+            }
+          }
+        },
+        "Post_approval_card_and_wait": {
+          "type": "OpenApiConnectionWebhook",
+          "description": "Teams のアダプティブカードで承認者へ判定サマリを送り、承認 / 差し戻しを待つ",
+          "runAfter": {
+            "If_word_original_with_candidates": [
+              "Succeeded"
+            ]
+          },
+          "limit": {
+            "timeout": "P7D"
+          },
+          "inputs": {
+            "host": {
+              "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+              "connectionName": "shared_teams",
+              "operationId": "PostCardAndWaitForResponse"
+            },
+            "parameters": {
+              "poster": "Flow bot",
+              "location": "Chat with Flow bot",
+              "body/body/recipient": "@parameters('ApproverEmail')",
+              "body/body/messageBody": "{\"type\":\"AdaptiveCard\",\"$schema\":\"http://adaptivecards.io/schemas/adaptive-card.json\",\"version\":\"1.5\",\"body\":[{\"type\":\"TextBlock\",\"size\":\"Medium\",\"weight\":\"Bolder\",\"text\":\"公開前チェック: @{variables('FileName')}\"},{\"type\":\"FactSet\",\"facts\":[{\"title\":\"総合判定\",\"value\":\"@{body('reconcile_master')?['summary']?['overall_decision']}\"},{\"title\":\"公開阻止\",\"value\":\"@{body('reconcile_master')?['summary']?['decision_bucket_counts']?['block_publish']} 件\"},{\"title\":\"要確認\",\"value\":\"@{body('reconcile_master')?['summary']?['decision_bucket_counts']?['needs_review']} 件\"},{\"title\":\"参考\",\"value\":\"@{body('reconcile_master')?['summary']?['decision_bucket_counts']?['reference']} 件\"},{\"title\":\"正本突合\",\"value\":\"@{body('reconcile_master')?['summary']?['master_finding_count']} 件\"},{\"title\":\"OCR\",\"value\":\"@{body('extract_structured')?['content_understanding']?['status']}\"}]},{\"type\":\"TextBlock\",\"wrap\":true,\"text\":\"赤入れ: @{variables('RedlineLink')}\"},{\"type\":\"Input.Text\",\"id\":\"comment\",\"isMultiline\":true,\"placeholder\":\"コメント（差し戻し時は必須）\",\"maxLength\":500}],\"actions\":[{\"type\":\"Action.Submit\",\"title\":\"承認（公開可）\",\"data\":{\"decision\":\"approve\"}},{\"type\":\"Action.Submit\",\"title\":\"差し戻し\",\"data\":{\"decision\":\"return\"}}]}",
+              "body/body/updateMessage": "回答を受け付けました",
+              "body/body/shouldUpdateCard": true
+            },
+            "authentication": "@parameters('$authentication')"
+          }
+        },
+        "If_approved": {
+          "type": "If",
+          "runAfter": {
+            "Post_approval_card_and_wait": [
+              "Succeeded"
+            ]
+          },
+          "expression": {
+            "and": [
+              {
+                "equals": [
+                  "@body('Post_approval_card_and_wait')?['data']?['decision']",
+                  "approve"
+                ]
+              },
+              {
+                "not": {
+                  "equals": [
+                    "@body('reconcile_master')?['summary']?['overall_decision']",
+                    "block_publish"
+                  ]
+                }
+              }
+            ]
+          },
+          "actions": {
+            "Copy_to_approved_folder": {
+              "type": "OpenApiConnection",
+              "description": "公開阻止の指摘がなく承認された原稿だけを「公開可」フォルダへコピー",
+              "runAfter": {},
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                  "connectionName": "shared_sharepointonline",
+                  "operationId": "CreateFile"
+                },
+                "parameters": {
+                  "dataset": "@parameters('SharePointSiteUrl')",
+                  "folderPath": "@parameters('ApprovedFolderPath')",
+                  "name": "@variables('FileName')",
+                  "body": "@body('Get_file_content')"
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            }
+          },
+          "else": {
+            "actions": {
+              "Notify_returned": {
+                "type": "OpenApiConnection",
+                "description": "差し戻し（または公開阻止の指摘が残る）を作成者へ通知",
+                "runAfter": {},
+                "inputs": {
+                  "host": {
+                    "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+                    "connectionName": "shared_teams",
+                    "operationId": "PostMessageToConversation"
+                  },
+                  "parameters": {
+                    "poster": "Flow bot",
+                    "location": "Chat with Flow bot",
+                    "body/recipient": "@{triggerOutputs()?['body/Author/Email']}",
+                    "body/messageBody": "<p>公開前チェックで差し戻されました: @{variables('FileName')}</p><p>総合判定: @{body('reconcile_master')?['summary']?['overall_decision']} / コメント: @{body('Post_approval_card_and_wait')?['data']?['comment']}</p><p>赤入れ: @{variables('RedlineLink')}</p>"
+                  },
+                  "authentication": "@parameters('$authentication')"
+                }
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "actions": {}
+      }
+    }
+  },
+  "outputs": {}
+}

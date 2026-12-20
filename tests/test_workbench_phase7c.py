@@ -476,13 +476,24 @@ class TestWorkbenchSampleFiles:
     def test_bundled_samples_are_small_and_match_the_deterministic_generator(self) -> None:
         for relative, builder in samples.SAMPLE_BUILDERS.items():
             committed = (samples.SAMPLES_DIR / relative).read_bytes()
-            assert len(committed) < 40 * 1024, relative
+            assert len(committed) < 96 * 1024, relative
             assert builder() == builder(), relative
+        for relative in samples.RASTER_SAMPLE_BUILDERS:
+            assert len((samples.SAMPLES_DIR / relative).read_bytes()) < 512 * 1024, relative
         assert samples.main(["--check"]) == 0
+
+    def test_maisoku_pdf_is_image_only_so_text_needs_ocr(self) -> None:
+        from pypdf import PdfReader
+
+        reader = PdfReader(samples.SAMPLES_DIR / "real_estate" / "sample_maisoku_image.pdf")
+        assert len(reader.pages) == 2
+        assert all(not (page.extract_text() or "").strip() for page in reader.pages)
+        assert all(len(page.images) == 1 for page in reader.pages)
 
     def test_property_master_row_two_holds_the_official_figures(self) -> None:
         workbook = load_workbook(samples.SAMPLES_DIR / "real_estate" / "sample_property_master.xlsx", data_only=True)
-        sheet = workbook["物件台帳"]
+        assert workbook.sheetnames == ["物件マスタ", "住戸価格", "価格改定履歴", "関与会社免許", "過去差し戻し履歴"]
+        sheet = workbook["物件マスタ"]
         headers = [cell.value for cell in sheet[1]]
         row = dict(zip(headers, [cell.value for cell in sheet[2]], strict=True))
         assert sheet.max_row == 6
@@ -490,6 +501,49 @@ class TestWorkbenchSampleFiles:
         assert (row["販売価格(万円)"], row["専有面積(㎡)"], row["最寄駅"], row["道路距離(m)"]) == (8980, 66.0, "武蔵小杉駅", 640)
         assert (row["取引態様"], row["免許番号"]) == ("売主", "国土交通大臣(3)第12345号")
         assert row["情報公開日"].date().isoformat() == "2026-12-01" and row["次回更新予定日"].date().isoformat() == "2027-01-31"
+
+    def test_draft_samples_contradict_the_unit_ledger_only_where_the_demo_scenario_expects(self) -> None:
+        workbook = load_workbook(samples.SAMPLES_DIR / "real_estate" / "sample_property_master.xlsx", data_only=True)
+        unit_rows = list(workbook["住戸価格"].iter_rows(min_row=2, values_only=True))
+        ledger = {(row[0], row[1]): (row[5], row[10]) for row in unit_rows}
+        assert len(unit_rows) == 50 and sum(1 for key in ledger if key[0] == "P-001") == 8
+        assert (ledger[("P-001", "301")], ledger[("P-001", "704")], ledger[("P-001", "502")]) == (
+            (8980, "販売中"),
+            (7880, "成約済"),
+            (9680, "販売中"),
+        )
+
+        document = DocxDocument(samples.SAMPLES_DIR / "real_estate" / "sample_brochure_draft.docx")
+        assert not document.element.body.xpath(".//w:txbxContent")
+        price_rows = [[cell.text for cell in row.cells] for row in document.tables[0].rows[1:]]
+        drafted = {row[0]: (int(row[3].replace(",", "").removesuffix("万円")), row[5]) for row in price_rows}
+        mismatched = {unit for unit, values in drafted.items() if values != ledger[("P-001", unit)]}
+        assert mismatched == {"301", "704"}
+        assert drafted["301"] == (8780, "販売中") and drafted["704"] == (7880, "販売中")
+
+        guidelines = (samples.REPO_ROOT / "regulations" / "real_estate_advertising_guidelines.md").read_text(encoding="utf-8")
+        for row in workbook["過去差し戻し履歴"].iter_rows(min_row=2, values_only=True):
+            case_id, property_id, article = row[0], row[2], row[5]
+            assert re.search(rf"^## 差し戻し事例 {case_id}｜{property_id} .*｜{article} ", guidelines, re.MULTILINE), case_id
+
+    def test_fabric_seed_relationship_bindings_reference_existing_entity_keys(self) -> None:
+        from scripts import seed_real_estate_fabric_ontology as seed
+
+        tables = {table.name: table for table in seed.build_tables()}
+        ontology = seed.build_ontology(tuple(tables.values()), "dbo")
+        entities = {entity["name"]: entity for entity in ontology["entityTypes"]}
+
+        def values(table_name: str, columns: list[str]) -> set[tuple[object, ...]]:
+            names = [column.name for column in tables[table_name].columns]
+            return {tuple(row[names.index(column)] for column in columns) for row in tables[table_name].rows}
+
+        for relation in ontology["relationshipTypes"]:
+            binding = relation["binding"]
+            for side, key_columns in (("source", binding["sourceKeyColumns"]), ("target", binding["targetKeyColumns"])):
+                entity = entities[relation[side]]
+                entity_keys = values(entity["binding"]["table"].removeprefix("dbo."), entity["keys"])
+                referenced = {value for value in values(binding["table"].removeprefix("dbo."), key_columns) if None not in value}
+                assert referenced and referenced <= entity_keys, (relation["name"], side)
 
 
 class TestOneClickSampleCase:
@@ -503,12 +557,16 @@ class TestOneClickSampleCase:
         assert case["has_preserved_source_binary"] is True and case["source_binary_ext"] == "docx"
         assert case["source_filename"] == "sample_brochure_draft.docx"
         assert case["master_dataset"]["match_status"] == "matched" and case["master_dataset"]["matched_row_index"] == 1
-        citations = {f["rule_id"]: f["master_citation"]["cell_ref"] for f in case["findings"] if f["master_citation"]}
-        assert {citations["MASTER-PRICE-MISMATCH"], citations["MASTER-WALK-MISMATCH"], citations["MASTER-ATTR-MISMATCH"]} == {
-            "C2",
-            "F2",
-            "H2",
+        citations = {
+            (f["rule_id"], f["master_citation"]["sheet_name"], f["master_citation"]["cell_ref"])
+            for f in case["findings"]
+            if f["master_citation"]
         }
+        assert {
+            ("MASTER-PRICE-MISMATCH", "物件マスタ", "C2"),
+            ("MASTER-WALK-MISMATCH", "物件マスタ", "F2"),
+            ("MASTER-ATTR-MISMATCH", "物件マスタ", "H2"),
+        } <= citations
         rule_ids = {f["rule_id"] for f in case["findings"]}
         assert {"RE-001", "RE-004", "RE-REQ-005"} <= rule_ids
         assert "RE-CALC-WALK" not in rule_ids and "RE-011" not in rule_ids

@@ -1,0 +1,44 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/copilot/plugin/v2.4/schema.json",
+  "schema_version": "v2.4",
+  "name_for_human": "審査ワークベンチ",
+  "namespace": "workbenchmcp",
+  "description_for_human": "資料の構造化抽出・正本台帳との突合・法令条文の確認・Word の赤入れを行う審査ツール。",
+  "description_for_model": "Review workbench tools for pre-publication checks of real-estate and legal documents. Use extract_structured to extract text and tables (OCR for image PDFs), reconcile_master to deterministically reconcile the document with the master ledger and get findings ordered by decision bucket (block_publish, needs_review, reference), fetch_law_article to get the current statutory text from e-Gov by law name and article number only, and apply_redline to write accepted findings into the original Word file as tracked changes with comments. Never send the document body to fetch_law_article.",
+  "functions": [
+    {
+      "name": "extract_structured",
+      "description": "Extract structured text and tables from .docx/.pptx/.xlsx/.pdf/.png/.jpg/.txt/.md (image PDFs and images are OCRed by Content Understanding GA)."
+    },
+    {
+      "name": "reconcile_master",
+      "description": "Deterministically reconcile the extracted document text with the master ledger (.xlsx/.csv) and return findings with decision_bucket and cell citations."
+    },
+    {
+      "name": "fetch_law_article",
+      "description": "Fetch the current article text, enforcement date and official URL of an allow-listed Japanese law from the e-Gov Law API v2."
+    },
+    {
+      "name": "apply_redline",
+      "description": "Write accepted findings into the original .docx as tracked changes (w:del / w:ins) with evidence comments and return the file as Base64 with an audit."
+    }
+  ],
+  "runtimes": [
+    {
+      "type": "RemoteMCPServer",
+      "auth": {
+        "type": "OAuthPluginVault",
+        "reference_id": "<oauth-plugin-vault-reference-id>"
+      },
+      "spec": {
+        "url": "https://<apim-name>.azure-api.net/workbench-mcp/mcp"
+      },
+      "run_for_functions": [
+        "extract_structured",
+        "reconcile_master",
+        "fetch_law_article",
+        "apply_redline"
+      ]
+    }
+  ]
+}
